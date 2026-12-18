@@ -90,6 +90,25 @@ describe("TransactionHistoryStorage", () => {
     });
   });
 
+  describe("network isolation (#2516)", () => {
+    it("keeps tokens with the same wallet address separate across Stellar networks", () => {
+      const testnetToken = createMockToken({ address: "CTESTNET" });
+      const mainnetToken = createMockToken({ address: "CMAINNET" });
+
+      storage.addToken("testnet:GWALLET", testnetToken);
+      storage.addToken("mainnet:GWALLET", mainnetToken);
+
+      expect(storage.getTokens("testnet:GWALLET").map(({ address }) => address)).toEqual(["CTESTNET"]);
+      expect(storage.getTokens("mainnet:GWALLET").map(({ address }) => address)).toEqual(["CMAINNET"]);
+    });
+
+    it("does not expose an entry stored for another network when that network has no history", () => {
+      storage.addToken("testnet:GWALLET", createMockToken({ address: "CTESTNET" }));
+
+      expect(storage.getTokens("mainnet:GWALLET")).toEqual([]);
+    });
+  });
+
   describe("addToken", () => {
     it("should add a new token to empty wallet", () => {
       const token = createMockToken();

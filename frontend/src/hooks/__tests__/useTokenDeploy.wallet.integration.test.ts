@@ -6,6 +6,7 @@ import { renderHook, act } from '@testing-library/react';
 
 const mockDeployToken = vi.fn();
 const mockAddToken = vi.fn();
+const mockGetDeploymentStatus = vi.fn();
 
 vi.mock('../../services/stellar.service', () => ({
   StellarService: vi.fn().mockImplementation(function(this: any) {
@@ -23,6 +24,11 @@ vi.mock('../../services/IPFSService', () => ({
   IPFSService: vi.fn().mockImplementation(function(this: any) {
     this.uploadMetadata = vi.fn();
   }),
+}));
+
+vi.mock('../../services/deploymentStatusApi', () => ({
+  getDeploymentStatus: (...args: unknown[]) => mockGetDeploymentStatus(...args),
+  getConfirmationStep: vi.fn().mockResolvedValue({ step: 'pending', totalConfirmations: 7 }),
 }));
 
 vi.mock('../../services/analytics', () => ({
@@ -47,6 +53,7 @@ describe('useTokenDeploy — wallet-signed flow', () => {
   beforeEach(() => {
     vi.clearAllMocks();
     mockDeployToken.mockResolvedValue(serviceResult);
+    mockGetDeploymentStatus.mockResolvedValue({ status: 'PENDING' });
   });
 
   it('rejects deploy when adminWallet is missing', async () => {
@@ -111,5 +118,32 @@ describe('useTokenDeploy — wallet-signed flow', () => {
     const { result } = renderHook(() => useTokenDeploy('testnet'));
     await act(async () => { await result.current.deploy(validParams); });
     expect(result.current.status).toBe('success');
+  });
+
+  it('returns the deployment result but clears active deployment status when the wallet disconnects', async () => {
+    const { result, rerender } = renderHook(
+      ({ connected, address }) => useTokenDeploy({ connected, address, network: 'testnet', walletType: 'freighter' } as any),
+      { initialProps: { connected: true, address: WALLET } },
+    );
+
+    await act(async () => { await result.current.deploy(validParams); });
+    expect(result.current.status).toBe('success');
+
+    rerender({ connected: false, address: null });
+
+    expect(result.current.status).toBe('idle');
+    expect(result.current.error).toBeNull();
+  });
+
+  it('exposes the confirmed token address through the deployment result after recovery polling confirms', async () => {
+    mockGetDeploymentStatus.mockResolvedValueOnce({ status: 'CONFIRMED' });
+    const { result } = renderHook(() => useTokenDeploy({ connected: true, address: WALLET, network: 'testnet' } as any));
+    let deployment: any;
+
+    await act(async () => { deployment = await result.current.deploy(validParams); });
+
+    expect(result.current.indexStatus).toBe('indexed');
+    expect(deployment.tokenAddress).toBe('CTOKEN');
+    expect(result.current.txHash).toBe('txhash123');
   });
 });

@@ -113,6 +113,26 @@ describe("batchDeployTokens — via module-level mock of callStellarDeploy", () 
     expect(result.failed).toHaveLength(0);
   });
 
+  it("publishes the authoritative Stellar transaction hash for each persisted token", async () => {
+    const { batchDeployTokens } = await import("../batchTokenDeployService");
+    const { eventBus } = await import("../eventBus");
+
+    const input = makeInput("HASH");
+    const token = makePrismaToken("HASH");
+    vi.mocked(prisma.$transaction).mockResolvedValueOnce([token]);
+
+    await batchDeployTokens([input]);
+    await Promise.resolve();
+
+    expect(eventBus.publish).toHaveBeenCalledWith(
+      "token.deployed",
+      expect.objectContaining({
+        tokenAddress: token.address,
+        txHash: expect.stringMatching(/^[0-9a-f]{64}$/i),
+      })
+    );
+  });
+
   it("serialises BigInt fields as strings in the succeeded array", async () => {
     const { batchDeployTokens } = await import("../batchTokenDeployService");
 

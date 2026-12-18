@@ -107,6 +107,31 @@ describe('useTokenDeploy — wallet-signed flow', () => {
     expect(mockDeployToken).toHaveBeenCalledTimes(1);
   });
 
+  it('retains deployment recovery checkpoint when wallet signing is cancelled', async () => {
+    const { DeploymentRecoveryStorage } = await import('../../services/DeploymentRecoveryStorage');
+    const checkpoint = {
+      step: 'ipfs_uploaded' as const,
+      createdAt: new Date().toISOString(),
+      formData: validParams,
+      ipfsCid: 'QmRecoverable',
+      network: 'testnet' as const,
+      walletAddress: WALLET,
+    };
+    DeploymentRecoveryStorage.saveCheckpoint(checkpoint);
+    mockDeployToken.mockRejectedValueOnce(new Error('User rejected signing'));
+    const { result } = renderHook(() => useTokenDeploy('testnet'));
+
+    await act(async () => {
+      try { await result.current.deploy({ ...validParams, metadataUri: 'ipfs://QmRecoverable' }); }
+      catch {}
+    });
+
+    expect(result.current.error).toMatchObject({ code: 'WALLET_REJECTED' });
+    expect(DeploymentRecoveryStorage.loadCheckpoint()).toMatchObject({
+      step: 'ipfs_uploaded', ipfsCid: 'QmRecoverable', walletAddress: WALLET,
+    });
+  });
+
   it('retry reuses lastParams without regenerating stale values', async () => {
     mockDeployToken.mockRejectedValueOnce(new Error('network error'));
     mockDeployToken.mockResolvedValueOnce(serviceResult);

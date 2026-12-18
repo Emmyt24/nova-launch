@@ -187,11 +187,25 @@ export class WebhookDeliveryService {
     // enqueue() calls wait their turn rather than starting immediately —
     // this is the back-pressure mechanism for high subscription counts.
     this.reportPoolMetrics();
-    await Promise.allSettled(
+    const results = await Promise.allSettled(
       subscriptions.map((subscription) =>
         this.pool.enqueue({ subscription, event, data, correlationId: cid, requestId })
       )
     );
+    // A rejected task means its terminal failure could not be recorded
+    // (e.g. dead-letter write failed). Surface it to operators; the job is
+    // never silently acknowledged.
+    results.forEach((result, index) => {
+      if (result.status === "rejected") {
+        const reason = result.reason;
+        logger.error('webhook.dispatch.unrecorded_failure', {
+          correlationId: cid,
+          subscriptionId: subscriptions[index].id,
+          webhookEvent: event,
+          error: reason instanceof Error ? reason.message : String(reason),
+        });
+      }
+    });
     this.reportPoolMetrics();
   }
 
@@ -499,7 +513,10 @@ export class WebhookDeliveryService {
         lastError
       );
 
-      // Route exhausted deliveries to dead-letter store
+      // Route exhausted deliveries to dead-letter store. The record must be
+      // persisted before this delivery is considered finished: if the write
+      // fails, the error propagates so the queue job is not acknowledged and
+      // the terminal failure is not silently lost.
       if (!success && attempts >= MAX_RETRIES) {
         try {
           const deadLetterId = await webhookDeadLetterService.storeDeadLetter(
@@ -524,6 +541,7 @@ export class WebhookDeliveryService {
             subscriptionId: subscription.id,
             error: dlError instanceof Error ? dlError.message : String(dlError),
           });
+          throw dlError;
         }
       } else if (!success) {
         logger.warn('webhook.failed', {

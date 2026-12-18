@@ -509,7 +509,7 @@ export class IntegrationMetrics {
 
   static recordEventProcessed(
     eventType: string,
-    status: "success" | "failure" | "error"
+    status: "success" | "failure" | "error" | "unsupported"
   ): void {
     eventsProcessedTotal.inc({ event_type: eventType, status });
   }

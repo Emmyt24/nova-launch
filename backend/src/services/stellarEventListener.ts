@@ -448,7 +448,16 @@ export class StellarEventListener {
       const normalized = decodeEvent(event);
 
       if (normalized.kind === 'unknown') {
-        // Already logged by decodeEvent; nothing more to do.
+        // Unsupported topic/version: skip the event (no projection write, cursor
+        // still advances) but make it observable so operators can spot a
+        // contract upgrade that the decoder registry does not cover yet.
+        // Only the topic and ledger identifiers are logged — never the payload.
+        logger.warn("Unsupported event version routed to recovery path", {
+          topic: normalized.topic,
+          eventId: event.id,
+          ledger: event.ledger,
+        });
+        IntegrationMetrics.recordEventProcessed('unknown', 'unsupported');
         return;
       }
 

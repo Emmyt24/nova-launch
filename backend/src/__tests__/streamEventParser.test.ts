@@ -1,6 +1,6 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { PrismaClient, StreamStatus } from '@prisma/client';
-import { StreamEventParser } from '../services/streamEventParser';
+import { StreamEventParser, MAX_CHRONOLOGICAL_BATCH_SIZE } from '../services/streamEventParser';
 import { streamEventFixtures } from './fixtures/streamEvents';
 import claimFixtures from './fixtures/streamClaimDifferential.json';
 
@@ -833,5 +833,60 @@ describe('StreamClaim differential parity — shared fixture', () => {
     expect(stream!.status).toBe(StreamStatus.CLAIMED);
     // Stream total amount is preserved across multiple claim events.
     expect(stream!.amount).toEqual(BigInt(fixture.totalAmount));
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Chronological batch bound — pure unit tests, no real DB required.
+//
+// Verifies that processEventsInChronologicalOrder rejects oversized batches
+// before sorting or persisting anything, and still processes batches at the
+// limit.
+// ---------------------------------------------------------------------------
+
+describe('StreamEventParser — chronological batch size bound', () => {
+  const updateMock = vi.fn().mockResolvedValue({});
+  const mockPrisma = {
+    stream: { upsert: vi.fn(), update: updateMock },
+    streamWithdrawal: { upsert: vi.fn() },
+  } as unknown as PrismaClient;
+
+  const parser = new StreamEventParser(mockPrisma);
+
+  const buildMetadataEvents = (count: number) =>
+    Array.from({ length: count }, (_, i) => ({
+      type: 'metadata_updated' as const,
+      streamId: 1,
+      updater: 'GCREATOR',
+      hasMetadata: true,
+      metadata: `ipfs://${i}`,
+      txHash: `0x${i}`,
+      timestamp: new Date(i),
+    }));
+
+  beforeEach(() => {
+    updateMock.mockClear();
+  });
+
+  it('processes a batch exactly at the maximum size', async () => {
+    const events = buildMetadataEvents(MAX_CHRONOLOGICAL_BATCH_SIZE);
+
+    await expect(parser.processEventsInChronologicalOrder(events)).resolves.toBeUndefined();
+    expect(updateMock).toHaveBeenCalledTimes(MAX_CHRONOLOGICAL_BATCH_SIZE);
+  });
+
+  it('rejects a batch one event over the maximum before persisting anything', async () => {
+    const events = buildMetadataEvents(MAX_CHRONOLOGICAL_BATCH_SIZE + 1);
+
+    await expect(parser.processEventsInChronologicalOrder(events)).rejects.toThrow(RangeError);
+    await expect(parser.processEventsInChronologicalOrder(events)).rejects.toThrow(
+      `exceeds maximum of ${MAX_CHRONOLOGICAL_BATCH_SIZE}`
+    );
+    expect(updateMock).not.toHaveBeenCalled();
+  });
+
+  it('accepts an empty batch without persisting anything', async () => {
+    await expect(parser.processEventsInChronologicalOrder([])).resolves.toBeUndefined();
+    expect(updateMock).not.toHaveBeenCalled();
   });
 });

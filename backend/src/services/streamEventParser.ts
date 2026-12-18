@@ -27,6 +27,13 @@ import { StreamCreatedEvent, StreamClaimedEvent, StreamCancelledEvent, StreamMet
  * the authorization model for off-chain metadata updates.
  */
 
+/**
+ * Maximum number of events accepted by `processEventsInChronologicalOrder` in
+ * a single call. Larger batches are rejected before sorting or persisting, so
+ * an oversized input cannot force unbounded memory use or a long write burst.
+ */
+export const MAX_CHRONOLOGICAL_BATCH_SIZE = 1000;
+
 export class StreamEventParser {
   constructor(private prisma: PrismaClient) {}
 
@@ -148,12 +155,22 @@ export class StreamEventParser {
 
   /**
    * Process events in timestamp order for chronological correctness.
+   *
+   * Throws a `RangeError` without persisting anything when the batch holds more
+   * than `MAX_CHRONOLOGICAL_BATCH_SIZE` events. Callers should split larger
+   * inputs into multiple calls.
    */
   async processEventsInChronologicalOrder(
     events: Array<
       StreamCreatedEvent | StreamClaimedEvent | StreamCancelledEvent | StreamMetadataUpdatedEvent
     >
   ): Promise<void> {
+    if (events.length > MAX_CHRONOLOGICAL_BATCH_SIZE) {
+      throw new RangeError(
+        `Chronological batch size ${events.length} exceeds maximum of ${MAX_CHRONOLOGICAL_BATCH_SIZE}`
+      );
+    }
+
     const sorted = [...events].sort(
       (a, b) => a.timestamp.getTime() - b.timestamp.getTime()
     );

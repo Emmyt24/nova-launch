@@ -61,14 +61,29 @@ export const tokenCreationIdempotency = createIdempotencyMiddleware(undefined, {
   keyScope: (req) => (req as TenantRequest).tenant?.id,
 });
 
+/** Maximum length of the free-text `q` filter (token names are capped at 100). */
+const MAX_SEARCH_QUERY_LENGTH = 100;
+/** Upper bound for supply filters: Postgres BIGINT max, the column type of `totalSupply`. */
+const MAX_SUPPLY_FILTER = BigInt("9223372036854775807");
+
+// Digits-only supply filter, bounded so it always fits the BIGINT column.
+// Out-of-range values are rejected with 400 rather than failing in the DB.
+const supplyFilterSchema = z
+  .string()
+  .regex(/^\d{1,19}$/, "must be a non-negative integer string of at most 19 digits")
+  .refine(
+    (value) => !/^\d{1,19}$/.test(value) || BigInt(value) <= MAX_SUPPLY_FILTER,
+    "must not exceed the maximum token supply"
+  );
+
 // Validation schema for search parameters
 // `creator` is intentionally omitted — the tenant scope always sets it.
 const searchParamsSchema = z.object({
-  q: z.string().optional(),
+  q: z.string().max(MAX_SEARCH_QUERY_LENGTH, `q must be ${MAX_SEARCH_QUERY_LENGTH} characters or fewer`).optional(),
   startDate: z.string().datetime().optional(),
   endDate: z.string().datetime().optional(),
-  minSupply: z.string().regex(/^\d+$/).optional(),
-  maxSupply: z.string().regex(/^\d+$/).optional(),
+  minSupply: supplyFilterSchema.optional(),
+  maxSupply: supplyFilterSchema.optional(),
   hasBurns: z.enum(["true", "false"]).optional(),
   sortBy: z.enum(["created", "burned", "supply", "name"]).default("created"),
   sortOrder: z.enum(["asc", "desc"]).default("desc"),

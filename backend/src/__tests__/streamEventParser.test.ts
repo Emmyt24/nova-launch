@@ -665,6 +665,61 @@ describe('StreamEventParser', () => {
       expect(stream?.status).toBe(StreamStatus.CLAIMED);
       expect(stream?.claimedAt).toEqual(claimed.timestamp);
     });
+
+    it('should reconcile a metadata update that precedes its creation within the same batch', async () => {
+      const streamId = 502;
+      const metadataEarly = {
+        type: 'metadata_updated' as const,
+        streamId,
+        updater: 'GCREATOR',
+        hasMetadata: true,
+        metadata: 'ipfs://early-update',
+        txHash: '0xearlymeta',
+        timestamp: new Date(500),
+      };
+
+      const created = {
+        type: 'created' as const,
+        streamId,
+        creator: 'GCREATOR',
+        recipient: 'GRECIPIENT',
+        amount: '1000',
+        hasMetadata: true,
+        metadata: 'ipfs://initial',
+        txHash: '0xcreated3',
+        timestamp: new Date(1000),
+      };
+
+      // The metadata update's timestamp sorts before the creation; it must not
+      // fail with a missing-stream error and must be applied on top of creation.
+      await expect(
+        parser.processEventsInChronologicalOrder([metadataEarly, created])
+      ).resolves.toBeUndefined();
+
+      const stream = await prisma.stream.findUnique({ where: { streamId } });
+      expect(stream?.creator).toBe('GCREATOR');
+      expect(stream?.amount).toBe(BigInt('1000'));
+      expect(stream?.metadata).toBe('ipfs://early-update');
+    });
+
+    it('should still reject a metadata update for a stream that was never created', async () => {
+      const orphanMetadata = {
+        type: 'metadata_updated' as const,
+        streamId: 503,
+        updater: 'GCREATOR',
+        hasMetadata: true,
+        metadata: 'ipfs://orphan',
+        txHash: '0xorphanmeta',
+        timestamp: new Date(500),
+      };
+
+      await expect(
+        parser.processEventsInChronologicalOrder([orphanMetadata])
+      ).rejects.toThrow();
+
+      const stream = await prisma.stream.findUnique({ where: { streamId: 503 } });
+      expect(stream).toBeNull();
+    });
   });
 });
 

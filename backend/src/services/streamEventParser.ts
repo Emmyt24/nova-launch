@@ -158,7 +158,22 @@ export class StreamEventParser {
       (a, b) => a.timestamp.getTime() - b.timestamp.getTime()
     );
 
-    for (const event of sorted) {
+    // Reconcile metadata updates that precede their stream's creation within
+    // this batch. The `created` event is the only source of the stream row, so
+    // any metadata_updated for a streamId created in the same batch is applied
+    // after that creation, preserving timestamp order among metadata updates.
+    const createdStreamIds = new Set(
+      events.filter((e) => e.type === 'created').map((e) => e.streamId)
+    );
+    const isDeferredMetadata = (
+      e: StreamCreatedEvent | StreamClaimedEvent | StreamCancelledEvent | StreamMetadataUpdatedEvent
+    ): boolean => e.type === 'metadata_updated' && createdStreamIds.has(e.streamId);
+    const ordered = [
+      ...sorted.filter((e) => !isDeferredMetadata(e)),
+      ...sorted.filter((e) => isDeferredMetadata(e)),
+    ];
+
+    for (const event of ordered) {
       await this.parseEvent(event);
     }
   }

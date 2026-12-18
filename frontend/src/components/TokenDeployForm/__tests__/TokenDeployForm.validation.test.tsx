@@ -220,6 +220,20 @@ describe('TokenDeployForm – validation rules', () => {
             renderBasicStep();
             expect(field('decimals').value).toBe('7');
         });
+
+        it('keeps the selected decimal boundary when moving to review and deploying', async () => {
+            renderBasicStep(connectedWallet);
+            fillValidBasicInfo({ decimals: '18' });
+            fireEvent.click(nextButton());
+
+            expect(screen.getByText('Review & Deploy')).toBeInTheDocument();
+            fireEvent.click(screen.getByRole('button', { name: 'Deploy Token' }));
+
+            await waitFor(() => expect(deployMock).toHaveBeenCalledTimes(1));
+            expect(deployMock.mock.calls[0][0].decimals).toBe(18);
+        });
+
+
     });
 
     describe('initial supply', () => {

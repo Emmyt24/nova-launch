@@ -265,6 +265,8 @@ export class Database {
     resource?: string;
     startDate?: Date;
     endDate?: Date;
+    /** Keyset position: only rows strictly after this (timestamp, id) in newest-first order. */
+    cursor?: { timestamp: Date; id: string };
     skip: number;
     take: number;
   }): Promise<{ logs: AuditLog[]; total: number }> {
@@ -282,9 +284,20 @@ export class Database {
         : {}),
     };
 
+    // `total` counts the whole filtered set; the cursor only narrows which page is fetched.
+    const pageWhere = query.cursor
+      ? {
+          ...where,
+          OR: [
+            { timestamp: { lt: query.cursor.timestamp } },
+            { timestamp: query.cursor.timestamp, id: { lt: query.cursor.id } },
+          ],
+        }
+      : where;
+
     const [rows, total] = await Promise.all([
       prisma.adminAuditLog.findMany({
-        where,
+        where: pageWhere,
         orderBy: [{ timestamp: "desc" }, { id: "desc" }],
         skip: query.skip,
         take: query.take,

@@ -4,6 +4,7 @@ import { Database } from "../../config/database";
 import { authenticateAdmin, requireRole } from "../../middleware/auth";
 import { successResponse, errorResponse } from "../../utils/response";
 import { parseLimit, parseNonNegativeInt } from "../../utils/pagination";
+import { getCorrelationId, getRequestId } from "../../lib/async-context";
 
 const router = Router();
 
@@ -11,6 +12,51 @@ export const DEFAULT_AUDIT_PAGE_SIZE = 50;
 export const MAX_AUDIT_PAGE_SIZE = 200;
 
 const requireAuditAccess = requireRole("admin", "super_admin");
+
+const MAX_AUDIT_CURSOR_LENGTH = 512;
+
+/**
+ * Opaque cursor for keyset pagination over the (timestamp desc, id desc) ordering: the position
+ * of the last row of a page. Unlike an offset, it does not shift when rows are inserted while a
+ * client is paging.
+ */
+function encodeAuditCursor(log: { timestamp: Date | string; id: string }): string | null {
+  const at = new Date(log.timestamp);
+  if (Number.isNaN(at.getTime()) || !log.id) return null;
+  return Buffer.from(JSON.stringify({ t: at.toISOString(), i: log.id })).toString("base64url");
+}
+
+function decodeAuditCursor(raw: string): { timestamp: Date; id: string } | null {
+  try {
+    const parsed = JSON.parse(Buffer.from(raw, "base64url").toString("utf8"));
+    if (
+      typeof parsed?.t === "string" &&
+      typeof parsed?.i === "string" &&
+      parsed.i.length > 0 &&
+      parsed.i.length <= 128
+    ) {
+      const timestamp = new Date(parsed.t);
+      if (!Number.isNaN(timestamp.getTime()) && timestamp.toISOString() === parsed.t) {
+        return { timestamp, id: parsed.i };
+      }
+    }
+  } catch {
+    // fall through: not a cursor we issued
+  }
+  return null;
+}
+
+/**
+ * Success envelope that always carries the request's correlation and request identifiers, so an
+ * operator can tie an audit response to logs and traces. Omitted outside a request context.
+ */
+function auditSuccess<T>(data: T) {
+  const requestId = getRequestId();
+  return {
+    ...successResponse(data, getCorrelationId()),
+    ...(requestId && { requestId }),
+  };
+}
 
 // Validation schema
 const auditFilterSchema = z.object({
@@ -29,6 +75,12 @@ const auditQuerySchema = auditFilterSchema
   .extend({
     actor: z.string().min(1).optional(),
     page: z.string().regex(/^[1-9]\d*$/).optional(),
+    cursor: z
+      .string()
+      .min(1)
+      .max(MAX_AUDIT_CURSOR_LENGTH)
+      .refine((c) => decodeAuditCursor(c) !== null, { message: "cursor is invalid" })
+      .optional(),
   })
   .refine((q) => !q.limit || Number(q.limit) >= 1, {
     message: "limit must be at least 1",
@@ -41,6 +93,10 @@ const auditQuerySchema = auditFilterSchema
   .refine((q) => !(q.page && q.offset), {
     message: "Use either page or offset, not both",
     path: ["page"],
+  })
+  .refine((q) => !(q.cursor && (q.page || q.offset)), {
+    message: "Use either cursor or page/offset, not both",
+    path: ["cursor"],
   })
   .refine(
     (q) =>
@@ -69,26 +125,51 @@ router.get("/", authenticateAdmin, requireAuditAccess, async (req, res) => {
         ? (page - 1) * limit
         : (parseNonNegativeInt(filters.offset) ?? 0);
 
-    const { logs, total } = await Database.queryAuditLogs({
+    const cursor = filters.cursor ? decodeAuditCursor(filters.cursor) ?? undefined : undefined;
+
+    const { logs: fetched, total } = await Database.queryAuditLogs({
       adminId: filters.actor ?? filters.adminId,
       action: filters.action,
       resource: filters.resource,
       startDate: filters.startDate ? new Date(filters.startDate) : undefined,
       endDate: filters.endDate ? new Date(filters.endDate) : undefined,
-      skip: offset,
-      take: limit,
+      cursor,
+      skip: cursor ? 0 : offset,
+      // Cursor mode fetches one extra row to learn whether another page follows.
+      take: cursor ? limit + 1 : limit,
     });
 
+    if (cursor) {
+      const hasMore = fetched.length > limit;
+      const logs = fetched.slice(0, limit);
+      return res.json(
+        auditSuccess({
+          logs,
+          pagination: {
+            total,
+            limit,
+            hasMore,
+            nextCursor: hasMore ? encodeAuditCursor(logs[logs.length - 1]) ?? null : null,
+          },
+        })
+      );
+    }
+
+    const hasMore = offset + limit < total;
+    const nextCursor =
+      hasMore && fetched.length > 0 ? encodeAuditCursor(fetched[fetched.length - 1]) : null;
     res.json(
-      successResponse({
-        logs,
+      auditSuccess({
+        logs: fetched,
         pagination: {
           total,
           limit,
           offset,
           page: Math.floor(offset / limit) + 1,
           totalPages: Math.ceil(total / limit),
-          hasMore: offset + limit < total,
+          hasMore,
+          // Lets an offset-paging client switch to stable cursor paging from any page.
+          ...(nextCursor ? { nextCursor } : {}),
         },
       })
     );
@@ -138,7 +219,7 @@ router.get("/export", authenticateAdmin, requireAuditAccess, async (req, res) =>
       "Content-Disposition",
       `attachment; filename="audit_logs_${Date.now()}.json"`
     );
-    res.json(successResponse(exportData));
+    res.json(auditSuccess(exportData));
   } catch (error) {
     console.error("Error exporting audit logs:", error);
     res.status(500).json(

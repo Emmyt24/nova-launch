@@ -29,6 +29,7 @@ describe('StreamEventParser — malformed-payload guard', () => {
       upsert: withdrawalUpsertMock,
     },
     stream: {
+      findUnique: vi.fn().mockResolvedValue(null),
       upsert: upsertMock,
       update: updateMock,
     },
@@ -347,6 +348,139 @@ describe('StreamEventParser — malformed-payload guard', () => {
 
 const prisma = new PrismaClient();
 const parser = new StreamEventParser(prisma);
+
+// ---------------------------------------------------------------------------
+// Terminal-state guard — pure unit tests, no real DB required.
+//
+// CANCELLED is terminal. Lifecycle events that arrive after cancellation must
+// not move the projection row (status / claimedAt / cancelledAt). Withdrawal
+// records remain idempotent per (streamId, txHash, transactionType).
+// ---------------------------------------------------------------------------
+
+describe('StreamEventParser — stale events after terminal state', () => {
+  const findUniqueMock = vi.fn();
+  const upsertMock = vi.fn().mockResolvedValue({});
+  const updateMock = vi.fn().mockResolvedValue({});
+  const withdrawalUpsertMock = vi.fn(async (_args: any) => ({}));
+
+  const mockPrisma = {
+    stream: {
+      findUnique: findUniqueMock,
+      upsert: upsertMock,
+      update: updateMock,
+    },
+    streamWithdrawal: {
+      upsert: withdrawalUpsertMock,
+    },
+  } as unknown as PrismaClient;
+
+  const parser = new StreamEventParser(mockPrisma);
+
+  beforeEach(() => {
+    findUniqueMock.mockReset();
+    upsertMock.mockClear();
+    updateMock.mockClear();
+    withdrawalUpsertMock.mockClear();
+  });
+
+  it('stale claimed event after CANCELLED does not update the stream row', async () => {
+    findUniqueMock.mockResolvedValue({ status: StreamStatus.CANCELLED });
+
+    await parser.parseClaimedEvent({
+      type: 'claimed',
+      streamId: 401,
+      recipient: 'GRECIPIENT',
+      amount: '100',
+      txHash: '0xstaleclaim',
+      timestamp: new Date('2026-05-01T00:00:00Z'),
+    });
+
+    expect(findUniqueMock).toHaveBeenCalledWith({
+      where: { streamId: 401 },
+      select: { status: true },
+    });
+    expect(updateMock).not.toHaveBeenCalled();
+    // Withdrawal ledger stays idempotent and is still keyed by txHash.
+    expect(withdrawalUpsertMock).toHaveBeenCalledOnce();
+    expect((withdrawalUpsertMock.mock.calls[0][0] as any).where.streamId_txHash_transactionType).toEqual({
+      streamId: 401,
+      txHash: '0xstaleclaim',
+      transactionType: StreamWithdrawalType.CLAIMED,
+    });
+  });
+
+  it('repeated cancelled event after CANCELLED keeps the original cancelledAt', async () => {
+    findUniqueMock.mockResolvedValue({ status: StreamStatus.CANCELLED });
+
+    await parser.parseCancelledEvent({
+      type: 'cancelled',
+      streamId: 402,
+      creator: 'GCREATOR',
+      refundAmount: '0',
+      txHash: '0xrepeatcancel',
+      timestamp: new Date('2026-05-02T00:00:00Z'),
+    });
+
+    expect(updateMock).not.toHaveBeenCalled();
+    expect(withdrawalUpsertMock).toHaveBeenCalledOnce();
+  });
+
+  it('claimed event on a CLAIMED stream still updates (partial claims are not terminal)', async () => {
+    findUniqueMock.mockResolvedValue({ status: StreamStatus.CLAIMED });
+    const claimedAt = new Date('2026-05-03T00:00:00Z');
+
+    await parser.parseClaimedEvent({
+      type: 'claimed',
+      streamId: 403,
+      recipient: 'GRECIPIENT',
+      amount: '50',
+      txHash: '0xsecondclaim',
+      timestamp: claimedAt,
+    });
+
+    expect(updateMock).toHaveBeenCalledOnce();
+    expect((updateMock.mock.calls[0][0] as any).data).toEqual({
+      status: StreamStatus.CLAIMED,
+      claimedAt,
+    });
+  });
+
+  it('cancelled event on a CREATED stream still transitions to CANCELLED', async () => {
+    findUniqueMock.mockResolvedValue({ status: StreamStatus.CREATED });
+    const cancelledAt = new Date('2026-05-04T00:00:00Z');
+
+    await parser.parseCancelledEvent({
+      type: 'cancelled',
+      streamId: 404,
+      creator: 'GCREATOR',
+      refundAmount: '900',
+      txHash: '0xfirstcancel',
+      timestamp: cancelledAt,
+    });
+
+    expect(updateMock).toHaveBeenCalledOnce();
+    expect((updateMock.mock.calls[0][0] as any).data).toEqual({
+      status: StreamStatus.CANCELLED,
+      cancelledAt,
+    });
+  });
+
+  it('missing stream row still surfaces the update failure to the caller', async () => {
+    findUniqueMock.mockResolvedValue(null);
+    updateMock.mockRejectedValueOnce(new Error('Record to update not found.'));
+
+    await expect(
+      parser.parseClaimedEvent({
+        type: 'claimed',
+        streamId: 405,
+        recipient: 'GRECIPIENT',
+        amount: '10',
+        txHash: '0xmissing',
+        timestamp: new Date('2026-05-05T00:00:00Z'),
+      })
+    ).rejects.toThrow('Record to update not found.');
+  });
+});
 
 describe('StreamEventParser', () => {
   beforeEach(async () => {

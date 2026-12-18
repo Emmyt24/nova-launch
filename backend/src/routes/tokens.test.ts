@@ -509,6 +509,23 @@ describe("GET /api/tokens/search", () => {
     expect(response.body.error.message).toBe("Invalid parameters");
   });
 
+  it("should return the standard error envelope for query validation failures", async () => {
+    const response = await withTenant(
+      request(app).get("/api/tokens/search?sortBy=invalid")
+    );
+
+    expect(response.status).toBe(400);
+    expect(response.body).toMatchObject({
+      success: false,
+      error: {
+        code: "VALIDATION_ERROR",
+        message: "Invalid parameters",
+      },
+    });
+    expect(Array.isArray(response.body.error.details)).toBe(true);
+    expect(typeof response.body.timestamp).toBe("string");
+  });
+
   it("should return validation error for invalid date format", async () => {
     const response = await withTenant(
       request(app).get("/api/tokens/search?startDate=not-a-date")

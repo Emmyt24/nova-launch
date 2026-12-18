@@ -41,7 +41,13 @@ router.use((req: Request, res: Response, next) => {
   if (validator) {
     const result = validator.safeParse(req.query);
     if (!result.success) {
-      return errorResponse(res, ErrorCode.INVALID_INPUT, result.error);
+      return sendError(
+        res,
+        400,
+        ErrorCode.VALIDATION_ERROR,
+        "Invalid parameters",
+        result.error.issues
+      );
     }
     // Overwrite query with parsed (typed) values
     req.query = result.data as any;

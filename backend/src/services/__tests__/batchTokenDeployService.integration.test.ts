@@ -245,6 +245,21 @@ describe("batchDeployTokens — via module-level mock of callStellarDeploy", () 
     );
   });
 
+  it("uses null for an unavailable Stellar transaction hash", async () => {
+    const { batchDeployTokens } = await import("../batchTokenDeployService");
+    const { eventBus } = await import("../eventBus");
+    const token = makePrismaToken("NOHASH");
+    vi.mocked(prisma.$transaction).mockResolvedValueOnce([token]);
+
+    await batchDeployTokens([makeInput("NOHASH")]);
+    await Promise.resolve();
+
+    expect(eventBus.publish).toHaveBeenCalledWith(
+      "token.deployed",
+      expect.objectContaining({ tokenAddress: token.address, txHash: null })
+    );
+  });
+
   it("emits token.deployed events with GraphQL subscription schema (creatorAddress for tenant scoping)", async () => {
     const { batchDeployTokens } = await import("../batchTokenDeployService");
     const { eventBus } = await import("../eventBus");

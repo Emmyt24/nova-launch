@@ -1,7 +1,83 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { PrismaClient, StreamStatus } from '@prisma/client';
-import { StreamEventParser } from '../services/streamEventParser';
+import { StreamEventParser, parseStreamAmount } from '../services/streamEventParser';
 import { streamEventFixtures } from './fixtures/streamEvents';
+
+describe('parseStreamAmount — amount validation before BigInt conversion', () => {
+  it('accepts zero and large unsigned integer strings', () => {
+    expect(parseStreamAmount('0', 'amount')).toBe(0n);
+    expect(parseStreamAmount('1000', 'amount')).toBe(1000n);
+    const u128Max = '340282366920938463463374607431768211455';
+    expect(parseStreamAmount(u128Max, 'amount')).toBe(BigInt(u128Max));
+  });
+
+  it.each([
+    ['empty string', ''],
+    ['negative', '-1'],
+    ['leading plus', '+1'],
+    ['whitespace', ' 1 '],
+    ['fractional', '1.5'],
+    ['exponent', '1e3'],
+    ['hex', '0x10'],
+    ['trailing junk', '12abc'],
+    ['number type', 12345],
+    ['null', null],
+    ['undefined', undefined],
+  ])('rejects %s without echoing the value', (_label, value) => {
+    expect(() => parseStreamAmount(value, 'amount')).toThrow(
+      'Invalid stream event amount: amount must be an unsigned integer string'
+    );
+  });
+
+  it('does not write to the database when a claimed amount is malformed', async () => {
+    const streamUpdate = vi.fn();
+    const withdrawalUpsert = vi.fn();
+    const prisma = {
+      stream: { update: streamUpdate },
+      streamWithdrawal: { upsert: withdrawalUpsert },
+    } as unknown as PrismaClient;
+    const parser = new StreamEventParser(prisma);
+
+    await expect(
+      parser.parseEvent({
+        type: 'claimed',
+        streamId: 300,
+        recipient: 'GRECIPIENT',
+        amount: 'not-a-number',
+        txHash: '0xbad',
+        timestamp: new Date(),
+      })
+    ).rejects.toThrow('Invalid stream event amount');
+
+    expect(streamUpdate).not.toHaveBeenCalled();
+    expect(withdrawalUpsert).not.toHaveBeenCalled();
+  });
+
+  it('does not write to the database when a cancelled refundAmount is malformed', async () => {
+    const streamUpdate = vi.fn();
+    const withdrawalUpsert = vi.fn();
+    const prisma = {
+      stream: { update: streamUpdate },
+      streamWithdrawal: { upsert: withdrawalUpsert },
+    } as unknown as PrismaClient;
+    const parser = new StreamEventParser(prisma);
+
+    await expect(
+      parser.parseEvent({
+        type: 'cancelled',
+        streamId: 301,
+        creator: 'GCREATOR',
+        refundAmount: '-5',
+        txHash: '0xbad2',
+        timestamp: new Date(),
+      })
+    ).rejects.toThrow('refundAmount');
+
+    expect(streamUpdate).not.toHaveBeenCalled();
+    expect(withdrawalUpsert).not.toHaveBeenCalled();
+  });
+});
+
 import claimFixtures from './fixtures/streamClaimDifferential.json';
 
 // ---------------------------------------------------------------------------
@@ -31,6 +107,7 @@ describe('StreamEventParser — malformed-payload guard', () => {
       upsert: upsertMock,
       update: updateMock,
     },
+    $transaction: vi.fn(async (cb: (tx: unknown) => unknown) => cb(mockPrisma)),
   } as unknown as PrismaClient;
 
   const parser = new StreamEventParser(mockPrisma);
@@ -81,7 +158,7 @@ describe('StreamEventParser — malformed-payload guard', () => {
       expectRejection: true,
     },
     {
-      label: 'created event with negative amount string (should store as-is)',
+      label: 'created event with negative amount string',
       event: {
         type: 'created',
         streamId: 200,
@@ -93,9 +170,53 @@ describe('StreamEventParser — malformed-payload guard', () => {
         txHash: '0xneg',
         timestamp: new Date(),
       },
-      // BigInt('-999') is valid — Prisma would receive it; we just verify no
-      // exception is thrown by the parser layer itself.
-      expectRejection: false,
+      // On-chain amounts are unsigned; reject before BigInt conversion.
+      expectRejection: true,
+    },
+    {
+      label: 'created event with non-numeric amount string',
+      event: {
+        type: 'created',
+        streamId: 204,
+        creator: 'GCREATOR',
+        recipient: 'GRECIPIENT',
+        amount: '12abc',
+        hasMetadata: false,
+        metadata: null,
+        txHash: '0xnan',
+        timestamp: new Date(),
+      },
+      expectRejection: true,
+    },
+    {
+      label: 'created event with fractional amount string',
+      event: {
+        type: 'created',
+        streamId: 205,
+        creator: 'GCREATOR',
+        recipient: 'GRECIPIENT',
+        amount: '1.5',
+        hasMetadata: false,
+        metadata: null,
+        txHash: '0xfrac',
+        timestamp: new Date(),
+      },
+      expectRejection: true,
+    },
+    {
+      label: 'created event with empty amount string',
+      event: {
+        type: 'created',
+        streamId: 206,
+        creator: 'GCREATOR',
+        recipient: 'GRECIPIENT',
+        amount: '',
+        hasMetadata: false,
+        metadata: null,
+        txHash: '0xempty',
+        timestamp: new Date(),
+      },
+      expectRejection: true,
     },
     {
       label: 'created event with missing timestamp',
@@ -134,9 +255,8 @@ describe('StreamEventParser — malformed-payload guard', () => {
         txHash: '0xabc',
         timestamp: new Date(),
       },
-      // Parser passes amount through to Prisma; type coercion depends on Prisma
-      // layer. Parser itself does not throw.
-      expectRejection: false,
+      // StreamClaimedEvent.amount is typed as string; reject before writing.
+      expectRejection: true,
     },
     {
       label: 'cancelled event with missing creator',
@@ -833,5 +953,201 @@ describe('StreamClaim differential parity — shared fixture', () => {
     expect(stream!.status).toBe(StreamStatus.CLAIMED);
     // Stream total amount is preserved across multiple claim events.
     expect(stream!.amount).toEqual(BigInt(fixture.totalAmount));
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Atomicity — stream lifecycle projection and withdrawal record are applied in
+// one database transaction. The fake below commits staged writes only when the
+// transaction callback resolves, so a failure leaves no partial state behind.
+// ---------------------------------------------------------------------------
+
+function createTransactionalPrisma(options: {
+  failStreamUpdate?: boolean;
+  failWithdrawal?: boolean;
+} = {}) {
+  const statuses = new Map<number, string>();
+  const withdrawals: Array<Record<string, unknown>> = [];
+  const upserts: Array<Record<string, unknown>> = [];
+
+  const $transaction = vi.fn(async (fn: (tx: unknown) => Promise<unknown>) => {
+    const stagedStatuses = new Map<number, string>();
+    const stagedWithdrawals: Array<Record<string, unknown>> = [];
+    const tx = {
+      stream: {
+        update: vi.fn(async ({ where, data }: any) => {
+          if (options.failStreamUpdate) {
+            throw new Error('Record to update not found.');
+          }
+          stagedStatuses.set(where.streamId, data.status);
+          return {};
+        }),
+      },
+      streamWithdrawal: {
+        upsert: vi.fn(async (args: any) => {
+          upserts.push(args);
+          if (options.failWithdrawal) {
+            throw new Error('withdrawal write failed');
+          }
+          stagedWithdrawals.push(args.create);
+          return args.create;
+        }),
+      },
+    };
+
+    // Throws here on failure, so nothing below is committed.
+    const result = await fn(tx);
+
+    stagedStatuses.forEach((status, streamId) => statuses.set(streamId, status));
+    withdrawals.push(...stagedWithdrawals);
+    return result;
+  });
+
+  // Root client exposes only $transaction: any write made outside the
+  // transaction callback would throw instead of silently bypassing atomicity.
+  const prisma = { $transaction } as unknown as PrismaClient;
+  return { prisma, $transaction, statuses, withdrawals, upserts };
+}
+
+describe('StreamEventParser — lifecycle + withdrawal transaction', () => {
+  it('claimed: status update and withdrawal commit together in one transaction', async () => {
+    const { prisma, $transaction, statuses, withdrawals, upserts } = createTransactionalPrisma();
+    const parser = new StreamEventParser(prisma);
+    const claimedAt = new Date('2026-04-01T00:00:00Z');
+
+    await parser.parseEvent({
+      type: 'claimed',
+      streamId: 401,
+      recipient: 'GRECIPIENT_TX',
+      amount: '1000',
+      txHash: '0xtx-claim',
+      timestamp: claimedAt,
+    });
+
+    expect($transaction).toHaveBeenCalledOnce();
+    expect(statuses.get(401)).toBe(StreamStatus.CLAIMED);
+    expect(withdrawals).toHaveLength(1);
+    expect(withdrawals[0]).toMatchObject({
+      streamId: 401,
+      transactionType: 'CLAIMED',
+      amount: 1000n,
+      recipient: 'GRECIPIENT_TX',
+      txHash: '0xtx-claim',
+      timestamp: claimedAt,
+    });
+    // Replay safety: keyed on (streamId, txHash, transactionType) with a no-op update.
+    expect(upserts[0].where).toEqual({
+      streamId_txHash_transactionType: {
+        streamId: 401,
+        txHash: '0xtx-claim',
+        transactionType: 'CLAIMED',
+      },
+    });
+    expect(upserts[0].update).toEqual({});
+  });
+
+  it('claimed: withdrawal failure rolls back the status update and surfaces the error', async () => {
+    const { prisma, statuses, withdrawals } = createTransactionalPrisma({ failWithdrawal: true });
+    const parser = new StreamEventParser(prisma);
+
+    await expect(
+      parser.parseEvent({
+        type: 'claimed',
+        streamId: 402,
+        recipient: 'GRECIPIENT_TX',
+        amount: '1000',
+        txHash: '0xtx-claim-fail',
+        timestamp: new Date(),
+      })
+    ).rejects.toThrow('withdrawal write failed');
+
+    expect(statuses.has(402)).toBe(false);
+    expect(withdrawals).toHaveLength(0);
+  });
+
+  it('claimed: stream update failure prevents the withdrawal and surfaces the error', async () => {
+    const { prisma, statuses, withdrawals, upserts } = createTransactionalPrisma({
+      failStreamUpdate: true,
+    });
+    const parser = new StreamEventParser(prisma);
+
+    await expect(
+      parser.parseEvent({
+        type: 'claimed',
+        streamId: 403,
+        recipient: 'GRECIPIENT_TX',
+        amount: '1000',
+        txHash: '0xtx-claim-missing',
+        timestamp: new Date(),
+      })
+    ).rejects.toThrow('Record to update not found.');
+
+    expect(upserts).toHaveLength(0);
+    expect(statuses.has(403)).toBe(false);
+    expect(withdrawals).toHaveLength(0);
+  });
+
+  it('cancelled: status update and refund withdrawal commit together in one transaction', async () => {
+    const { prisma, $transaction, statuses, withdrawals } = createTransactionalPrisma();
+    const parser = new StreamEventParser(prisma);
+    const cancelledAt = new Date('2026-04-02T00:00:00Z');
+
+    await parser.parseEvent({
+      type: 'cancelled',
+      streamId: 404,
+      creator: 'GCREATOR_TX',
+      refundAmount: '250',
+      txHash: '0xtx-cancel',
+      timestamp: cancelledAt,
+    });
+
+    expect($transaction).toHaveBeenCalledOnce();
+    expect(statuses.get(404)).toBe(StreamStatus.CANCELLED);
+    expect(withdrawals).toHaveLength(1);
+    expect(withdrawals[0]).toMatchObject({
+      streamId: 404,
+      transactionType: 'CANCELLED',
+      amount: 250n,
+      recipient: 'GCREATOR_TX',
+      txHash: '0xtx-cancel',
+      timestamp: cancelledAt,
+    });
+  });
+
+  it('cancelled: withdrawal failure rolls back the status update and surfaces the error', async () => {
+    const { prisma, statuses, withdrawals } = createTransactionalPrisma({ failWithdrawal: true });
+    const parser = new StreamEventParser(prisma);
+
+    await expect(
+      parser.parseEvent({
+        type: 'cancelled',
+        streamId: 405,
+        creator: 'GCREATOR_TX',
+        refundAmount: '250',
+        txHash: '0xtx-cancel-fail',
+        timestamp: new Date(),
+      })
+    ).rejects.toThrow('withdrawal write failed');
+
+    expect(statuses.has(405)).toBe(false);
+    expect(withdrawals).toHaveLength(0);
+  });
+
+  it('malformed claimed amount is rejected before any transaction is opened', async () => {
+    const { prisma, $transaction } = createTransactionalPrisma();
+    const parser = new StreamEventParser(prisma);
+
+    await expect(
+      parser.parseEvent({
+        type: 'claimed',
+        streamId: 406,
+        recipient: 'GRECIPIENT_TX',
+        amount: '1.5',
+        txHash: '0xtx-bad-amount',
+        timestamp: new Date(),
+      })
+    ).rejects.toThrow('Invalid stream event amount');
+
+    expect($transaction).not.toHaveBeenCalled();
   });
 });

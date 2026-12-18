@@ -72,6 +72,30 @@ describe("POST /api/tokens/batch — Idempotency-Key", () => {
     expect(conflict.body).toEqual({ status: "PROCESSING", requestId: "key-concurrent" });
   });
 
+  it("atomically claims a key before concurrent deployments can both start", async () => {
+    let releaseDeployment!: () => void;
+    const deploymentGate = new Promise<void>((resolve) => { releaseDeployment = resolve; });
+    (batchDeployTokens as any).mockImplementation(async () => {
+      deployCount += 1;
+      await deploymentGate;
+      return { succeeded: [{ id: "atomic-token" }], failed: [] };
+    });
+
+    const firstRequest = post("key-atomic");
+    const secondRequest = post("key-atomic");
+    const firstResponsePromise = firstRequest;
+    const secondResponsePromise = secondRequest;
+    const secondResponse = await secondResponsePromise;
+
+    expect(secondResponse.status).toBe(409);
+    expect(batchDeployTokens).toHaveBeenCalledTimes(1);
+
+    releaseDeployment();
+    const firstResponse = await firstResponsePromise;
+    expect(firstResponse.status).toBe(200);
+    expect(batchDeployTokens).toHaveBeenCalledTimes(1);
+  });
+
   it("does not share a key between tenants", async () => {
     await post("key-shared", "TENANT-A");
     const other = await post("key-shared", "TENANT-B");

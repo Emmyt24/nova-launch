@@ -34,24 +34,44 @@ import { StreamCreatedEvent, StreamClaimedEvent, StreamCancelledEvent, StreamMet
  */
 export const MAX_CHRONOLOGICAL_BATCH_SIZE = 1000;
 
+/**
+ * Prisma error code for a unique-constraint violation.
+ */
+const UNIQUE_CONSTRAINT_CODE = 'P2002';
+
+/**
+ * `upsert` is not atomic: when two parsers race on the same event, both can
+ * find no row and both attempt the insert, and the loser fails with P2002. The
+ * unique key guarantees the row exists, so that conflict means the event was
+ * already applied by a concurrent parser and must not be applied again.
+ */
+function isAlreadyAppliedConflict(err: unknown): boolean {
+  return typeof err === 'object' && err !== null && (err as { code?: unknown }).code === UNIQUE_CONSTRAINT_CODE;
+}
+
 export class StreamEventParser {
   constructor(private prisma: PrismaClient) {}
 
   async parseCreatedEvent(event: StreamCreatedEvent): Promise<void> {
-    await this.prisma.stream.upsert({
-      where: { streamId: event.streamId },
-      create: {
-        streamId: event.streamId,
-        creator: event.creator,
-        recipient: event.recipient,
-        amount: BigInt(event.amount),
-        metadata: event.metadata,
-        status: StreamStatus.CREATED,
-        txHash: event.txHash,
-        createdAt: event.timestamp,
-      },
-      update: {}, // no-op on replay — creation fields are immutable
-    });
+    try {
+      await this.prisma.stream.upsert({
+        where: { streamId: event.streamId },
+        create: {
+          streamId: event.streamId,
+          creator: event.creator,
+          recipient: event.recipient,
+          amount: BigInt(event.amount),
+          metadata: event.metadata,
+          status: StreamStatus.CREATED,
+          txHash: event.txHash,
+          createdAt: event.timestamp,
+        },
+        update: {}, // no-op on replay — creation fields are immutable
+      });
+    } catch (err) {
+      // A concurrent parser created the same stream first; nothing left to apply.
+      if (!isAlreadyAppliedConflict(err)) throw err;
+    }
   }
 
   async parseClaimedEvent(event: StreamClaimedEvent): Promise<void> {
@@ -92,8 +112,10 @@ export class StreamEventParser {
   }
 
   /**
-   * Persist a single withdrawal transaction. Idempotent on replay: the same
-   * (streamId, txHash, transactionType) is never stored twice.
+   * Persist a single withdrawal transaction. Idempotent on replay and under
+   * concurrency: the same (streamId, txHash, transactionType) is never stored
+   * twice, and a racing insert that loses to another parser is treated as a
+   * no-op rather than an error.
    */
   private async recordWithdrawal(withdrawal: {
     streamId: number;
@@ -103,24 +125,29 @@ export class StreamEventParser {
     txHash: string;
     timestamp: Date;
   }): Promise<void> {
-    await this.prisma.streamWithdrawal.upsert({
-      where: {
-        streamId_txHash_transactionType: {
-          streamId: withdrawal.streamId,
-          txHash: withdrawal.txHash,
-          transactionType: withdrawal.transactionType,
+    try {
+      await this.prisma.streamWithdrawal.upsert({
+        where: {
+          streamId_txHash_transactionType: {
+            streamId: withdrawal.streamId,
+            txHash: withdrawal.txHash,
+            transactionType: withdrawal.transactionType,
+          },
         },
-      },
-      create: {
-        streamId: withdrawal.streamId,
-        transactionType: withdrawal.transactionType,
-        amount: BigInt(withdrawal.amount),
-        recipient: withdrawal.recipient,
-        txHash: withdrawal.txHash,
-        timestamp: withdrawal.timestamp,
-      },
-      update: {}, // no-op on replay — withdrawal records are immutable
-    });
+        create: {
+          streamId: withdrawal.streamId,
+          transactionType: withdrawal.transactionType,
+          amount: BigInt(withdrawal.amount),
+          recipient: withdrawal.recipient,
+          txHash: withdrawal.txHash,
+          timestamp: withdrawal.timestamp,
+        },
+        update: {}, // no-op on replay — withdrawal records are immutable
+      });
+    } catch (err) {
+      // A concurrent parser recorded the same withdrawal first; do not apply twice.
+      if (!isAlreadyAppliedConflict(err)) throw err;
+    }
   }
 
   async parseMetadataUpdatedEvent(event: StreamMetadataUpdatedEvent): Promise<void> {

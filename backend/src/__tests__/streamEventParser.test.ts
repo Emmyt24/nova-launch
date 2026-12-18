@@ -890,3 +890,101 @@ describe('StreamEventParser — chronological batch size bound', () => {
     expect(updateMock).not.toHaveBeenCalled();
   });
 });
+
+// ---------------------------------------------------------------------------
+// Concurrent parsers — pure unit tests, no real DB required.
+//
+// upsert is not atomic, so two parsers racing on the same event can both try
+// to insert. The loser gets P2002 and must treat the event as already applied
+// instead of failing or applying it again.
+// ---------------------------------------------------------------------------
+
+describe('StreamEventParser — concurrent parsers apply an event once', () => {
+  const uniqueConflict = () =>
+    Object.assign(new Error('Unique constraint failed'), { code: 'P2002' });
+
+  const createdEvent = {
+    type: 'created' as const,
+    streamId: 700,
+    creator: 'GCREATOR_CONCURRENT',
+    recipient: 'GRECIPIENT_CONCURRENT',
+    amount: '1000',
+    hasMetadata: false,
+    txHash: '0xcreate-concurrent',
+    timestamp: new Date('2026-04-01T00:00:00Z'),
+  };
+
+  const claimedEvent = {
+    type: 'claimed' as const,
+    streamId: 700,
+    recipient: 'GRECIPIENT_CONCURRENT',
+    amount: '1000',
+    txHash: '0xclaim-concurrent',
+    timestamp: new Date('2026-04-02T00:00:00Z'),
+  };
+
+  it('treats a lost withdrawal insert race (P2002) as already applied', async () => {
+    const withdrawalUpsert = vi.fn().mockRejectedValue(uniqueConflict());
+    const streamUpdate = vi.fn().mockResolvedValue({});
+    const parser = new StreamEventParser({
+      stream: { update: streamUpdate },
+      streamWithdrawal: { upsert: withdrawalUpsert },
+    } as unknown as PrismaClient);
+
+    await expect(parser.parseClaimedEvent(claimedEvent)).resolves.toBeUndefined();
+    expect(withdrawalUpsert).toHaveBeenCalledOnce();
+  });
+
+  it('treats a lost stream creation race (P2002) as already applied', async () => {
+    const streamUpsert = vi.fn().mockRejectedValue(uniqueConflict());
+    const parser = new StreamEventParser({
+      stream: { upsert: streamUpsert },
+      streamWithdrawal: { upsert: vi.fn() },
+    } as unknown as PrismaClient);
+
+    await expect(parser.parseCreatedEvent(createdEvent)).resolves.toBeUndefined();
+    expect(streamUpsert).toHaveBeenCalledOnce();
+  });
+
+  it('still surfaces non-conflict failures to the caller', async () => {
+    const parser = new StreamEventParser({
+      stream: { upsert: vi.fn().mockRejectedValue(new Error('connection lost')) },
+      streamWithdrawal: { upsert: vi.fn() },
+    } as unknown as PrismaClient);
+
+    await expect(parser.parseCreatedEvent(createdEvent)).rejects.toThrow('connection lost');
+  });
+
+  it('still surfaces a non-P2002 withdrawal failure to the caller', async () => {
+    const parser = new StreamEventParser({
+      stream: { update: vi.fn().mockResolvedValue({}) },
+      streamWithdrawal: {
+        upsert: vi.fn().mockRejectedValue(Object.assign(new Error('deadlock'), { code: 'P2034' })),
+      },
+    } as unknown as PrismaClient);
+
+    await expect(parser.parseClaimedEvent(claimedEvent)).rejects.toThrow('deadlock');
+  });
+
+  it('resolves both parsers when the same claimed event races between them', async () => {
+    // Simulate the race: first insert wins, second hits the unique constraint.
+    let inserted = false;
+    const withdrawalUpsert = vi.fn(async () => {
+      if (inserted) throw uniqueConflict();
+      inserted = true;
+      return {};
+    });
+    const shared = {
+      stream: { update: vi.fn().mockResolvedValue({}) },
+      streamWithdrawal: { upsert: withdrawalUpsert },
+    } as unknown as PrismaClient;
+
+    const first = new StreamEventParser(shared);
+    const second = new StreamEventParser(shared);
+
+    await expect(
+      Promise.all([first.parseEvent(claimedEvent), second.parseEvent(claimedEvent)])
+    ).resolves.toEqual([undefined, undefined]);
+    expect(withdrawalUpsert).toHaveBeenCalledTimes(2);
+  });
+});

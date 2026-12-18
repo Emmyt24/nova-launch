@@ -88,6 +88,15 @@ describe("TransactionHistoryStorage", () => {
       expect(tokens).toHaveLength(2);
       expect(tokens[0].address).toBe("GTOKEN1");
     });
+
+    it("should preserve large token supply values as exact strings", () => {
+      const largeSupply = "900719925474099312345678901234567890";
+      const token = createMockToken({ address: "GTOKEN-LARGE", totalSupply: largeSupply });
+
+      storage.addToken("GWALLET", token);
+
+      expect(storage.getTokens("GWALLET")[0].totalSupply).toBe(largeSupply);
+    });
   });
 
   describe("addToken", () => {

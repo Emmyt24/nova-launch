@@ -65,7 +65,28 @@ export class StreamEventParser {
     });
   }
 
+  /**
+   * Project a cancellation. Repeated cancellations (replays or duplicate
+   * deliveries) are idempotent: the stream stays CANCELLED, `cancelledAt`
+   * holds the earliest observed cancellation timestamp, and the refund is
+   * recorded only once (by the first cancellation).
+   */
   async parseCancelledEvent(event: StreamCancelledEvent): Promise<void> {
+    const existing = await this.prisma.stream.findUnique({
+      where: { streamId: event.streamId },
+      select: { status: true, cancelledAt: true },
+    });
+
+    if (existing?.status === StreamStatus.CANCELLED) {
+      if (!existing.cancelledAt || event.timestamp < existing.cancelledAt) {
+        await this.prisma.stream.update({
+          where: { streamId: event.streamId },
+          data: { cancelledAt: event.timestamp },
+        });
+      }
+      return;
+    }
+
     await this.prisma.stream.update({
       where: { streamId: event.streamId },
       data: {

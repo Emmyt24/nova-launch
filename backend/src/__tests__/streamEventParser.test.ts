@@ -22,14 +22,17 @@ describe('StreamEventParser — malformed-payload guard', () => {
   // Build a minimal mock for Prisma that records calls but never actually writes.
   const upsertMock = vi.fn().mockResolvedValue({});
   const updateMock = vi.fn().mockResolvedValue({});
+  const findUniqueMock = vi.fn().mockResolvedValue(null);
+  const withdrawalUpsertMock = vi.fn(async () => ({}));
 
   const mockPrisma = {
     streamWithdrawal: {
-      upsert: vi.fn(async () => ({})),
+      upsert: withdrawalUpsertMock,
     },
     stream: {
       upsert: upsertMock,
       update: updateMock,
+      findUnique: findUniqueMock,
     },
   } as unknown as PrismaClient;
 
@@ -38,6 +41,59 @@ describe('StreamEventParser — malformed-payload guard', () => {
   beforeEach(() => {
     upsertMock.mockClear();
     updateMock.mockClear();
+    findUniqueMock.mockReset();
+    findUniqueMock.mockResolvedValue(null);
+    withdrawalUpsertMock.mockClear();
+  });
+
+  describe('repeated cancellation events', () => {
+    const firstAt = new Date('2026-03-01T00:00:00Z');
+    const laterAt = new Date('2026-03-02T00:00:00Z');
+    const cancelEvent = (txHash: string, timestamp: Date) => ({
+      type: 'cancelled' as const,
+      streamId: 304,
+      creator: 'GCREATOR_REPEAT',
+      refundAmount: '1000',
+      txHash,
+      timestamp,
+    });
+
+    it('records the refund and sets cancelledAt on the first cancellation', async () => {
+      await parser.parseCancelledEvent(cancelEvent('0xfirst', firstAt));
+
+      expect(updateMock).toHaveBeenCalledOnce();
+      expect(updateMock.mock.calls[0][0].data.status).toBe(StreamStatus.CANCELLED);
+      expect(withdrawalUpsertMock).toHaveBeenCalledOnce();
+    });
+
+    it('does not overwrite cancelledAt or record a second refund on a later cancellation', async () => {
+      findUniqueMock.mockResolvedValueOnce({ status: StreamStatus.CANCELLED, cancelledAt: firstAt });
+
+      await parser.parseCancelledEvent(cancelEvent('0xsecond', laterAt));
+
+      expect(updateMock).not.toHaveBeenCalled();
+      expect(withdrawalUpsertMock).not.toHaveBeenCalled();
+    });
+
+    it('keeps the earliest cancelledAt when an earlier cancellation arrives after a later one', async () => {
+      findUniqueMock.mockResolvedValueOnce({ status: StreamStatus.CANCELLED, cancelledAt: laterAt });
+
+      await parser.parseCancelledEvent(cancelEvent('0xearlier', firstAt));
+
+      expect(updateMock).toHaveBeenCalledOnce();
+      expect(updateMock.mock.calls[0][0].data).toEqual({ cancelledAt: firstAt });
+      expect(withdrawalUpsertMock).not.toHaveBeenCalled();
+    });
+
+    it('propagates database failures from the lookup instead of swallowing them', async () => {
+      findUniqueMock.mockRejectedValueOnce(new Error('db unavailable'));
+
+      await expect(parser.parseCancelledEvent(cancelEvent('0xerr', firstAt))).rejects.toThrow(
+        'db unavailable'
+      );
+      expect(updateMock).not.toHaveBeenCalled();
+      expect(withdrawalUpsertMock).not.toHaveBeenCalled();
+    });
   });
 
   // ---------------------------------------------------------------------------

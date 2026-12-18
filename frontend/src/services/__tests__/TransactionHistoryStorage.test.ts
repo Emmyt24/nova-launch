@@ -389,6 +389,21 @@ describe("TransactionHistoryStorage", () => {
 
       expect(tokens).toEqual([]);
     });
+
+    it("should recover by saving new history after the stored JSON is malformed", () => {
+      localStorageMock.setItem("transaction_history", "{broken json");
+      const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+
+      try {
+        const freshStorage = TransactionHistoryStorage.createInstance();
+        const recoveredToken = createMockToken({ address: "G-RECOVERED" });
+        freshStorage.addToken("GWALLET", recoveredToken);
+
+        expect(freshStorage.getTokens("GWALLET")).toEqual([recoveredToken]);
+      } finally {
+        errorSpy.mockRestore();
+      }
+    });
   });
 
   describe("singleton pattern", () => {

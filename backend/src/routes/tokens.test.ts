@@ -552,6 +552,81 @@ describe("GET /api/tokens/search", () => {
     expect(response.body.success).toBe(false);
   });
 
+  it("should reject a cursor whose createdAt is not a valid date", async () => {
+    const cursor = Buffer.from(
+      JSON.stringify({ createdAt: "not-a-date", id: "1" })
+    ).toString("base64");
+
+    const response = await withTenant(
+      request(app).get(`/api/tokens/search?cursor=${encodeURIComponent(cursor)}&limit=7`)
+    );
+
+    expect(response.status).toBe(400);
+    expect(response.body.success).toBe(false);
+    expect(prisma.token.findMany).not.toHaveBeenCalled();
+  });
+
+  it("should reject a cursor without a non-empty id", async () => {
+    const cursor = Buffer.from(
+      JSON.stringify({ createdAt: "2024-01-01T00:00:00.000Z", id: "" })
+    ).toString("base64");
+
+    const response = await withTenant(
+      request(app).get(`/api/tokens/search?cursor=${encodeURIComponent(cursor)}&limit=8`)
+    );
+
+    expect(response.status).toBe(400);
+    expect(response.body.success).toBe(false);
+    expect(prisma.token.findMany).not.toHaveBeenCalled();
+  });
+
+  it("should resume the next page strictly after the keyset position returned as nextCursor", async () => {
+    // Page 1: limit=1 fetches 2 rows, so the route emits a nextCursor at the first row.
+    vi.mocked(prisma.token.findMany).mockResolvedValueOnce([
+      mockTokens[0],
+      mockTokens[1],
+    ]);
+    vi.mocked(prisma.token.count).mockResolvedValueOnce(2);
+
+    const page1 = await withTenant(
+      request(app).get("/api/tokens/search?limit=1&sortOrder=asc")
+    );
+    expect(page1.status).toBe(200);
+    const nextCursor: string = page1.body.pagination.nextCursor;
+    expect(nextCursor).toEqual(expect.any(String));
+
+    // A token inserted after page 1 with a newer createdAt does not change the
+    // keyset position, so page 2 resumes strictly after the page-1 row.
+    vi.mocked(prisma.token.findMany).mockResolvedValueOnce([mockTokens[1]]);
+    vi.mocked(prisma.token.count).mockResolvedValueOnce(3);
+
+    const page2 = await withTenant(
+      request(app).get(
+        `/api/tokens/search?limit=1&sortOrder=asc&cursor=${encodeURIComponent(nextCursor)}`
+      )
+    );
+
+    expect(page2.status).toBe(200);
+    expect(page2.body.data.map((t: { id: string }) => t.id)).toEqual(["2"]);
+    expect(prisma.token.findMany).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        where: {
+          AND: expect.arrayContaining([
+            {
+              OR: [
+                { createdAt: { gt: mockTokens[0].createdAt } },
+                { createdAt: mockTokens[0].createdAt, id: { gt: "1" } },
+              ],
+            },
+          ]),
+        },
+      })
+    );
+    expect(prisma.token.findMany).toHaveBeenLastCalledWith(
+      expect.not.objectContaining({ skip: expect.anything() })
+    );
+  });
+
   it("should convert BigInt to string in response", async () => {
     vi.mocked(prisma.token.findMany).mockResolvedValue([mockTokens[0]]);
     vi.mocked(prisma.token.count).mockResolvedValue(1);

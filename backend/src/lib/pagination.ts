@@ -37,6 +37,55 @@ export function parseLimit(
 }
 
 /**
+ * Keyset position for the `created` sort: the `createdAt` and `id` of the last
+ * row on a page. `id` is the tie-breaker so rows sharing a timestamp are never
+ * skipped or repeated.
+ */
+export interface CreatedAtCursorPosition {
+  createdAt: string;
+  id: string;
+}
+
+/**
+ * Keyset cursor helpers. Cursors are opaque to clients: base64-encoded JSON of
+ * `{ createdAt, id }`.
+ *
+ * Because the cursor pins a concrete `(createdAt, id)` position rather than an
+ * offset, rows inserted while a client is paging do not shift the pages that
+ * follow, so existing rows are neither skipped nor duplicated.
+ */
+export class CursorPagination {
+  static encodeCursor(position: CreatedAtCursorPosition): string {
+    return Buffer.from(JSON.stringify(position), "utf-8").toString("base64");
+  }
+
+  /**
+   * Decode a keyset cursor. Throws on anything that is not base64-encoded JSON
+   * of `{ createdAt: <parseable date string>, id: <non-empty string> }`, so
+   * callers can report a 400 instead of querying with an invalid position.
+   */
+  static decodeCreatedAtCursor(cursor: string): CreatedAtCursorPosition {
+    const parsed: unknown = JSON.parse(Buffer.from(cursor, "base64").toString("utf-8"));
+
+    if (parsed === null || typeof parsed !== "object") {
+      throw new Error("Cursor must be an object");
+    }
+
+    const { createdAt, id } = parsed as Record<string, unknown>;
+
+    if (typeof createdAt !== "string" || Number.isNaN(Date.parse(createdAt))) {
+      throw new Error("Cursor createdAt must be a valid date string");
+    }
+
+    if (typeof id !== "string" || id.length === 0) {
+      throw new Error("Cursor id must be a non-empty string");
+    }
+
+    return { createdAt, id };
+  }
+}
+
+/**
  * Parse a non-negative integer query parameter (e.g. `offset`).
  *
  * - Parses with radix 10.

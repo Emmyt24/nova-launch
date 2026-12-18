@@ -112,4 +112,19 @@ describe('useTokenDeploy — wallet-signed flow', () => {
     await act(async () => { await result.current.deploy(validParams); });
     expect(result.current.status).toBe('success');
   });
+
+  it('returns the deployment result but clears active deployment status when the wallet disconnects', async () => {
+    const { result, rerender } = renderHook(
+      ({ connected, address }) => useTokenDeploy({ connected, address, network: 'testnet', walletType: 'freighter' } as any),
+      { initialProps: { connected: true, address: WALLET } },
+    );
+
+    await act(async () => { await result.current.deploy(validParams); });
+    expect(result.current.status).toBe('success');
+
+    rerender({ connected: false, address: null });
+
+    expect(result.current.status).toBe('idle');
+    expect(result.current.error).toBeNull();
+  });
 });

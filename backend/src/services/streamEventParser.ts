@@ -1,4 +1,4 @@
-import { PrismaClient, StreamStatus, StreamWithdrawalType } from '@prisma/client';
+import { Prisma, PrismaClient, StreamStatus, StreamWithdrawalType } from '@prisma/client';
 import { StreamCreatedEvent, StreamClaimedEvent, StreamCancelledEvent, StreamMetadataUpdatedEvent } from '../types/stream';
 
 /**
@@ -64,56 +64,69 @@ export class StreamEventParser {
 
   async parseClaimedEvent(event: StreamClaimedEvent): Promise<void> {
     const amount = parseStreamAmount(event.amount, 'amount');
-    await this.prisma.stream.update({
-      where: { streamId: event.streamId },
-      data: {
-        status: StreamStatus.CLAIMED,
-        claimedAt: event.timestamp,
-      },
-    });
-    await this.recordWithdrawal({
-      streamId: event.streamId,
-      transactionType: StreamWithdrawalType.CLAIMED,
-      amount,
-      recipient: event.recipient,
-      txHash: event.txHash,
-      timestamp: event.timestamp,
+    // Status update and withdrawal record commit atomically: if either fails,
+    // both roll back so the projection never shows a claim without its withdrawal.
+    await this.prisma.$transaction(async (tx) => {
+      await tx.stream.update({
+        where: { streamId: event.streamId },
+        data: {
+          status: StreamStatus.CLAIMED,
+          claimedAt: event.timestamp,
+        },
+      });
+      await this.recordWithdrawal(tx, {
+        streamId: event.streamId,
+        transactionType: StreamWithdrawalType.CLAIMED,
+        amount,
+        recipient: event.recipient,
+        txHash: event.txHash,
+        timestamp: event.timestamp,
+      });
     });
   }
 
   async parseCancelledEvent(event: StreamCancelledEvent): Promise<void> {
     const amount = parseStreamAmount(event.refundAmount, 'refundAmount');
-    await this.prisma.stream.update({
-      where: { streamId: event.streamId },
-      data: {
-        status: StreamStatus.CANCELLED,
-        cancelledAt: event.timestamp,
-      },
-    });
-    // The cancelling party (creator) receives the refund of the remaining balance.
-    await this.recordWithdrawal({
-      streamId: event.streamId,
-      transactionType: StreamWithdrawalType.CANCELLED,
-      amount,
-      recipient: event.creator,
-      txHash: event.txHash,
-      timestamp: event.timestamp,
+    // Status update and refund record commit in one transaction (see parseClaimedEvent).
+    await this.prisma.$transaction(async (tx) => {
+      await tx.stream.update({
+        where: { streamId: event.streamId },
+        data: {
+          status: StreamStatus.CANCELLED,
+          cancelledAt: event.timestamp,
+        },
+      });
+      // The cancelling party (creator) receives the refund of the remaining balance.
+      await this.recordWithdrawal(tx, {
+        streamId: event.streamId,
+        transactionType: StreamWithdrawalType.CANCELLED,
+        amount,
+        recipient: event.creator,
+        txHash: event.txHash,
+        timestamp: event.timestamp,
+      });
     });
   }
 
   /**
    * Persist a single withdrawal transaction. Idempotent on replay: the same
    * (streamId, txHash, transactionType) is never stored twice.
+   *
+   * Takes the transaction client so the write commits or rolls back together
+   * with the caller's stream status update.
    */
-  private async recordWithdrawal(withdrawal: {
-    streamId: number;
-    transactionType: StreamWithdrawalType;
-    amount: bigint;
-    recipient: string;
-    txHash: string;
-    timestamp: Date;
-  }): Promise<void> {
-    await this.prisma.streamWithdrawal.upsert({
+  private async recordWithdrawal(
+    db: Prisma.TransactionClient,
+    withdrawal: {
+      streamId: number;
+      transactionType: StreamWithdrawalType;
+      amount: bigint;
+      recipient: string;
+      txHash: string;
+      timestamp: Date;
+    }
+  ): Promise<void> {
+    await db.streamWithdrawal.upsert({
       where: {
         streamId_txHash_transactionType: {
           streamId: withdrawal.streamId,

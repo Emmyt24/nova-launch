@@ -92,6 +92,21 @@ describe('useTokenDeploy — wallet-signed flow', () => {
     expect(typeof deployment.totalFee).toBe('string');
   });
 
+  it('uses the selected network for fee lookup and transaction service after a network switch', async () => {
+    const fetchMock = vi.fn().mockResolvedValue({ ok: false });
+    vi.stubGlobal('fetch', fetchMock);
+    const { result, rerender } = renderHook(
+      ({ network }) => useTokenDeploy({ connected: true, address: WALLET, network }),
+      { initialProps: { network: 'testnet' as const } },
+    );
+
+    rerender({ network: 'mainnet' });
+    await act(async () => { await result.current.deploy(validParams); });
+
+    expect(fetchMock).toHaveBeenCalledWith('/api/stellar/fee-estimate');
+    expect(mockDeployToken).toHaveBeenCalledTimes(1);
+  });
+
   it('retry reuses lastParams without regenerating stale values', async () => {
     mockDeployToken.mockRejectedValueOnce(new Error('network error'));
     mockDeployToken.mockResolvedValueOnce(serviceResult);

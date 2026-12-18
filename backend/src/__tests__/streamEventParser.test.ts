@@ -1,7 +1,83 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { PrismaClient, StreamStatus } from '@prisma/client';
-import { StreamEventParser } from '../services/streamEventParser';
+import { StreamEventParser, parseStreamAmount } from '../services/streamEventParser';
 import { streamEventFixtures } from './fixtures/streamEvents';
+
+describe('parseStreamAmount — amount validation before BigInt conversion', () => {
+  it('accepts zero and large unsigned integer strings', () => {
+    expect(parseStreamAmount('0', 'amount')).toBe(0n);
+    expect(parseStreamAmount('1000', 'amount')).toBe(1000n);
+    const u128Max = '340282366920938463463374607431768211455';
+    expect(parseStreamAmount(u128Max, 'amount')).toBe(BigInt(u128Max));
+  });
+
+  it.each([
+    ['empty string', ''],
+    ['negative', '-1'],
+    ['leading plus', '+1'],
+    ['whitespace', ' 1 '],
+    ['fractional', '1.5'],
+    ['exponent', '1e3'],
+    ['hex', '0x10'],
+    ['trailing junk', '12abc'],
+    ['number type', 12345],
+    ['null', null],
+    ['undefined', undefined],
+  ])('rejects %s without echoing the value', (_label, value) => {
+    expect(() => parseStreamAmount(value, 'amount')).toThrow(
+      'Invalid stream event amount: amount must be an unsigned integer string'
+    );
+  });
+
+  it('does not write to the database when a claimed amount is malformed', async () => {
+    const streamUpdate = vi.fn();
+    const withdrawalUpsert = vi.fn();
+    const prisma = {
+      stream: { update: streamUpdate },
+      streamWithdrawal: { upsert: withdrawalUpsert },
+    } as unknown as PrismaClient;
+    const parser = new StreamEventParser(prisma);
+
+    await expect(
+      parser.parseEvent({
+        type: 'claimed',
+        streamId: 300,
+        recipient: 'GRECIPIENT',
+        amount: 'not-a-number',
+        txHash: '0xbad',
+        timestamp: new Date(),
+      })
+    ).rejects.toThrow('Invalid stream event amount');
+
+    expect(streamUpdate).not.toHaveBeenCalled();
+    expect(withdrawalUpsert).not.toHaveBeenCalled();
+  });
+
+  it('does not write to the database when a cancelled refundAmount is malformed', async () => {
+    const streamUpdate = vi.fn();
+    const withdrawalUpsert = vi.fn();
+    const prisma = {
+      stream: { update: streamUpdate },
+      streamWithdrawal: { upsert: withdrawalUpsert },
+    } as unknown as PrismaClient;
+    const parser = new StreamEventParser(prisma);
+
+    await expect(
+      parser.parseEvent({
+        type: 'cancelled',
+        streamId: 301,
+        creator: 'GCREATOR',
+        refundAmount: '-5',
+        txHash: '0xbad2',
+        timestamp: new Date(),
+      })
+    ).rejects.toThrow('refundAmount');
+
+    expect(streamUpdate).not.toHaveBeenCalled();
+    expect(withdrawalUpsert).not.toHaveBeenCalled();
+  });
+});
+
 import claimFixtures from './fixtures/streamClaimDifferential.json';
 
 // ---------------------------------------------------------------------------
@@ -81,7 +157,7 @@ describe('StreamEventParser — malformed-payload guard', () => {
       expectRejection: true,
     },
     {
-      label: 'created event with negative amount string (should store as-is)',
+      label: 'created event with negative amount string',
       event: {
         type: 'created',
         streamId: 200,
@@ -93,9 +169,53 @@ describe('StreamEventParser — malformed-payload guard', () => {
         txHash: '0xneg',
         timestamp: new Date(),
       },
-      // BigInt('-999') is valid — Prisma would receive it; we just verify no
-      // exception is thrown by the parser layer itself.
-      expectRejection: false,
+      // On-chain amounts are unsigned; reject before BigInt conversion.
+      expectRejection: true,
+    },
+    {
+      label: 'created event with non-numeric amount string',
+      event: {
+        type: 'created',
+        streamId: 204,
+        creator: 'GCREATOR',
+        recipient: 'GRECIPIENT',
+        amount: '12abc',
+        hasMetadata: false,
+        metadata: null,
+        txHash: '0xnan',
+        timestamp: new Date(),
+      },
+      expectRejection: true,
+    },
+    {
+      label: 'created event with fractional amount string',
+      event: {
+        type: 'created',
+        streamId: 205,
+        creator: 'GCREATOR',
+        recipient: 'GRECIPIENT',
+        amount: '1.5',
+        hasMetadata: false,
+        metadata: null,
+        txHash: '0xfrac',
+        timestamp: new Date(),
+      },
+      expectRejection: true,
+    },
+    {
+      label: 'created event with empty amount string',
+      event: {
+        type: 'created',
+        streamId: 206,
+        creator: 'GCREATOR',
+        recipient: 'GRECIPIENT',
+        amount: '',
+        hasMetadata: false,
+        metadata: null,
+        txHash: '0xempty',
+        timestamp: new Date(),
+      },
+      expectRejection: true,
     },
     {
       label: 'created event with missing timestamp',
@@ -134,9 +254,8 @@ describe('StreamEventParser — malformed-payload guard', () => {
         txHash: '0xabc',
         timestamp: new Date(),
       },
-      // Parser passes amount through to Prisma; type coercion depends on Prisma
-      // layer. Parser itself does not throw.
-      expectRejection: false,
+      // StreamClaimedEvent.amount is typed as string; reject before writing.
+      expectRejection: true,
     },
     {
       label: 'cancelled event with missing creator',

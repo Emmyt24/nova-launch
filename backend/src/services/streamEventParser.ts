@@ -27,17 +27,32 @@ import { StreamCreatedEvent, StreamClaimedEvent, StreamCancelledEvent, StreamMet
  * the authorization model for off-chain metadata updates.
  */
 
+/**
+ * Convert an on-chain amount into a BigInt, rejecting anything that is not an
+ * unsigned decimal integer string. Throws before any database write so that a
+ * malformed event cannot leave a partially-applied projection behind.
+ *
+ * The error message names the field only; the raw amount is not echoed back.
+ */
+export function parseStreamAmount(value: unknown, field: string): bigint {
+  if (typeof value !== 'string' || !/^\d+$/.test(value)) {
+    throw new Error(`Invalid stream event amount: ${field} must be an unsigned integer string`);
+  }
+  return BigInt(value);
+}
+
 export class StreamEventParser {
   constructor(private prisma: PrismaClient) {}
 
   async parseCreatedEvent(event: StreamCreatedEvent): Promise<void> {
+    const amount = parseStreamAmount(event.amount, 'amount');
     await this.prisma.stream.upsert({
       where: { streamId: event.streamId },
       create: {
         streamId: event.streamId,
         creator: event.creator,
         recipient: event.recipient,
-        amount: BigInt(event.amount),
+        amount,
         metadata: event.metadata,
         status: StreamStatus.CREATED,
         txHash: event.txHash,
@@ -48,6 +63,7 @@ export class StreamEventParser {
   }
 
   async parseClaimedEvent(event: StreamClaimedEvent): Promise<void> {
+    const amount = parseStreamAmount(event.amount, 'amount');
     await this.prisma.stream.update({
       where: { streamId: event.streamId },
       data: {
@@ -58,7 +74,7 @@ export class StreamEventParser {
     await this.recordWithdrawal({
       streamId: event.streamId,
       transactionType: StreamWithdrawalType.CLAIMED,
-      amount: event.amount,
+      amount,
       recipient: event.recipient,
       txHash: event.txHash,
       timestamp: event.timestamp,
@@ -66,6 +82,7 @@ export class StreamEventParser {
   }
 
   async parseCancelledEvent(event: StreamCancelledEvent): Promise<void> {
+    const amount = parseStreamAmount(event.refundAmount, 'refundAmount');
     await this.prisma.stream.update({
       where: { streamId: event.streamId },
       data: {
@@ -77,7 +94,7 @@ export class StreamEventParser {
     await this.recordWithdrawal({
       streamId: event.streamId,
       transactionType: StreamWithdrawalType.CANCELLED,
-      amount: event.refundAmount,
+      amount,
       recipient: event.creator,
       txHash: event.txHash,
       timestamp: event.timestamp,
@@ -91,7 +108,7 @@ export class StreamEventParser {
   private async recordWithdrawal(withdrawal: {
     streamId: number;
     transactionType: StreamWithdrawalType;
-    amount: string;
+    amount: bigint;
     recipient: string;
     txHash: string;
     timestamp: Date;
@@ -107,7 +124,7 @@ export class StreamEventParser {
       create: {
         streamId: withdrawal.streamId,
         transactionType: withdrawal.transactionType,
-        amount: BigInt(withdrawal.amount),
+        amount: withdrawal.amount,
         recipient: withdrawal.recipient,
         txHash: withdrawal.txHash,
         timestamp: withdrawal.timestamp,

@@ -170,20 +170,25 @@ export class CacheService<T> {
 
     const generation = this.generations.get(key) ?? 0;
     const promise: Promise<T> = (async () => {
-      try {
-        const data = await fetcher();
-        if ((this.generations.get(key) ?? 0) === generation) {
-          this.set(key, data, options);
-        }
-        return data;
-      } finally {
-        // Only clear our own slot; an invalidation may have let a newer
-        // fetch take over this key.
-        if (this.inFlight.get(key) === promise) this.inFlight.delete(key);
+      const data = await fetcher();
+      if ((this.generations.get(key) ?? 0) === generation) {
+        this.set(key, data, options);
       }
+      return data;
     })();
 
+    // Register the shared fetch before anything can settle it, and clear the
+    // slot only once it has settled. A fetcher that throws synchronously
+    // settles the promise immediately; clearing from inside the async body
+    // would run before the slot was set and leave the rejected promise
+    // coalescing every later miss for this key.
     this.inFlight.set(key, promise);
+    const release = () => {
+      // Only clear our own slot; an invalidation may have let a newer
+      // fetch take over this key.
+      if (this.inFlight.get(key) === promise) this.inFlight.delete(key);
+    };
+    promise.then(release, release);
     return promise;
   }
 

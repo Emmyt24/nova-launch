@@ -1,6 +1,7 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import express from "express";
 import request from "supertest";
+import { runWithContext } from "../../../lib/async-context";
 
 // ─── Setup Mocks ─────────────────────────────────────────────────────────────
 
@@ -109,6 +110,206 @@ describe("Admin Audit-Log Routes (backend/src/routes/admin/audit.ts)", () => {
       expect(mockQueryAuditLogs).toHaveBeenCalledWith(
         expect.objectContaining({ adminId: "admin-a" })
       );
+    });
+
+    it("returns a nextCursor from an offset page when more rows follow", async () => {
+      const last = { id: "log-2", timestamp: new Date("2026-03-01T00:00:00.000Z") };
+      mockQueryAuditLogs.mockResolvedValueOnce({
+        logs: [{ id: "log-1", timestamp: new Date("2026-03-02T00:00:00.000Z") }, last],
+        total: 5,
+      });
+
+      const res = await request(app).get("/api/admin/audit").query({ limit: "2" });
+
+      expect(res.status).toBe(200);
+      expect(res.body.data.pagination.hasMore).toBe(true);
+      const cursor = res.body.data.pagination.nextCursor;
+      expect(JSON.parse(Buffer.from(cursor, "base64url").toString())).toEqual({
+        t: "2026-03-01T00:00:00.000Z",
+        i: "log-2",
+      });
+    });
+
+    it("omits nextCursor when there is no further page", async () => {
+      mockQueryAuditLogs.mockResolvedValueOnce({
+        logs: [{ id: "log-1", timestamp: new Date() }],
+        total: 1,
+      });
+
+      const res = await request(app).get("/api/admin/audit");
+
+      expect(res.body.data.pagination).not.toHaveProperty("nextCursor");
+    });
+
+    describe("cursor pagination", () => {
+      const cursorFor = (t: string, i: string) =>
+        Buffer.from(JSON.stringify({ t, i })).toString("base64url");
+      const row = (n: number) => ({
+        id: `log-${n}`,
+        timestamp: new Date(Date.UTC(2026, 2, 10 - n)),
+      });
+
+      it("queries strictly after the cursor and fetches one extra row to detect another page", async () => {
+        mockQueryAuditLogs.mockResolvedValueOnce({ logs: [row(1), row(2), row(3)], total: 9 });
+
+        const res = await request(app)
+          .get("/api/admin/audit")
+          .query({ limit: "2", cursor: cursorFor("2026-03-10T00:00:00.000Z", "log-0") });
+
+        expect(res.status).toBe(200);
+        expect(mockQueryAuditLogs).toHaveBeenCalledWith(
+          expect.objectContaining({
+            cursor: { timestamp: new Date("2026-03-10T00:00:00.000Z"), id: "log-0" },
+            skip: 0,
+            take: 3,
+          })
+        );
+        expect(res.body.data.logs.map((l: any) => l.id)).toEqual(["log-1", "log-2"]);
+        expect(res.body.data.pagination).toEqual({
+          total: 9,
+          limit: 2,
+          hasMore: true,
+          nextCursor: cursorFor("2026-03-08T00:00:00.000Z", "log-2"),
+        });
+      });
+
+      it("reports no further page and a null nextCursor on the last page", async () => {
+        mockQueryAuditLogs.mockResolvedValueOnce({ logs: [row(1)], total: 1 });
+
+        const res = await request(app)
+          .get("/api/admin/audit")
+          .query({ limit: "2", cursor: cursorFor("2026-03-10T00:00:00.000Z", "log-0") });
+
+        expect(res.body.data.logs).toHaveLength(1);
+        expect(res.body.data.pagination).toEqual({
+          total: 1,
+          limit: 2,
+          hasMore: false,
+          nextCursor: null,
+        });
+      });
+
+      it("round-trips: the nextCursor of one page is accepted for the next", async () => {
+        mockQueryAuditLogs.mockResolvedValueOnce({ logs: [row(1), row(2), row(3)], total: 3 });
+        const first = await request(app)
+          .get("/api/admin/audit")
+          .query({ limit: "2", cursor: cursorFor("2026-03-10T00:00:00.000Z", "log-0") });
+        mockQueryAuditLogs.mockResolvedValueOnce({ logs: [row(3)], total: 3 });
+
+        const second = await request(app)
+          .get("/api/admin/audit")
+          .query({ limit: "2", cursor: first.body.data.pagination.nextCursor });
+
+        expect(second.status).toBe(200);
+        expect(mockQueryAuditLogs).toHaveBeenLastCalledWith(
+          expect.objectContaining({
+            cursor: { timestamp: new Date("2026-03-08T00:00:00.000Z"), id: "log-2" },
+          })
+        );
+      });
+
+      it.each([
+        ["not base64 json", "%%%not-a-cursor%%%"],
+        ["json without fields", Buffer.from("{}").toString("base64url")],
+        ["non-iso timestamp", Buffer.from(JSON.stringify({ t: "yesterday", i: "x" })).toString("base64url")],
+        ["non-canonical timestamp", Buffer.from(JSON.stringify({ t: "2026-03-10", i: "x" })).toString("base64url")],
+        ["empty id", Buffer.from(JSON.stringify({ t: "2026-03-10T00:00:00.000Z", i: "" })).toString("base64url")],
+        ["numeric id", Buffer.from(JSON.stringify({ t: "2026-03-10T00:00:00.000Z", i: 5 })).toString("base64url")],
+        ["oversized", "A".repeat(513)],
+      ])("rejects an invalid cursor (%s) with 400", async (_name, cursor) => {
+        const res = await request(app).get("/api/admin/audit").query({ cursor });
+
+        expect(res.status).toBe(400);
+        expect(res.body.error.code).toBe("VALIDATION_ERROR");
+        expect(mockQueryAuditLogs).not.toHaveBeenCalled();
+      });
+
+      it("rejects combining a cursor with page or offset", async () => {
+        const cursor = cursorFor("2026-03-10T00:00:00.000Z", "log-0");
+
+        for (const extra of [{ page: "2" }, { offset: "10" }]) {
+          const res = await request(app).get("/api/admin/audit").query({ cursor, ...extra });
+          expect(res.status).toBe(400);
+        }
+        expect(mockQueryAuditLogs).not.toHaveBeenCalled();
+      });
+
+      it("keeps the other filters when paging by cursor", async () => {
+        mockQueryAuditLogs.mockResolvedValueOnce({ logs: [], total: 0 });
+
+        await request(app).get("/api/admin/audit").query({
+          actor: "admin-7",
+          action: "DELETE",
+          cursor: cursorFor("2026-03-10T00:00:00.000Z", "log-0"),
+        });
+
+        expect(mockQueryAuditLogs).toHaveBeenCalledWith(
+          expect.objectContaining({ adminId: "admin-7", action: "DELETE" })
+        );
+      });
+    });
+
+    describe("correlation identifiers", () => {
+      function appWithContext() {
+        const a = express();
+        a.use(express.json());
+        a.use((_req, _res, next) =>
+          runWithContext("corr-123", () => next(), undefined, undefined, "req-456")
+        );
+        a.use("/api/admin/audit", auditRouter);
+        return a;
+      }
+
+      it("includes the correlation and request ids in the audit list response", async () => {
+        mockQueryAuditLogs.mockResolvedValueOnce({ logs: [], total: 0 });
+
+        const res = await request(appWithContext()).get("/api/admin/audit");
+
+        expect(res.status).toBe(200);
+        expect(res.body.correlationId).toBe("corr-123");
+        expect(res.body.requestId).toBe("req-456");
+      });
+
+      it("includes them in the export response", async () => {
+        mockGetAuditLogs.mockResolvedValueOnce([]);
+
+        const res = await request(appWithContext()).get("/api/admin/audit/export");
+
+        expect(res.body.correlationId).toBe("corr-123");
+        expect(res.body.requestId).toBe("req-456");
+      });
+
+      it("includes them in validation and server errors", async () => {
+        const invalid = await request(appWithContext())
+          .get("/api/admin/audit")
+          .query({ limit: "0" });
+        mockQueryAuditLogs.mockRejectedValueOnce(new Error("boom"));
+        const failed = await request(appWithContext()).get("/api/admin/audit");
+
+        for (const res of [invalid, failed]) {
+          expect(res.body.correlationId).toBe("corr-123");
+          expect(res.body.error.correlationId).toBe("corr-123");
+        }
+      });
+
+      it("omits the identifiers when the request has no context, without failing", async () => {
+        mockQueryAuditLogs.mockResolvedValueOnce({ logs: [], total: 0 });
+
+        const res = await request(app).get("/api/admin/audit");
+
+        expect(res.status).toBe(200);
+        expect(res.body).not.toHaveProperty("correlationId");
+        expect(res.body).not.toHaveProperty("requestId");
+      });
+
+      it("does not copy identifiers into the log records themselves", async () => {
+        const log = { id: "1", action: "CREATE_TOKEN" };
+        mockQueryAuditLogs.mockResolvedValueOnce({ logs: [log], total: 1 });
+
+        const res = await request(appWithContext()).get("/api/admin/audit");
+
+        expect(res.body.data.logs[0]).toEqual(log);
+      });
     });
 
     it("translates page into a database offset", async () => {

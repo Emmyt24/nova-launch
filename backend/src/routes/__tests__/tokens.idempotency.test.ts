@@ -26,10 +26,16 @@ const body = {
 };
 
 // Each test uses its own key, so the shared in-memory store needs no reset.
-const post = (key?: string, tenant = "GCREATOR1") => {
+const post = (key?: string, tenant = "GCREATOR1", payload: unknown = body) => {
   const r = request(app).post("/api/tokens/batch").set("X-Tenant-ID", tenant);
   if (key) r.set("Idempotency-Key", key);
-  return r.send(body);
+  return r.send(payload as object);
+};
+
+const otherBody = {
+  tokens: [
+    { creator: "GCREATORABC123", name: "Other Token", symbol: "OTHER", decimals: 7, initialSupply: "5" },
+  ],
 };
 
 let deployCount = 0;
@@ -54,6 +60,33 @@ describe("POST /api/tokens/batch — Idempotency-Key", () => {
     expect(second.headers["idempotency-status"]).toBe("replayed");
     expect(second.body).toEqual(first.body);
     expect(batchDeployTokens).toHaveBeenCalledTimes(1);
+  });
+
+  it("rejects a key reused with a different payload without replaying or deploying", async () => {
+    const first = await post("key-payload-mismatch");
+    const reused = await post("key-payload-mismatch", "GCREATOR1", otherBody);
+
+    expect(first.status).toBe(200);
+    expect(reused.status).toBe(409);
+    expect(reused.headers["idempotency-status"]).toBe("mismatch");
+    expect(reused.body).toMatchObject({ success: false, error: { code: "CONFLICT" } });
+    expect(JSON.stringify(reused.body)).not.toContain("Other Token");
+    expect(batchDeployTokens).toHaveBeenCalledTimes(1);
+  });
+
+  it("still replays when the same payload only differs in key order", async () => {
+    const reordered = {
+      tokens: [
+        { initialSupply: "1000000", decimals: 7, symbol: "TEST", name: "Test Token", creator: "GCREATORABC123" },
+      ],
+    };
+    const first = await post("key-key-order");
+    const second = await post("key-key-order", "GCREATOR1", reordered);
+
+    expect(second.status).toBe(200);
+    expect(second.headers["idempotency-status"]).toBe("replayed");
+    expect(batchDeployTokens).toHaveBeenCalledTimes(1);
+    expect(second.body).toEqual(first.body);
   });
 
   it("deploys every time when no key is supplied", async () => {

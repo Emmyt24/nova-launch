@@ -23,7 +23,7 @@ import {
 } from "../services/tokenCreationFeeService";
 import { STELLAR_HORIZON_URL } from "../config/env";
 import { getTxUrl, type ExplorerProvider } from "../config/explorer";
-import { createIdempotencyMiddleware } from "../middleware/idempotency";
+import { createIdempotencyMiddleware, fingerprintJsonBody } from "../middleware/idempotency";
 import { logger } from "../lib/logger";
 
 const router = Router();
@@ -56,9 +56,11 @@ router.use((req: Request, res: Response, next) => {
 });
 
 // Replays of an `Idempotency-Key` return the original deployment response instead
-// of creating duplicate records. Keys are namespaced per tenant.
+// of creating duplicate records. Keys are namespaced per tenant. A key reused with a
+// different request payload is rejected with 409 CONFLICT rather than replayed.
 export const tokenCreationIdempotency = createIdempotencyMiddleware(undefined, {
   keyScope: (req) => (req as TenantRequest).tenant?.id,
+  requestFingerprint: (req) => fingerprintJsonBody(req.body),
 });
 
 /** Maximum length of the free-text `q` filter (token names are capped at 100). */
@@ -499,6 +501,11 @@ const batchDeploySchema = z.object({
  *
  * Rate-limiting is inherited from the router-level tenantMiddleware.  Callers
  * sending more than BATCH_MAX_SIZE tokens receive an immediate 400.
+ *
+ * Idempotency: a completed `Idempotency-Key` replayed with the same body returns
+ * the original response. The same key with a different body returns 409 CONFLICT
+ * (no deployment is executed). A key whose original request is still in flight
+ * returns 409 PROCESSING, as for any other key.
  */
 router.post(
   "/batch",

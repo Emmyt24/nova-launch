@@ -690,6 +690,7 @@ const paths: OpenAPIObject["paths"] = {
         "200": { description: "All tokens deployed", content: json(envelope(ref("BatchDeployResult"))) },
         "207": { description: "Mixed results", content: json(envelope(ref("BatchDeployResult"))) },
         "400": orTenantError("Invalid request body or missing tenant context", "ApiErrorEnvelope"),
+        "409": apiError("Idempotency-Key reused with a different request payload (CONFLICT), or the original request is still processing (PROCESSING)"),
         "422": { description: "All tokens failed", content: json(envelope(ref("BatchDeployResult"))) },
         "500": apiError("Batch deployment failed"),
       },

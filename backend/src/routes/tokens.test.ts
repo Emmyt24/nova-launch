@@ -89,6 +89,24 @@ describe("GET /api/tokens/search", () => {
     });
   });
 
+  it("preserves large token supplies as exact decimal strings in JSON", async () => {
+    const largeSupply = BigInt("900719925474099312345678901234567890");
+    vi.mocked(prisma.token.findMany).mockResolvedValue([{
+      ...mockTokens[0],
+      totalSupply: largeSupply,
+      initialSupply: largeSupply,
+      totalBurned: BigInt("123456789012345678901234567890"),
+    }] as any);
+    vi.mocked(prisma.token.count).mockResolvedValue(1);
+
+    const response = await withTenant(request(app).get("/api/tokens/search"));
+
+    expect(response.status).toBe(200);
+    expect(response.body.data[0].totalSupply).toBe("900719925474099312345678901234567890");
+    expect(response.body.data[0].initialSupply).toBe("900719925474099312345678901234567890");
+    expect(response.body.data[0].totalBurned).toBe("123456789012345678901234567890");
+  });
+
   it("should always scope queries to the tenant (creator)", async () => {
     vi.mocked(prisma.token.findMany).mockResolvedValue(mockTokens);
     vi.mocked(prisma.token.count).mockResolvedValue(2);

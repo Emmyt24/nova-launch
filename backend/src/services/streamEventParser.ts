@@ -27,6 +27,32 @@ import { StreamCreatedEvent, StreamClaimedEvent, StreamCancelledEvent, StreamMet
  * the authorization model for off-chain metadata updates.
  */
 
+type ReplayableStreamEvent =
+  | StreamCreatedEvent
+  | StreamClaimedEvent
+  | StreamCancelledEvent
+  | StreamMetadataUpdatedEvent;
+
+function compareStrings(a: string, b: string): number {
+  // Code-unit comparison (not localeCompare) so the order is locale-independent.
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
+/**
+ * Total order for replaying events: timestamp first, then txHash, event type
+ * and streamId as tie-breakers. Two events are only considered equal when all
+ * four fields match, so the resulting order never depends on input order.
+ */
+function compareStreamEventsForReplay(a: ReplayableStreamEvent, b: ReplayableStreamEvent): number {
+  const byTime = a.timestamp.getTime() - b.timestamp.getTime();
+  if (byTime !== 0) return byTime;
+  const byHash = compareStrings(a.txHash, b.txHash);
+  if (byHash !== 0) return byHash;
+  const byType = compareStrings(a.type, b.type);
+  if (byType !== 0) return byType;
+  return a.streamId - b.streamId;
+}
+
 export class StreamEventParser {
   constructor(private prisma: PrismaClient) {}
 
@@ -176,15 +202,17 @@ export class StreamEventParser {
 
   /**
    * Process events in timestamp order for chronological correctness.
+   *
+   * Events sharing an identical timestamp are ordered by a deterministic
+   * tie-breaker (txHash, then event type, then streamId), so the projection
+   * does not depend on the order in which the caller supplied them.
    */
   async processEventsInChronologicalOrder(
     events: Array<
       StreamCreatedEvent | StreamClaimedEvent | StreamCancelledEvent | StreamMetadataUpdatedEvent
     >
   ): Promise<void> {
-    const sorted = [...events].sort(
-      (a, b) => a.timestamp.getTime() - b.timestamp.getTime()
-    );
+    const sorted = [...events].sort(compareStreamEventsForReplay);
 
     for (const event of sorted) {
       await this.parseEvent(event);

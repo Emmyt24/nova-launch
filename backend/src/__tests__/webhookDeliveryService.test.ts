@@ -28,6 +28,7 @@ process.env.WEBHOOK_RATE_LIMIT_PER_MINUTE = "100000";
 process.env.WEBHOOK_RATE_LIMIT_BURST = "10000";
 
 import nock from "nock";
+import axios from "axios";
 import { describe, it, beforeEach, afterEach, vi, expect } from "vitest";
 import {
   WebhookEventType,
@@ -348,5 +349,49 @@ describe("WebhookDeliveryService — timeout handling", () => {
     expect(success).toBe(true);
     expect(attempts).toBe(2);
     expect(deadLetterSvc.storeDeadLetter).not.toHaveBeenCalled();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 5. Hard deadline cancels the in-flight request
+// ---------------------------------------------------------------------------
+
+describe("WebhookDeliveryService — hard deadline cancels in-flight requests", () => {
+  it("aborts a request that never responds once TIMEOUT_MS expires", async () => {
+    const signals: AbortSignal[] = [];
+    // Never resolves on its own — it only settles when the signal aborts,
+    // mirroring an endpoint that stalls or trickles bytes indefinitely.
+    const postSpy = vi.spyOn(axios, "post").mockImplementation(
+      (_url: string, _body: unknown, config?: { signal?: AbortSignal }) => {
+        const signal = config!.signal!;
+        signals.push(signal);
+        return new Promise((_resolve, reject) => {
+          signal.addEventListener("abort", () => reject(new Error("canceled")));
+        });
+      }
+    );
+
+    try {
+      const sub = makeSubscription("/hook");
+      const startedAt = Date.now();
+      await service.deliverWebhook(sub, WebhookEventType.TOKEN_CREATED, eventData);
+      const elapsedMs = Date.now() - startedAt;
+
+      // Every attempt was cancelled by its own deadline rather than hanging.
+      expect(postSpy).toHaveBeenCalledTimes(MAX_RETRIES);
+      expect(signals.every((s) => s.aborted)).toBe(true);
+      expect(elapsedMs).toBeLessThan(TIMEOUT_MS * MAX_RETRIES + 2000);
+
+      const [, , , statusCode, success, attempts, error] = vi.mocked(
+        webhookSvc.logDelivery
+      ).mock.calls[0];
+      expect(success).toBe(false);
+      expect(statusCode).toBeNull();
+      expect(attempts).toBe(MAX_RETRIES);
+      expect(error).toBe(`timeout of ${TIMEOUT_MS}ms exceeded`);
+      expect(deadLetterSvc.storeDeadLetter).toHaveBeenCalledTimes(1);
+    } finally {
+      postSpy.mockRestore();
+    }
   });
 });

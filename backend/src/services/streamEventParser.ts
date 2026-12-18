@@ -27,6 +27,32 @@ import { StreamCreatedEvent, StreamClaimedEvent, StreamCancelledEvent, StreamMet
  * the authorization model for off-chain metadata updates.
  */
 
+type ReplayableStreamEvent =
+  | StreamCreatedEvent
+  | StreamClaimedEvent
+  | StreamCancelledEvent
+  | StreamMetadataUpdatedEvent;
+
+function compareStrings(a: string, b: string): number {
+  // Code-unit comparison (not localeCompare) so the order is locale-independent.
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
+/**
+ * Total order for replaying events: timestamp first, then txHash, event type
+ * and streamId as tie-breakers. Two events are only considered equal when all
+ * four fields match, so the resulting order never depends on input order.
+ */
+function compareStreamEventsForReplay(a: ReplayableStreamEvent, b: ReplayableStreamEvent): number {
+  const byTime = a.timestamp.getTime() - b.timestamp.getTime();
+  if (byTime !== 0) return byTime;
+  const byHash = compareStrings(a.txHash, b.txHash);
+  if (byHash !== 0) return byHash;
+  const byType = compareStrings(a.type, b.type);
+  if (byType !== 0) return byType;
+  return a.streamId - b.streamId;
+}
+
 export class StreamEventParser {
   constructor(private prisma: PrismaClient) {}
 
@@ -65,7 +91,28 @@ export class StreamEventParser {
     });
   }
 
+  /**
+   * Project a cancellation. Repeated cancellations (replays or duplicate
+   * deliveries) are idempotent: the stream stays CANCELLED, `cancelledAt`
+   * holds the earliest observed cancellation timestamp, and the refund is
+   * recorded only once (by the first cancellation).
+   */
   async parseCancelledEvent(event: StreamCancelledEvent): Promise<void> {
+    const existing = await this.prisma.stream.findUnique({
+      where: { streamId: event.streamId },
+      select: { status: true, cancelledAt: true },
+    });
+
+    if (existing?.status === StreamStatus.CANCELLED) {
+      if (!existing.cancelledAt || event.timestamp < existing.cancelledAt) {
+        await this.prisma.stream.update({
+          where: { streamId: event.streamId },
+          data: { cancelledAt: event.timestamp },
+        });
+      }
+      return;
+    }
+
     await this.prisma.stream.update({
       where: { streamId: event.streamId },
       data: {
@@ -143,20 +190,29 @@ export class StreamEventParser {
       case 'metadata_updated':
         await this.parseMetadataUpdatedEvent(event);
         break;
+      default: {
+        // Fail loudly rather than dropping the event: an unrecognized type
+        // means the projection would silently diverge from the chain. Only the
+        // type label is reported, never the payload.
+        const unknownType = (event as { type?: unknown } | null)?.type;
+        throw new Error(`Unknown stream event type: ${String(unknownType)}`);
+      }
     }
   }
 
   /**
    * Process events in timestamp order for chronological correctness.
+   *
+   * Events sharing an identical timestamp are ordered by a deterministic
+   * tie-breaker (txHash, then event type, then streamId), so the projection
+   * does not depend on the order in which the caller supplied them.
    */
   async processEventsInChronologicalOrder(
     events: Array<
       StreamCreatedEvent | StreamClaimedEvent | StreamCancelledEvent | StreamMetadataUpdatedEvent
     >
   ): Promise<void> {
-    const sorted = [...events].sort(
-      (a, b) => a.timestamp.getTime() - b.timestamp.getTime()
-    );
+    const sorted = [...events].sort(compareStreamEventsForReplay);
 
     for (const event of sorted) {
       await this.parseEvent(event);

@@ -128,3 +128,76 @@ describe("StellarEventListener — malformed MAX_CATCHUP_LEDGERS (Issue #1998)",
     expect((listener as any).lastCursor).toBe(String(CURSOR_LEDGER));
   });
 });
+
+// ---------------------------------------------------------------------------
+// LISTENER_BATCH_SIZE — bounds the Horizon page size per poll
+// ---------------------------------------------------------------------------
+
+describe("StellarEventListener — LISTENER_BATCH_SIZE catch-up bound", () => {
+  const ORIGINAL_ENV = { ...process.env };
+
+  beforeEach(() => {
+    vi.resetModules();
+    delete process.env.LISTENER_BATCH_SIZE;
+  });
+
+  afterEach(() => {
+    process.env = { ...ORIGINAL_ENV };
+    vi.restoreAllMocks();
+  });
+
+  it("defaults to 100 when LISTENER_BATCH_SIZE is unset", async () => {
+    const { LISTENER_BATCH_SIZE } = await import("../stellarEventListener");
+    expect(LISTENER_BATCH_SIZE).toBe(100);
+  });
+
+  it("uses the configured value when it is a valid positive integer", async () => {
+    process.env.LISTENER_BATCH_SIZE = "50";
+    const { LISTENER_BATCH_SIZE } = await import("../stellarEventListener");
+    expect(LISTENER_BATCH_SIZE).toBe(50);
+  });
+
+  it("clamps values above Horizon's page limit (200)", async () => {
+    process.env.LISTENER_BATCH_SIZE = "5000";
+    const { LISTENER_BATCH_SIZE } = await import("../stellarEventListener");
+    expect(LISTENER_BATCH_SIZE).toBe(200);
+  });
+
+  it.each(["garbage", "0", "-5", ""])("falls back to 100 for malformed value %j", async (raw) => {
+    process.env.LISTENER_BATCH_SIZE = raw;
+    const { LISTENER_BATCH_SIZE } = await import("../stellarEventListener");
+    expect(LISTENER_BATCH_SIZE).toBe(100);
+  });
+
+  it("requests exactly LISTENER_BATCH_SIZE events per poll and processes at most one page", async () => {
+    process.env.LISTENER_BATCH_SIZE = "25";
+    const { StellarEventListener, LISTENER_BATCH_SIZE } = await import("../stellarEventListener");
+    expect(LISTENER_BATCH_SIZE).toBe(25);
+
+    const getEvents = vi.fn().mockResolvedValue({ data: { _embedded: { records: [] } } });
+    const listener = new StellarEventListener({ getEvents, getCurrentLedger: vi.fn().mockResolvedValue(null) });
+    (listener as any).cursorStore = { load: vi.fn(), save: vi.fn() };
+    (listener as any).lastCursor = null;
+
+    await (listener as any).fetchAndProcessEvents();
+
+    expect(getEvents).toHaveBeenCalledTimes(1);
+    const [, params] = getEvents.mock.calls[0];
+    expect(params.limit).toBe(25);
+  });
+
+  it("propagates Horizon failures to the caller instead of swallowing them", async () => {
+    const { StellarEventListener } = await import("../stellarEventListener");
+    const failure = Object.assign(new Error("Horizon unavailable"), {
+      isAxiosError: true,
+      response: { status: 503 },
+    });
+    const listener = new StellarEventListener({
+      getEvents: vi.fn().mockRejectedValue(failure),
+      getCurrentLedger: vi.fn().mockResolvedValue(null),
+    });
+    (listener as any).lastCursor = null;
+
+    await expect((listener as any).fetchAndProcessEvents()).rejects.toThrow("Horizon unavailable");
+  });
+});

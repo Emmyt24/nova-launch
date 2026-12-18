@@ -65,6 +65,36 @@ export const MAX_CATCHUP_LEDGERS: number = (Number.isFinite(_rawMaxCatchup) && _
       return 1000;
     })();
 
+/** Horizon rejects page sizes above this value for event endpoints. */
+const HORIZON_MAX_PAGE_LIMIT = 200;
+const DEFAULT_LISTENER_BATCH_SIZE = 100;
+
+/**
+ * Number of events requested per Horizon page. Each poll fetches at most one
+ * page, so this bounds the work (DB writes and RPC calls) per iteration during
+ * normal polling and catch-up. Configurable via LISTENER_BATCH_SIZE; values
+ * above Horizon's maximum are clamped, and malformed or non-positive values
+ * fall back to the default of 100.
+ */
+const _rawBatchSize = parseInt(process.env.LISTENER_BATCH_SIZE ?? String(DEFAULT_LISTENER_BATCH_SIZE), 10);
+export const LISTENER_BATCH_SIZE: number = (() => {
+  if (!Number.isFinite(_rawBatchSize) || _rawBatchSize <= 0) {
+    logger.warn("LISTENER_BATCH_SIZE is malformed — falling back to default", {
+      rawValue: process.env.LISTENER_BATCH_SIZE,
+      fallback: DEFAULT_LISTENER_BATCH_SIZE,
+    });
+    return DEFAULT_LISTENER_BATCH_SIZE;
+  }
+  if (_rawBatchSize > HORIZON_MAX_PAGE_LIMIT) {
+    logger.warn("LISTENER_BATCH_SIZE exceeds Horizon page limit — clamping", {
+      rawValue: _rawBatchSize,
+      clampedTo: HORIZON_MAX_PAGE_LIMIT,
+    });
+    return HORIZON_MAX_PAGE_LIMIT;
+  }
+  return _rawBatchSize;
+})();
+
 /** Prometheus gauge: how many ledgers behind the live ledger the cursor is. */
 const cursorLagGauge = new Gauge({
   name: "listener_cursor_lag",
@@ -375,7 +405,7 @@ export class StellarEventListener {
   private async fetchAndProcessEvents(): Promise<void> {
     const url = `${HORIZON_URL}/contracts/${FACTORY_CONTRACT_ID}/events`;
     const params: HorizonEventsQueryParams = {
-      limit: 100,
+      limit: LISTENER_BATCH_SIZE,
       order: "asc",
     };
 

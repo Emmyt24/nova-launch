@@ -77,6 +77,7 @@ from `backend/src/config/envSchema.ts`, and CI fails when this file is out of da
 | `FACTORY_CONTRACT_ID` | **Production** | empty (non-production only) | `CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA` | Soroban token factory contract ID (56 chars, starts with "C"). A malformed value always fails startup. |
 | `STELLAR_CURSOR_ORIGIN` | No | — | `now` | Paging-token origin the event listener and replay service resume from when no cursor is stored. |
 | `MAX_CATCHUP_LEDGERS` | No | 1000 | `1000` | Maximum ledgers the event listener replays on catch-up after downtime. |
+| `LISTENER_BATCH_SIZE` | No | 100 | `100` | Events requested per Horizon page by the event listener; one page per poll bounds DB and RPC load. Values above 200 (Horizon's limit) are clamped; malformed values fall back to 100. |
 | `STELLAR_FEE_BUMP_SPONSOR_ACCOUNT` | No | empty (fee bumps disabled) | `GABC...SPONSOR` | Account that sponsors fee-bump transactions. |
 | `STELLAR_FEE_BUMP_THRESHOLD_XLM` | No | 1.0 | `5.0` | Sponsor balance (XLM) below which fee-bump alerts fire. |
 | `FEE_BUMP_PENDING_THRESHOLD_MS` | No | 60000 | `60000` | Time a transaction may stay pending before it is fee-bumped. |

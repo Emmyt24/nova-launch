@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
-import { PrismaClient, StreamStatus } from '@prisma/client';
+import { PrismaClient, StreamStatus, StreamWithdrawalType } from '@prisma/client';
 import { StreamEventParser } from '../services/streamEventParser';
 import { streamEventFixtures } from './fixtures/streamEvents';
 import claimFixtures from './fixtures/streamClaimDifferential.json';
@@ -700,6 +700,61 @@ describe('StreamEventParser', () => {
       expect(stream?.creator).toBe('GCREATOR');
       expect(stream?.amount).toBe(BigInt('1000'));
       expect(stream?.metadata).toBe('ipfs://early-update');
+    });
+
+    it('should reconcile a claim that precedes its creation within the same batch', async () => {
+      const streamId = 504;
+      const claimedEarly = {
+        type: 'claimed' as const,
+        streamId,
+        recipient: 'GRECIPIENT',
+        amount: '400',
+        txHash: '0xearlyclaim',
+        timestamp: new Date(500),
+      };
+
+      const created = {
+        type: 'created' as const,
+        streamId,
+        creator: 'GCREATOR',
+        recipient: 'GRECIPIENT',
+        amount: '1000',
+        hasMetadata: false,
+        metadata: null,
+        txHash: '0xcreated4',
+        timestamp: new Date(1000),
+      };
+
+      await expect(
+        parser.processEventsInChronologicalOrder([claimedEarly, created])
+      ).resolves.toBeUndefined();
+
+      const stream = await prisma.stream.findUnique({ where: { streamId } });
+      expect(stream?.status).toBe(StreamStatus.CLAIMED);
+      expect(stream?.claimedAt).toEqual(claimedEarly.timestamp);
+      expect(stream?.amount).toBe(BigInt('1000'));
+
+      const withdrawals = await prisma.streamWithdrawal.findMany({ where: { streamId } });
+      expect(withdrawals).toHaveLength(1);
+      expect(withdrawals[0].transactionType).toBe(StreamWithdrawalType.CLAIMED);
+    });
+
+    it('should still reject a claim for a stream that was never created', async () => {
+      const orphanClaim = {
+        type: 'claimed' as const,
+        streamId: 505,
+        recipient: 'GRECIPIENT',
+        amount: '400',
+        txHash: '0xorphanclaim',
+        timestamp: new Date(500),
+      };
+
+      await expect(
+        parser.processEventsInChronologicalOrder([orphanClaim])
+      ).rejects.toThrow();
+
+      const stream = await prisma.stream.findUnique({ where: { streamId: 505 } });
+      expect(stream).toBeNull();
     });
 
     it('should still reject a metadata update for a stream that was never created', async () => {

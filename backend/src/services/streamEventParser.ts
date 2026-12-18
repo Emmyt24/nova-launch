@@ -158,19 +158,22 @@ export class StreamEventParser {
       (a, b) => a.timestamp.getTime() - b.timestamp.getTime()
     );
 
-    // Reconcile metadata updates that precede their stream's creation within
-    // this batch. The `created` event is the only source of the stream row, so
-    // any metadata_updated for a streamId created in the same batch is applied
-    // after that creation, preserving timestamp order among metadata updates.
+    // Reconcile lifecycle events that precede their stream's creation within
+    // this batch (e.g. a `claimed` or `cancelled` timestamped before `created`).
+    // The `created` event is the only source of the stream row, so every
+    // non-created event for a streamId created in the same batch is applied
+    // after that creation. Timestamp order is preserved within each deferred
+    // group, and all events for a given stream are deferred together, so
+    // per-stream ordering is unchanged.
     const createdStreamIds = new Set(
       events.filter((e) => e.type === 'created').map((e) => e.streamId)
     );
-    const isDeferredMetadata = (
+    const isDeferred = (
       e: StreamCreatedEvent | StreamClaimedEvent | StreamCancelledEvent | StreamMetadataUpdatedEvent
-    ): boolean => e.type === 'metadata_updated' && createdStreamIds.has(e.streamId);
+    ): boolean => e.type !== 'created' && createdStreamIds.has(e.streamId);
     const ordered = [
-      ...sorted.filter((e) => !isDeferredMetadata(e)),
-      ...sorted.filter((e) => isDeferredMetadata(e)),
+      ...sorted.filter((e) => !isDeferred(e)),
+      ...sorted.filter((e) => isDeferred(e)),
     ];
 
     for (const event of ordered) {

@@ -50,8 +50,9 @@ export const HEAD_REFRESH_INTERVAL_MS: number =
   Number.isFinite(_rawHeadRefresh) && _rawHeadRefresh >= 0 ? _rawHeadRefresh : 15000;
 
 /**
- * Maximum number of ledgers the cursor may lag before a full catchup is
- * triggered on reconnect. Configurable via MAX_CATCHUP_LEDGERS env var.
+ * Lag threshold (in ledgers) above which a reconnect logs a catch-up warning.
+ * Missed ledgers are always replayed from the durable cursor, never skipped.
+ * Configurable via MAX_CATCHUP_LEDGERS env var.
  * Falls back to 1000 when the env var is absent or malformed.
  */
 const _rawMaxCatchup = parseInt(process.env.MAX_CATCHUP_LEDGERS ?? "1000", 10);
@@ -925,9 +926,10 @@ export class StellarEventListener {
   }
 
   /**
-   * If the persisted cursor is older than MAX_CATCHUP_LEDGERS behind the live
-   * ledger, reset it to null so we start a full catchup from the current tip.
-   * The lag is also reported to the cursor_lag Prometheus gauge.
+   * Measure how far the persisted cursor lags the live ledger on reconnect and
+   * report it to the cursor_lag Prometheus gauge. The cursor is never discarded:
+   * ledgers missed while disconnected are recovered by resuming from it.
+   * Lag above MAX_CATCHUP_LEDGERS is logged as a warning only.
    */
   private async applyCatchupPolicyIfNeeded(): Promise<void> {
     if (!this.lastCursor) return;
@@ -947,11 +949,14 @@ export class StellarEventListener {
     logger.info("Cursor lag", { lag });
 
     if (lag > MAX_CATCHUP_LEDGERS) {
-      logger.warn("Cursor lag exceeds MAX_CATCHUP_LEDGERS — resetting to current tip for full catchup", {
+      // Keep the durable cursor: resetting it would silently skip every ledger
+      // between the cursor and the tip. Polling replays the gap in bounded
+      // LISTENER_BATCH_SIZE pages, so catch-up stays within DB/RPC capacity.
+      logger.warn("Cursor lag exceeds MAX_CATCHUP_LEDGERS — replaying missed ledgers from durable cursor in bounded pages", {
         lag,
         maxCatchupLedgers: MAX_CATCHUP_LEDGERS,
+        batchSize: LISTENER_BATCH_SIZE,
       });
-      this.lastCursor = null;
     }
   }
 

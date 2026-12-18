@@ -76,7 +76,7 @@ from `backend/src/config/envSchema.ts`, and CI fails when this file is out of da
 | `STELLAR_NETWORK_PASSPHRASE` | Deployment | Derived from STELLAR_NETWORK | `Test SDF Network ; September 2015` | Network passphrase; must match STELLAR_NETWORK. |
 | `FACTORY_CONTRACT_ID` | **Production** | empty (non-production only) | `CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA` | Soroban token factory contract ID (56 chars, starts with "C"). A malformed value always fails startup. |
 | `STELLAR_CURSOR_ORIGIN` | No | — | `now` | Paging-token origin the event listener and replay service resume from when no cursor is stored. |
-| `MAX_CATCHUP_LEDGERS` | No | 1000 | `1000` | Maximum ledgers the event listener replays on catch-up after downtime. |
+| `MAX_CATCHUP_LEDGERS` | No | 1000 | `1000` | Lag threshold: when the stored cursor is more than this many ledgers behind the chain tip on reconnect, a warning is logged. Missed ledgers are always replayed from the stored cursor (in `LISTENER_BATCH_SIZE` pages), never skipped. |
 | `LISTENER_BATCH_SIZE` | No | 100 | `100` | Events requested per Horizon page by the event listener; one page per poll bounds DB and RPC load. Values above 200 (Horizon's limit) are clamped; malformed values fall back to 100. |
 | `STELLAR_FEE_BUMP_SPONSOR_ACCOUNT` | No | empty (fee bumps disabled) | `GABC...SPONSOR` | Account that sponsors fee-bump transactions. |
 | `STELLAR_FEE_BUMP_THRESHOLD_XLM` | No | 1.0 | `5.0` | Sponsor balance (XLM) below which fee-bump alerts fire. |

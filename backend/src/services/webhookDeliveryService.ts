@@ -341,6 +341,20 @@ export class WebhookDeliveryService {
     const limited = applyPayloadSizeLimit(event, data, {
       maxBytes: this.maxPayloadBytes,
     });
+    // Even the minimal truncated form can exceed the limit (e.g. a very small
+    // WEBHOOK_MAX_PAYLOAD_BYTES). Refuse to send rather than deliver an
+    // oversized body. Logs sizes only, never payload contents.
+    if (!limited.withinLimit) {
+      logger.error('webhook.payload_too_large', {
+        correlationId: cid,
+        subscriptionId: subscription.id,
+        webhookEvent: event,
+        originalSizeBytes: limited.originalSizeBytes,
+        finalSizeBytes: limited.finalSizeBytes,
+        maxSizeBytes: limited.maxSizeBytes,
+      });
+      return { success: false, statusCode: null, attempts: 0, error: "Payload exceeds size limit" };
+    }
     if (limited.truncated) {
       logger.warn('webhook.payload_truncated', {
         correlationId: cid,

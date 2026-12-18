@@ -50,8 +50,9 @@ export const HEAD_REFRESH_INTERVAL_MS: number =
   Number.isFinite(_rawHeadRefresh) && _rawHeadRefresh >= 0 ? _rawHeadRefresh : 15000;
 
 /**
- * Maximum number of ledgers the cursor may lag before a full catchup is
- * triggered on reconnect. Configurable via MAX_CATCHUP_LEDGERS env var.
+ * Lag threshold (in ledgers) above which a reconnect logs a catch-up warning.
+ * Missed ledgers are always replayed from the durable cursor, never skipped.
+ * Configurable via MAX_CATCHUP_LEDGERS env var.
  * Falls back to 1000 when the env var is absent or malformed.
  */
 const _rawMaxCatchup = parseInt(process.env.MAX_CATCHUP_LEDGERS ?? "1000", 10);
@@ -64,6 +65,36 @@ export const MAX_CATCHUP_LEDGERS: number = (Number.isFinite(_rawMaxCatchup) && _
       });
       return 1000;
     })();
+
+/** Horizon rejects page sizes above this value for event endpoints. */
+const HORIZON_MAX_PAGE_LIMIT = 200;
+const DEFAULT_LISTENER_BATCH_SIZE = 100;
+
+/**
+ * Number of events requested per Horizon page. Each poll fetches at most one
+ * page, so this bounds the work (DB writes and RPC calls) per iteration during
+ * normal polling and catch-up. Configurable via LISTENER_BATCH_SIZE; values
+ * above Horizon's maximum are clamped, and malformed or non-positive values
+ * fall back to the default of 100.
+ */
+const _rawBatchSize = parseInt(process.env.LISTENER_BATCH_SIZE ?? String(DEFAULT_LISTENER_BATCH_SIZE), 10);
+export const LISTENER_BATCH_SIZE: number = (() => {
+  if (!Number.isFinite(_rawBatchSize) || _rawBatchSize <= 0) {
+    logger.warn("LISTENER_BATCH_SIZE is malformed — falling back to default", {
+      rawValue: process.env.LISTENER_BATCH_SIZE,
+      fallback: DEFAULT_LISTENER_BATCH_SIZE,
+    });
+    return DEFAULT_LISTENER_BATCH_SIZE;
+  }
+  if (_rawBatchSize > HORIZON_MAX_PAGE_LIMIT) {
+    logger.warn("LISTENER_BATCH_SIZE exceeds Horizon page limit — clamping", {
+      rawValue: _rawBatchSize,
+      clampedTo: HORIZON_MAX_PAGE_LIMIT,
+    });
+    return HORIZON_MAX_PAGE_LIMIT;
+  }
+  return _rawBatchSize;
+})();
 
 /** Prometheus gauge: how many ledgers behind the live ledger the cursor is. */
 const cursorLagGauge = new Gauge({
@@ -171,6 +202,7 @@ export interface WebhookEventData {
 
 export class StellarEventListener {
   private isRunning = false;
+  private leaderStartInFlight = false;
   private lastCursor: string | null = null;
   private prisma: PrismaClient;
   private governanceParser: GovernanceEventParser;
@@ -265,23 +297,37 @@ export class StellarEventListener {
   private async onBecameLeader(fencingToken: number): Promise<void> {
     this.fencingToken = fencingToken;
 
-    if (this.isRunning) {
+    if (this.isRunning || this.leaderStartInFlight) {
       // Already ingesting (e.g. a renewal that the script reported as a
-      // fresh acquisition due to a prior lease expiry/regrant) — nothing to restart.
+      // fresh acquisition due to a prior lease expiry/regrant), or another
+      // start-up is still awaiting the cursor load. Starting a second poll
+      // loop would process events concurrently and could rewind the cursor,
+      // breaking ledger ordering.
       return;
     }
 
-    // Load durable cursor before starting — resumes from last processed event
-    this.lastCursor = await this.cursorStore.load();
-    logger.info("Became leader, resuming from cursor", {
-      fencingToken,
-      cursor: this.lastCursor ?? "origin",
-    });
+    this.leaderStartInFlight = true;
+    try {
+      // Load durable cursor before starting — resumes from last processed event
+      this.lastCursor = await this.cursorStore.load();
+      logger.info("Became leader, resuming from cursor", {
+        fencingToken,
+        cursor: this.lastCursor ?? "origin",
+      });
 
-    // If cursor is too far behind the live ledger, drop it and do a full catchup
-    await this.applyCatchupPolicyIfNeeded();
+      // If cursor is too far behind the live ledger, drop it and do a full catchup
+      await this.applyCatchupPolicyIfNeeded();
 
-    this.isRunning = true;
+      // Leadership was revoked while starting up — do not begin ingestion.
+      if (this.fencingToken === null) {
+        logger.warn("Lost leadership during startup — not starting ingestion");
+        return;
+      }
+
+      this.isRunning = true;
+    } finally {
+      this.leaderStartInFlight = false;
+    }
 
     // Start polling loop
     this.pollEvents();
@@ -375,7 +421,7 @@ export class StellarEventListener {
   private async fetchAndProcessEvents(): Promise<void> {
     const url = `${HORIZON_URL}/contracts/${FACTORY_CONTRACT_ID}/events`;
     const params: HorizonEventsQueryParams = {
-      limit: 100,
+      limit: LISTENER_BATCH_SIZE,
       order: "asc",
     };
 
@@ -880,9 +926,10 @@ export class StellarEventListener {
   }
 
   /**
-   * If the persisted cursor is older than MAX_CATCHUP_LEDGERS behind the live
-   * ledger, reset it to null so we start a full catchup from the current tip.
-   * The lag is also reported to the cursor_lag Prometheus gauge.
+   * Measure how far the persisted cursor lags the live ledger on reconnect and
+   * report it to the cursor_lag Prometheus gauge. The cursor is never discarded:
+   * ledgers missed while disconnected are recovered by resuming from it.
+   * Lag above MAX_CATCHUP_LEDGERS is logged as a warning only.
    */
   private async applyCatchupPolicyIfNeeded(): Promise<void> {
     if (!this.lastCursor) return;
@@ -902,11 +949,14 @@ export class StellarEventListener {
     logger.info("Cursor lag", { lag });
 
     if (lag > MAX_CATCHUP_LEDGERS) {
-      logger.warn("Cursor lag exceeds MAX_CATCHUP_LEDGERS — resetting to current tip for full catchup", {
+      // Keep the durable cursor: resetting it would silently skip every ledger
+      // between the cursor and the tip. Polling replays the gap in bounded
+      // LISTENER_BATCH_SIZE pages, so catch-up stays within DB/RPC capacity.
+      logger.warn("Cursor lag exceeds MAX_CATCHUP_LEDGERS — replaying missed ledgers from durable cursor in bounded pages", {
         lag,
         maxCatchupLedgers: MAX_CATCHUP_LEDGERS,
+        batchSize: LISTENER_BATCH_SIZE,
       });
-      this.lastCursor = null;
     }
   }
 

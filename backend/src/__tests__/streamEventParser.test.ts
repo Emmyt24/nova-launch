@@ -121,7 +121,7 @@ describe('StreamEventParser — malformed-payload guard', () => {
         txHash: '0xabc',
         timestamp: new Date(),
       },
-      expectRejection: false, // parseEvent has no default branch → silently no-ops
+      expectRejection: true, // parseEvent reports unknown types instead of no-op'ing
     },
     {
       label: 'created event with null streamId',
@@ -227,6 +227,26 @@ describe('StreamEventParser — malformed-payload guard', () => {
       expectRejection: true,
     },
   ];
+
+  it('reports unknown event types with an error and performs no writes', async () => {
+    upsertMock.mockClear();
+    updateMock.mockClear();
+    withdrawalUpsertMock.mockClear();
+
+    const unknown = {
+      type: 'stream_mystery',
+      streamId: 300,
+      txHash: '0xmystery',
+      timestamp: new Date(),
+    } as any;
+
+    await expect(parser.parseEvent(unknown)).rejects.toThrow(
+      'Unknown stream event type: stream_mystery'
+    );
+    expect(upsertMock).not.toHaveBeenCalled();
+    expect(updateMock).not.toHaveBeenCalled();
+    expect(withdrawalUpsertMock).not.toHaveBeenCalled();
+  });
 
   for (const fixture of malformedFixtures) {
     if (fixture.expectRejection) {

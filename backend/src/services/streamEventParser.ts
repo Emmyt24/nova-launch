@@ -164,6 +164,13 @@ export class StreamEventParser {
       case 'metadata_updated':
         await this.parseMetadataUpdatedEvent(event);
         break;
+      default: {
+        // Fail loudly rather than dropping the event: an unrecognized type
+        // means the projection would silently diverge from the chain. Only the
+        // type label is reported, never the payload.
+        const unknownType = (event as { type?: unknown } | null)?.type;
+        throw new Error(`Unknown stream event type: ${String(unknownType)}`);
+      }
     }
   }
 

@@ -203,6 +203,16 @@ describe("TransactionHistoryStorage", () => {
       const otherTokens = storage.getTokens("GOTHER");
       expect(otherTokens).toHaveLength(1);
     });
+
+    it("clears only the selected wallet history when the active account changes", () => {
+      storage.addToken("GOLDWALLET", createMockToken({ address: "GOLDTOKEN" }));
+      storage.addToken("GNEWWALLET", createMockToken({ address: "GNEWTOKEN" }));
+
+      storage.clearWalletHistory("GOLDWALLET");
+
+      expect(storage.getTokens("GOLDWALLET")).toEqual([]);
+      expect(storage.getTokens("GNEWWALLET").map(token => token.address)).toEqual(["GNEWTOKEN"]);
+    });
   });
 
   describe("clearAll", () => {

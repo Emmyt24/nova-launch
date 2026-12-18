@@ -149,6 +149,22 @@ describe("batchDeployTokens — via module-level mock of callStellarDeploy", () 
     expect(result.succeeded[0].initialSupply).toBe("999999999999999");
   });
 
+  it("keeps supplies beyond JavaScript's safe integer range exact", async () => {
+    const { batchDeployTokens } = await import("../batchTokenDeployService");
+    const exactSupply = "900719925474099312345678901234567890";
+    const token = {
+      ...makePrismaToken("LARGE"),
+      totalSupply: BigInt(exactSupply),
+      initialSupply: BigInt(exactSupply),
+    };
+    vi.mocked(prisma.$transaction).mockResolvedValueOnce([token]);
+
+    const result = await batchDeployTokens([makeInput("LARGE")]);
+
+    expect(result.succeeded[0].totalSupply).toBe(exactSupply);
+    expect(result.succeeded[0].initialSupply).toBe(exactSupply);
+  });
+
   it("serialises dates as ISO strings in the succeeded array", async () => {
     const { batchDeployTokens } = await import("../batchTokenDeployService");
 

@@ -354,5 +354,106 @@ describe("WebhookDeliveryService — WEBHOOK_WORKER_CONCURRENCY", () => {
     expect(parseWorkerConcurrency("25")).toBe(25);
   });
 });
+
+describe("WebhookDeliveryService — redirect policy", () => {
+  const subscription: WebhookSubscription = {
+    id: "sub-redirect",
+    url: "https://example.com/webhook",
+    event: "token.deployed" as any,
+    secret: "secret-redirect",
+    createdBy: "tenant-1",
+    active: true,
+    createdAt: new Date(),
+    updatedAt: new Date(),
+  };
+
+  const eventData: WebhookEventData = {
+    tokenAddress: "GTOKEN123",
+    creator: "GCREATOR",
+    name: "Test Token",
+    symbol: "TEST",
+    decimals: 7,
+    initialSupply: "1000000",
+    transactionHash: "tx-hash-redirect",
+    ledger: 12345,
+  };
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    process.env.WEBHOOK_MAX_RETRIES = "3";
+    process.env.WEBHOOK_TIMEOUT_MS = "5000";
+    process.env.WEBHOOK_RETRY_DELAY_MS = "1";
+  });
+
+  afterEach(() => {
+    vi.clearAllMocks();
+  });
+
+  it("disables redirect following on delivery requests", async () => {
+    const mockedAxios = axios.post as any;
+    mockedAxios.mockResolvedValue({ status: 200, data: {} });
+
+    const service = new WebhookDeliveryService();
+    const result = await service.deliverWebhook(
+      subscription,
+      "token.deployed" as any,
+      eventData,
+      "correlation-redirect-ok"
+    );
+
+    expect(result.success).toBe(true);
+    expect(mockedAxios).toHaveBeenCalledTimes(1);
+    expect(mockedAxios.mock.calls[0][2]).toMatchObject({ maxRedirects: 0 });
+  });
+
+  it("disables redirect following on test webhook requests", async () => {
+    const mockedAxios = axios.post as any;
+    mockedAxios.mockResolvedValue({ status: 200, data: {} });
+
+    const service = new WebhookDeliveryService();
+    await expect(service.testWebhook(subscription)).resolves.toBe(true);
+
+    expect(mockedAxios.mock.calls[0][2]).toMatchObject({ maxRedirects: 0 });
+  });
+
+  it("treats a 3xx redirect as a failed attempt and never contacts the redirect target", async () => {
+    const mockedAxios = axios.post as any;
+    const redirectError = new AxiosError("Request failed with status code 302");
+    redirectError.response = {
+      status: 302,
+      headers: { location: "http://169.254.169.254/latest/meta-data/" },
+    } as any;
+    mockedAxios.mockRejectedValue(redirectError);
+
+    const service = new WebhookDeliveryService();
+    const result = await service.deliverWebhook(
+      subscription,
+      "token.deployed" as any,
+      eventData,
+      "correlation-redirect-fail"
+    );
+
+    expect(result.success).toBe(false);
+    expect(result.statusCode).toBe(302);
+    expect(result.attempts).toBe(3);
+    // Every attempt targets only the subscription URL, never the Location target.
+    for (const call of mockedAxios.mock.calls) {
+      expect(call[0]).toBe(subscription.url);
+    }
+    expect(mockedAxios).toHaveBeenCalledTimes(3);
+  });
+
+  it("reports a test webhook redirect as a failure without following it", async () => {
+    const mockedAxios = axios.post as any;
+    const redirectError = new AxiosError("Request failed with status code 301");
+    redirectError.response = { status: 301, headers: {} } as any;
+    mockedAxios.mockRejectedValue(redirectError);
+
+    const service = new WebhookDeliveryService();
+    await expect(service.testWebhook(subscription)).resolves.toBe(false);
+    expect(mockedAxios).toHaveBeenCalledTimes(1);
+    expect(mockedAxios.mock.calls[0][0]).toBe(subscription.url);
+  });
+});
   });
 });

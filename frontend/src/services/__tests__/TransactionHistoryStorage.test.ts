@@ -343,7 +343,7 @@ describe("TransactionHistoryStorage", () => {
     });
 
     it("should handle legacy quota error format", () => {
-      // Error message contains 'quota' but is not a DOMException
+      // Error message contains 'quota' but is not a DOMException.
       const setItemMock = vi.fn(() => {
         const error = new Error("Quota exceeded: could not write to storage");
         throw error;
@@ -356,14 +356,10 @@ describe("TransactionHistoryStorage", () => {
 
       const freshStorage = TransactionHistoryStorage.createInstance();
 
-      // This error should not be caught as quota exceeded since it's not a DOMException
-      // The test validates that we handle errors gracefully
-      try {
-        freshStorage.addToken("GWALLET", createMockToken());
-      } catch {
-        // Should re-throw the original error
-        expect(e).not.toBeInstanceOf(StorageQuotaExceededError);
-      }
+      const failure = new Error("Quota exceeded: could not write to storage");
+      setItemMock.mockImplementation(() => { throw failure; });
+
+      expect(() => freshStorage.addToken("GWALLET", createMockToken())).toThrow(failure);
     });
   });
 

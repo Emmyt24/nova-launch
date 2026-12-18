@@ -382,6 +382,71 @@ describe("GET /api/tokens/search", () => {
     );
   });
 
+  it("should return an empty page with the real total when there are no matches", async () => {
+    vi.mocked(prisma.token.findMany).mockResolvedValue([]);
+    vi.mocked(prisma.token.count).mockResolvedValue(0);
+
+    const response = await withTenant(request(app).get("/api/tokens/search"));
+
+    expect(response.status).toBe(200);
+    expect(response.body.data).toEqual([]);
+    expect(response.body.pagination).toEqual({
+      page: 1,
+      limit: 20,
+      total: 0,
+      totalPages: 0,
+      hasNext: false,
+      hasPrev: false,
+      nextCursor: null,
+      hasMore: false,
+    });
+  });
+
+  it("should return an empty page without a 500 when the offset exceeds the Prisma Int range", async () => {
+    vi.mocked(prisma.token.findMany).mockResolvedValue([]);
+    vi.mocked(prisma.token.count).mockResolvedValue(2);
+
+    // page=200000000 * limit=20 = 4e9 > 2^31-1
+    const response = await withTenant(
+      request(app).get("/api/tokens/search?page=200000000&limit=20")
+    );
+
+    expect(response.status).toBe(200);
+    expect(response.body.success).toBe(true);
+    expect(response.body.data).toEqual([]);
+    expect(response.body.pagination.page).toBe(200000000);
+    expect(response.body.pagination.total).toBe(2);
+    expect(response.body.pagination.hasPrev).toBe(true);
+    expect(prisma.token.findMany).not.toHaveBeenCalled();
+  });
+
+  it("should treat a page number too large to parse as out of range, not page 1", async () => {
+    vi.mocked(prisma.token.findMany).mockResolvedValue([]);
+    vi.mocked(prisma.token.count).mockResolvedValue(2);
+
+    const hugePage = "9".repeat(400); // parseInt -> Infinity
+    const response = await withTenant(
+      request(app).get(`/api/tokens/search?page=${hugePage}`)
+    );
+
+    expect(response.status).toBe(200);
+    expect(response.body.data).toEqual([]);
+    expect(response.body.pagination.page).toBe(Number.MAX_SAFE_INTEGER);
+    expect(prisma.token.findMany).not.toHaveBeenCalled();
+  });
+
+  it("should still query the largest in-range offset", async () => {
+    vi.mocked(prisma.token.findMany).mockResolvedValue([]);
+    vi.mocked(prisma.token.count).mockResolvedValue(0);
+
+    // skip = (107374182 - 1) * 20 = 2147483620 <= 2^31-1
+    await withTenant(request(app).get("/api/tokens/search?page=107374182&limit=20"));
+
+    expect(prisma.token.findMany).toHaveBeenCalledWith(
+      expect.objectContaining({ skip: 2147483620, take: 21 })
+    );
+  });
+
   it("should clamp an oversized limit to 50", async () => {
     vi.mocked(prisma.token.findMany).mockResolvedValue(mockTokens);
     vi.mocked(prisma.token.count).mockResolvedValue(2);

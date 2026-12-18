@@ -201,6 +201,7 @@ export interface WebhookEventData {
 
 export class StellarEventListener {
   private isRunning = false;
+  private leaderStartInFlight = false;
   private lastCursor: string | null = null;
   private prisma: PrismaClient;
   private governanceParser: GovernanceEventParser;
@@ -295,23 +296,37 @@ export class StellarEventListener {
   private async onBecameLeader(fencingToken: number): Promise<void> {
     this.fencingToken = fencingToken;
 
-    if (this.isRunning) {
+    if (this.isRunning || this.leaderStartInFlight) {
       // Already ingesting (e.g. a renewal that the script reported as a
-      // fresh acquisition due to a prior lease expiry/regrant) — nothing to restart.
+      // fresh acquisition due to a prior lease expiry/regrant), or another
+      // start-up is still awaiting the cursor load. Starting a second poll
+      // loop would process events concurrently and could rewind the cursor,
+      // breaking ledger ordering.
       return;
     }
 
-    // Load durable cursor before starting — resumes from last processed event
-    this.lastCursor = await this.cursorStore.load();
-    logger.info("Became leader, resuming from cursor", {
-      fencingToken,
-      cursor: this.lastCursor ?? "origin",
-    });
+    this.leaderStartInFlight = true;
+    try {
+      // Load durable cursor before starting — resumes from last processed event
+      this.lastCursor = await this.cursorStore.load();
+      logger.info("Became leader, resuming from cursor", {
+        fencingToken,
+        cursor: this.lastCursor ?? "origin",
+      });
 
-    // If cursor is too far behind the live ledger, drop it and do a full catchup
-    await this.applyCatchupPolicyIfNeeded();
+      // If cursor is too far behind the live ledger, drop it and do a full catchup
+      await this.applyCatchupPolicyIfNeeded();
 
-    this.isRunning = true;
+      // Leadership was revoked while starting up — do not begin ingestion.
+      if (this.fencingToken === null) {
+        logger.warn("Lost leadership during startup — not starting ingestion");
+        return;
+      }
+
+      this.isRunning = true;
+    } finally {
+      this.leaderStartInFlight = false;
+    }
 
     // Start polling loop
     this.pollEvents();

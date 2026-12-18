@@ -509,6 +509,23 @@ describe("GET /api/tokens/search", () => {
     expect(response.body.error.message).toBe("Invalid parameters");
   });
 
+  it("should return the standard error envelope for query validation failures", async () => {
+    const response = await withTenant(
+      request(app).get("/api/tokens/search?sortBy=invalid")
+    );
+
+    expect(response.status).toBe(400);
+    expect(response.body).toMatchObject({
+      success: false,
+      error: {
+        code: "VALIDATION_ERROR",
+        message: "Invalid parameters",
+      },
+    });
+    expect(Array.isArray(response.body.error.details)).toBe(true);
+    expect(typeof response.body.timestamp).toBe("string");
+  });
+
   it("should return validation error for invalid date format", async () => {
     const response = await withTenant(
       request(app).get("/api/tokens/search?startDate=not-a-date")
@@ -525,6 +542,51 @@ describe("GET /api/tokens/search", () => {
 
     expect(response.status).toBe(400);
     expect(response.body.success).toBe(false);
+  });
+
+  it("should accept filters at their bounds and pass them to the query", async () => {
+    vi.mocked(prisma.token.findMany).mockResolvedValue([]);
+    vi.mocked(prisma.token.count).mockResolvedValue(0);
+
+    const q = "a".repeat(100);
+    const maxSupply = "9223372036854775807"; // BIGINT max
+    const response = await withTenant(
+      request(app).get(`/api/tokens/search?q=${q}&minSupply=0&maxSupply=${maxSupply}`)
+    );
+
+    expect(response.status).toBe(200);
+    expect(response.body.success).toBe(true);
+    const where = vi.mocked(prisma.token.findMany).mock.calls[0][0]!.where as any;
+    expect(where.AND).toContainEqual({ totalSupply: { gte: BigInt(0), lte: BigInt(maxSupply) } });
+  });
+
+  it("should reject a q filter longer than 100 characters before querying", async () => {
+    const response = await withTenant(
+      request(app).get(`/api/tokens/search?q=${"a".repeat(101)}`)
+    );
+
+    expect(response.status).toBe(400);
+    expect(response.body).toMatchObject({
+      success: false,
+      error: { code: "VALIDATION_ERROR", message: "Invalid parameters" },
+    });
+    expect(prisma.token.findMany).not.toHaveBeenCalled();
+    expect(prisma.token.count).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["minSupply", "9223372036854775808"], // BIGINT max + 1
+    ["maxSupply", "9223372036854775808"],
+    ["maxSupply", "99999999999999999999999"], // 23 digits
+  ])("should reject an out-of-range %s=%s before querying", async (param, value) => {
+    const response = await withTenant(
+      request(app).get(`/api/tokens/search?${param}=${value}`)
+    );
+
+    expect(response.status).toBe(400);
+    expect(response.body.error.code).toBe("VALIDATION_ERROR");
+    expect(prisma.token.findMany).not.toHaveBeenCalled();
+    expect(prisma.token.count).not.toHaveBeenCalled();
   });
 
   it("should combine multiple filters within tenant scope", async () => {

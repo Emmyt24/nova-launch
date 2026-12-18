@@ -147,6 +147,14 @@ export async function callStellarDeploy(
 // ---------------------------------------------------------------------------
 
 /**
+ * Error prefix used when the Phase 2 DB commit fails after every on-chain call
+ * succeeded. Only the database side is rolled back; the chain side is not.
+ */
+const CHAIN_COMPLETED_DB_ROLLBACK_PREFIX =
+  "On-chain deployment completed but database persistence failed; " +
+  "the database transaction was rolled back and on-chain transactions were not reverted";
+
+/**
  * Deploy a batch of tokens atomically.
  *
  * Algorithm:
@@ -291,13 +299,17 @@ export async function batchDeployTokens(
 
     return { succeeded, failed: [] };
   } catch (err) {
-    // DB transaction failed — nothing was persisted.
+    // DB transaction failed — the Prisma transaction was rolled back, so no
+    // records were written. The on-chain deployments in Phase 1 already
+    // completed and cannot be reverted by this service, so the error must not
+    // present the batch as if nothing reached the chain.
+    const dbMessage =
+      err instanceof Error ? err.message : "Database transaction failed";
     return {
       succeeded: [],
       failed: inputs.map((input) => ({
         input,
-        error:
-          err instanceof Error ? err.message : "Database transaction failed",
+        error: `${CHAIN_COMPLETED_DB_ROLLBACK_PREFIX}: ${dbMessage}`,
       })),
     };
   }

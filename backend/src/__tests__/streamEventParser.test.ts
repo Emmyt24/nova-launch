@@ -22,10 +22,11 @@ describe('StreamEventParser — malformed-payload guard', () => {
   // Build a minimal mock for Prisma that records calls but never actually writes.
   const upsertMock = vi.fn().mockResolvedValue({});
   const updateMock = vi.fn().mockResolvedValue({});
+  const withdrawalUpsertMock = vi.fn(async (_args: any) => ({}));
 
   const mockPrisma = {
     streamWithdrawal: {
-      upsert: vi.fn(async () => ({})),
+      upsert: withdrawalUpsertMock,
     },
     stream: {
       upsert: upsertMock,
@@ -38,6 +39,7 @@ describe('StreamEventParser — malformed-payload guard', () => {
   beforeEach(() => {
     upsertMock.mockClear();
     updateMock.mockClear();
+    withdrawalUpsertMock.mockClear();
   });
 
   // ---------------------------------------------------------------------------
@@ -273,6 +275,55 @@ describe('StreamEventParser — malformed-payload guard', () => {
     const call = updateMock.mock.calls[0][0];
     expect(call.where.streamId).toBe(303);
     expect(call.data.metadata).toBe('ipfs://QmNewMetadata');
+  });
+
+  it('replayed claimed event upserts the withdrawal on the same composite key with a no-op update', async () => {
+    const event = {
+      type: 'claimed' as const,
+      streamId: 305,
+      recipient: 'GRECIPIENT_VALID',
+      amount: '400',
+      txHash: '0xreplayclaim',
+      timestamp: new Date('2026-04-01T00:00:00Z'),
+    };
+
+    // Deliver the same event twice, as a replay would.
+    await parser.parseEvent(event);
+    await parser.parseEvent(event);
+
+    expect(withdrawalUpsertMock).toHaveBeenCalledTimes(2);
+    const [first, second] = withdrawalUpsertMock.mock.calls.map((c) => c[0] as any);
+    expect(second.where).toEqual(first.where);
+    expect(first.where.streamId_txHash_transactionType).toEqual({
+      streamId: 305,
+      txHash: '0xreplayclaim',
+      transactionType: StreamWithdrawalType.CLAIMED,
+    });
+    // Replay must never mutate an existing withdrawal record.
+    expect(Object.keys(second.update)).toHaveLength(0);
+    expect(second.create.amount).toBe(BigInt('400'));
+  });
+
+  it('replayed cancelled event keys the refund withdrawal by CANCELLED type, not CLAIMED', async () => {
+    const event = {
+      type: 'cancelled' as const,
+      streamId: 306,
+      creator: 'GCREATOR_VALID',
+      refundAmount: '250',
+      txHash: '0xreplaycancel',
+      timestamp: new Date('2026-04-02T00:00:00Z'),
+    };
+
+    await parser.parseEvent(event);
+    await parser.parseEvent(event);
+
+    expect(withdrawalUpsertMock).toHaveBeenCalledTimes(2);
+    const call = withdrawalUpsertMock.mock.calls[1][0] as any;
+    expect(call.where.streamId_txHash_transactionType.transactionType).toBe(
+      StreamWithdrawalType.CANCELLED
+    );
+    expect(call.create.recipient).toBe('GCREATOR_VALID');
+    expect(Object.keys(call.update)).toHaveLength(0);
   });
 
   it('metadata_updated with hasMetadata=false clears metadata to null', async () => {

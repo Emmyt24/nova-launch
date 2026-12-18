@@ -720,7 +720,7 @@ export const ENV_SCHEMA: readonly EnvVarSpec[] = [
     name: "WEBHOOK_MAX_PAYLOAD_BYTES",
     group: "Webhooks",
     description:
-      "Maximum webhook body size; larger payloads are truncated before delivery.",
+      "Maximum webhook body size in UTF-8 bytes; larger payloads are truncated before delivery, and refused if still too large.",
     required: "optional",
     default: "262144",
     example: "262144",

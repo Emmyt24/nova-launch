@@ -184,7 +184,7 @@ from `backend/src/config/envSchema.ts`, and CI fails when this file is out of da
 | `WEBHOOK_RETRY_DELAY_MS` | No | 1000 | `1000` | Base delay of the delivery backoff (doubles each attempt). |
 | `WEBHOOK_WORKER_CONCURRENCY` | No | 10 | `10` | Concurrent deliveries in the webhook worker pool (integer ≥ 1). |
 | `WEBHOOK_COMPRESSION_THRESHOLD_BYTES` | No | 1024 | `1024` | Payloads at least this large are gzip-compressed. |
-| `WEBHOOK_MAX_PAYLOAD_BYTES` | No | 262144 | `262144` | Maximum webhook body size; larger payloads are truncated before delivery. |
+| `WEBHOOK_MAX_PAYLOAD_BYTES` | No | 262144 | `262144` | Maximum webhook body size in UTF-8 encoded bytes (the JSON body including the envelope, before gzip). Larger payloads are truncated before delivery; if the truncated body still exceeds the limit, delivery is refused and logged as `webhook.payload_too_large`. |
 | `WEBHOOK_FULL_DATA_URL_TEMPLATE` | No | empty (no link) | `https://api.example.com/tokens/{tokenAddress}` | URL template (with {field} placeholders) linked from truncated payloads as fullDataUrl. |
 | `WEBHOOK_HEADER_ENCRYPTION_KEY` 🔒 | No | empty (sensitive custom headers rejected) | _secret_ | Key (64 hex chars, or any string hashed to 32 bytes) for encrypting sensitive webhook custom header values at rest. |
 | `WEBHOOK_RESTORE_RETENTION_DAYS` | No | 30 | `30` | Days a soft-deleted webhook subscription can still be restored. |

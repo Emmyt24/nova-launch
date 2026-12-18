@@ -145,6 +145,21 @@ describe("TransactionHistoryStorage", () => {
 
       expect(localStorageMock.setItem).toHaveBeenCalled();
     });
+
+    it("should preserve existing history when saving hits the storage quota", () => {
+      const original = createMockToken({ address: "G-EXISTING" });
+      localStorageMock.setItem("transaction_history", JSON.stringify({ v1: { GWALLET: [original] } }));
+      const setItemMock = vi.fn(() => {
+        throw new DOMException("Quota exceeded", "QuotaExceededError");
+      });
+      vi.stubGlobal("localStorage", { ...localStorageMock, setItem: setItemMock });
+      const freshStorage = TransactionHistoryStorage.createInstance();
+
+      expect(() => freshStorage.addToken("GWALLET", createMockToken({ address: "G-NEW" })))
+        .toThrow(StorageQuotaExceededError);
+      expect(JSON.parse(localStorageMock.getItem("transaction_history")!).v1.GWALLET)
+        .toEqual([original]);
+    });
   });
 
   describe("removeToken", () => {

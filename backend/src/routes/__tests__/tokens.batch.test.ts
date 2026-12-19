@@ -134,6 +134,24 @@ describe("POST /api/tokens/batch", () => {
     expect(batchDeployTokens).not.toHaveBeenCalled();
   });
 
+  it("normalizes a token symbol before passing a create request to deployment", async () => {
+    vi.mocked(batchDeployTokens).mockResolvedValue({
+      succeeded: [buildDeployedToken({ symbol: "NOVA" })],
+      failed: [],
+    } as BatchDeployResult);
+
+    const res = await withTenant(
+      request(app)
+        .post("/api/tokens/batch")
+        .send({ tokens: [buildInput({ symbol: "nova" })] })
+    );
+
+    expect(res.status).toBe(200);
+    expect(batchDeployTokens).toHaveBeenCalledWith([
+      expect.objectContaining({ symbol: "NOVA" }),
+    ]);
+  });
+
   // ── Validation: empty array ───────────────────────────────────────────────
 
   it("returns 400 when tokens array is empty", async () => {

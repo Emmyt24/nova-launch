@@ -9,6 +9,8 @@ const router = Router();
 
 export const DEFAULT_AUDIT_PAGE_SIZE = 50;
 export const MAX_AUDIT_PAGE_SIZE = 200;
+// Upper bound on rows returned by the export endpoint in one response.
+export const MAX_AUDIT_EXPORT_ROWS = 10000;
 
 const requireAuditAccess = requireRole("admin", "super_admin");
 
@@ -124,13 +126,27 @@ router.get("/export", authenticateAdmin, requireAuditAccess, async (req, res) =>
     if (filters.startDate) auditFilters.startDate = new Date(filters.startDate);
     if (filters.endDate) auditFilters.endDate = new Date(filters.endDate);
 
-    const logs = await Database.getAuditLogs(auditFilters);
+    // Bounded read: fetch at most one row past the cap so truncation can be
+    // detected without loading the whole audit table.
+    const { logs: fetched } = await Database.queryAuditLogs({
+      adminId: auditFilters.adminId,
+      action: auditFilters.action,
+      resource: auditFilters.resource,
+      startDate: auditFilters.startDate,
+      endDate: auditFilters.endDate,
+      skip: 0,
+      take: MAX_AUDIT_EXPORT_ROWS + 1,
+    });
+    const truncated = fetched.length > MAX_AUDIT_EXPORT_ROWS;
+    const logs = truncated ? fetched.slice(0, MAX_AUDIT_EXPORT_ROWS) : fetched;
 
     const exportData = {
       logs,
       exportedAt: new Date(),
       exportedBy: req.admin?.id,
       filters: auditFilters,
+      truncated,
+      maxRows: MAX_AUDIT_EXPORT_ROWS,
     };
 
     res.setHeader("Content-Type", "application/json");

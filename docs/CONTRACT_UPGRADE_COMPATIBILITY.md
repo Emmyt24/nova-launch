@@ -50,6 +50,20 @@ This script verifies:
 - [ ] Any new event fields have a corresponding migration: `npx prisma migrate dev --name <description>`
 - [ ] Schema evolution tests pass: `cd backend && npm test -- schemaEvolution`
 
+### Network Configuration (Testnet)
+
+- [ ] Run the compatibility check with `testnet` as the network (the default) and confirm the configured Soroban RPC endpoint and wallet are both for testnet
+- [ ] Confirm `VITE_NETWORK` and backend `STELLAR_NETWORK` identify the same network, and that the RPC endpoint used by each participating service belongs to that network
+- [ ] Use a disposable testnet wallet funded only with testnet assets; do not print or include its secret key in logs or reports
+- [ ] Confirm the check fails when the configured network, RPC endpoint, or wallet does not match testnet
+
+### Contract-to-Projection Totals
+
+- [ ] On testnet, read each fixture token's on-chain `total_supply` and `total_burned` values using the candidate factory contract's `get_token_info` method
+- [ ] Compare those values with the backend `Token.totalSupply` and `Token.totalBurned` projection fields for the same token address and `network = "testnet"`
+- [ ] Confirm the comparison passes when both totals match and reports a mismatch when either total differs; compare integer values without converting through JavaScript `Number`
+- [ ] Use isolated testnet fixtures and report token addresses and differing totals only; do not include wallet secrets or signed payloads
+
 ### Smoke Tests
 
 - [ ] `./scripts/smoke-test.sh` passes against the new contract on testnet

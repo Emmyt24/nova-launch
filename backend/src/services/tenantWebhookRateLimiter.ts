@@ -75,7 +75,10 @@ export interface TenantRateLimitConfig {
 
 function readDefaultConfig(): TenantRateLimitConfig {
   return {
-    ratePerMinute: parseInt(process.env.WEBHOOK_RATE_LIMIT_PER_MINUTE || "100", 10),
+    ratePerMinute: parseInt(
+      process.env.WEBHOOK_RATE_LIMIT_PER_MINUTE || "100",
+      10
+    ),
     burstCapacity: parseInt(process.env.WEBHOOK_RATE_LIMIT_BURST || "20", 10),
   };
 }
@@ -204,6 +207,100 @@ export class TenantWebhookRateLimiter {
     }
 
     // Over budget: queue the request and emit rate-limit/queued metrics.
-    webhookDeliveryRateLim
+    webhookDeliveryRateLimitedTotal.inc({ tenant_id: tenantId });
+    webhookDeliveryQueuedTotal.inc({ tenant_id: tenantId });
 
-/* … truncated 2987 chars — edit only what you need near the top … */
+    return new Promise<void>((resolve) => {
+      bucket.queue.push(resolve);
+      this.scheduleDrain(tenantId, bucket);
+    });
+  }
+
+  /** Number of deliveries currently queued (waiting for a token) for a tenant. */
+  getQueueLength(tenantId: string): number {
+    return this.buckets.get(tenantId)?.queue.length ?? 0;
+  }
+
+  /** Current available tokens for a tenant (after lazily applying refill). */
+  getAvailableTokens(tenantId: string): number {
+    const bucket = this.getOrCreateBucket(tenantId);
+    this.refill(bucket);
+    return bucket.tokens;
+  }
+
+  /** Tear down any pending timers — call in tests / on shutdown. */
+  destroy(): void {
+    for (const bucket of this.buckets.values()) {
+      if (bucket.drainTimer) clearTimeout(bucket.drainTimer);
+    }
+    this.buckets.clear();
+  }
+
+  // -- internals -----------------------------------------------------------
+
+  private getOrCreateBucket(tenantId: string): TokenBucket {
+    let bucket = this.buckets.get(tenantId);
+    if (!bucket) {
+      const config = this.overrides.get(tenantId) || this.defaultConfig;
+      bucket = {
+        tokens: config.burstCapacity,
+        lastRefill: Date.now(),
+        config,
+        queue: [],
+        drainTimer: null,
+      };
+      this.buckets.set(tenantId, bucket);
+    }
+    return bucket;
+  }
+
+  /** Add tokens proportional to elapsed time since the last refill, capped at burst capacity. */
+  private refill(bucket: TokenBucket): void {
+    const now = Date.now();
+    const elapsedMs = now - bucket.lastRefill;
+    if (elapsedMs <= 0) return;
+
+    const tokensPerMs = bucket.config.ratePerMinute / 60_000;
+    const refillAmount = elapsedMs * tokensPerMs;
+
+    if (refillAmount > 0) {
+      bucket.tokens = Math.min(
+        bucket.config.burstCapacity,
+        bucket.tokens + refillAmount
+      );
+      bucket.lastRefill = now;
+    }
+  }
+
+  /**
+   * Ensure a drain check is scheduled for a tenant with a non-empty queue.
+   * Drains as many queued deliveries as current tokens allow, then
+   * reschedules itself if the queue is still non-empty.
+   */
+  private scheduleDrain(tenantId: string, bucket: TokenBucket): void {
+    if (bucket.drainTimer) return; // already scheduled
+
+    const msPerToken = 60_000 / bucket.config.ratePerMinute;
+    // Check slightly more often than one token's worth of time to keep
+    // queued callers' wait times tight without busy-looping.
+    const intervalMs = Math.max(10, Math.ceil(msPerToken));
+
+    bucket.drainTimer = setInterval(() => {
+      this.refill(bucket);
+
+      while (bucket.tokens >= 1 && bucket.queue.length > 0) {
+        bucket.tokens -= 1;
+        const resolve = bucket.queue.shift()!;
+        resolve();
+      }
+
+      if (bucket.queue.length === 0 && bucket.drainTimer) {
+        clearInterval(bucket.drainTimer);
+        bucket.drainTimer = null;
+      }
+    }, intervalMs);
+    bucket.drainTimer.unref?.();
+  }
+}
+
+export default new TenantWebhookRateLimiter();

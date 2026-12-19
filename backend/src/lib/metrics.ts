@@ -1,3 +1,5 @@
+export * from "./metrics/index";
+
 import { logger } from './logger';
 
 type MetricLabels = Record<string, string | number>;

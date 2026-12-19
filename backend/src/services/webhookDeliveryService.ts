@@ -18,7 +18,7 @@ import {
 import { CircuitBreaker } from "../lib/circuitBreaker";
 import { WorkerPool } from "../lib/WorkerPool";
 import { getRequestId } from "../lib/async-context";
-import logger from "../lib/logger";
+import { logger } from "../lib/logger";
 import {
   createRedisClient,
   incrementSlidingWindow,

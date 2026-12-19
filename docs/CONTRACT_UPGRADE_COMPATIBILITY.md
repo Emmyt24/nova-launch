@@ -50,6 +50,14 @@ This script verifies:
 - [ ] Any new event fields have a corresponding migration: `npx prisma migrate dev --name <description>`
 - [ ] Schema evolution tests pass: `cd backend && npm test -- schemaEvolution`
 
+### Webhook Delivery Signatures
+
+- [ ] Outbound deliveries still carry `X-Webhook-Signature: v1.<timestamp>.<hex>` and a matching `signature` body field
+- [ ] The signed payload remains the canonical `{event,timestamp,data}` JSON with `signature` excluded (also after gzip decompression)
+- [ ] Inbound verification accepts genuine Nova deliveries and rejects tampered, replayed, malformed, or truncated signatures with `401` (not `500`)
+- [ ] Signature docs and vectors are current: `docs/WEBHOOK_SIGNATURE_VERIFICATION.md`, `docs/webhooks/signature-test-vectors.json`
+- [ ] Regression tests pass: `cd backend && npx vitest run src/__tests__/integration/webhookDeliverySignatures.integration.test.ts src/__tests__/webhookSignatureVectors.test.ts`
+
 ### Smoke Tests
 
 - [ ] `./scripts/smoke-test.sh` passes against the new contract on testnet

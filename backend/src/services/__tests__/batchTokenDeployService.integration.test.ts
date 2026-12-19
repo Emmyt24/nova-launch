@@ -155,8 +155,24 @@ describe("batchDeployTokens — via module-level mock of callStellarDeploy", () 
 
     expect(result.succeeded).toHaveLength(0);
     expect(result.failed).toHaveLength(2);
-    expect(result.failed[0].error).toBe("unique constraint violation");
-    expect(result.failed[1].error).toBe("unique constraint violation");
+    expect(result.failed[0].error).toContain("unique constraint violation");
+    expect(result.failed[1].error).toContain("unique constraint violation");
+  });
+
+  it("does not report a DB rollback as a rollback of completed on-chain deployments", async () => {
+    const { batchDeployTokens } = await import("../batchTokenDeployService");
+
+    const inputs = [makeInput("CHN1"), makeInput("CHN2")];
+    vi.mocked(prisma.$transaction).mockRejectedValueOnce(new Error("DB down"));
+
+    const result = await batchDeployTokens(inputs);
+
+    for (const failure of result.failed) {
+      expect(failure.error).toContain("On-chain deployment completed");
+      expect(failure.error).toContain("on-chain transactions were not reverted");
+      expect(failure.error).toContain("DB down");
+      expect(failure.error).not.toContain("Skipped");
+    }
   });
 
   it("does NOT partially write records when DB throws — $transaction rolled back", async () => {
@@ -273,6 +289,7 @@ describe("batchDeployTokens — via module-level mock of callStellarDeploy", () 
 
     const result = await batchDeployTokens([makeInput("NERR")]);
 
-    expect(result.failed[0].error).toBe("Database transaction failed");
+    expect(result.failed[0].error).toContain("On-chain deployment completed");
+    expect(result.failed[0].error).toMatch(/: Database transaction failed$/);
   });
 });

@@ -451,4 +451,73 @@ mod game_history_test {
             assert_eq!(result.len(), 20, "Should return only 20 records");
         });
     }
+
+    // ── Boundary validation for bounded queries ──────────────────────────────
+
+    #[test]
+    fn test_query_by_creator_rejects_zero_limit() {
+        let (env, contract_id) = setup();
+        let creator = Address::generate(&env);
+
+        env.as_contract(&contract_id, || {
+            let result = game_history::query_by_creator(&env, &creator, 0, 0);
+            assert!(
+                matches!(result, Err(crate::types::Error::InvalidParameters)),
+                "limit 0 must be rejected with InvalidParameters"
+            );
+        });
+    }
+
+    #[test]
+    fn test_query_by_creator_rejects_limit_above_max() {
+        let (env, contract_id) = setup();
+        let creator = Address::generate(&env);
+
+        env.as_contract(&contract_id, || {
+            let result = game_history::query_by_creator(&env, &creator, 0, 101);
+            assert!(
+                matches!(result, Err(crate::types::Error::InvalidParameters)),
+                "limit 101 must be rejected with InvalidParameters"
+            );
+        });
+    }
+
+    #[test]
+    fn test_query_by_time_range_rejects_zero_limit() {
+        let (env, contract_id) = setup();
+
+        env.as_contract(&contract_id, || {
+            let result = game_history::query_by_time_range(&env, 0, 100, 0);
+            assert!(
+                matches!(result, Err(crate::types::Error::InvalidParameters)),
+                "limit 0 must be rejected with InvalidParameters"
+            );
+        });
+    }
+
+    #[test]
+    fn test_query_by_time_range_rejects_limit_above_max() {
+        let (env, contract_id) = setup();
+
+        env.as_contract(&contract_id, || {
+            let result = game_history::query_by_time_range(&env, 0, 100, 101);
+            assert!(
+                matches!(result, Err(crate::types::Error::InvalidParameters)),
+                "limit 101 must be rejected with InvalidParameters"
+            );
+        });
+    }
+
+    #[test]
+    fn test_query_by_time_range_rejects_inverted_range() {
+        let (env, contract_id) = setup();
+
+        env.as_contract(&contract_id, || {
+            let result = game_history::query_by_time_range(&env, 200, 100, 10);
+            assert!(
+                matches!(result, Err(crate::types::Error::InvalidParameters)),
+                "from > to must be rejected with InvalidParameters"
+            );
+        });
+    }
 }

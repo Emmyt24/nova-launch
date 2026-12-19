@@ -60,7 +60,7 @@ describe("StellarEventListener — malformed MAX_CATCHUP_LEDGERS (Issue #1998)",
     expect(MAX_CATCHUP_LEDGERS).toBe(500);
   });
 
-  it("triggers the reset-to-tip path when cursor lag exceeds the default cap even with a malformed env var", async () => {
+  it("retains the durable cursor when lag exceeds the default cap, so missed ledgers are replayed (Issue #2564)", async () => {
     // Arrange — inject a malformed env var so the module uses the fallback (1000)
     process.env.MAX_CATCHUP_LEDGERS = "garbage";
 
@@ -92,10 +92,48 @@ describe("StellarEventListener — malformed MAX_CATCHUP_LEDGERS (Issue #1998)",
     // Act
     await (listener as any).applyCatchupPolicyIfNeeded();
 
-    // Assert — cursor must have been reset to null (reset-to-tip), proving
-    // MAX_CATCHUP_LEDGERS is being compared as a real number (1000), not NaN.
-    // If the bug were present, lag > NaN === false and the cursor would remain.
-    expect((listener as any).lastCursor).toBeNull();
+    // Assert — the cursor must be retained so the missed range is replayed.
+    // Lag > cap (1000) is still detected: it is reported via the warn log and
+    // the cursor_lag gauge, not by discarding progress.
+    expect((listener as any).lastCursor).toBe(String(STALE_LEDGER));
+  });
+
+  it("resumes from the retained cursor and fetches the missed range in bounded pages after reconnect (Issue #2564)", async () => {
+    process.env.MAX_CATCHUP_LEDGERS = "1000";
+    process.env.LISTENER_BATCH_SIZE = "50";
+    vi.resetModules();
+
+    const { StellarEventListener } = await import("../stellarEventListener");
+
+    const STALE_LEDGER = 1000;
+    const page = [{ paging_token: "1001-1", ledger: 1001, type: "contract" }];
+    const requests: any[] = [];
+    const fakeTransport = {
+      getEvents: vi.fn(async (_url: string, params: any) => {
+        requests.push(params);
+        return { data: { _embedded: { records: requests.length === 1 ? page : [] } } };
+      }),
+      getCurrentLedger: vi.fn().mockResolvedValue(6000),
+    };
+
+    const listener = new StellarEventListener(fakeTransport);
+    const cursorStore = (listener as any).cursorStore;
+    vi.spyOn(cursorStore, "load").mockResolvedValue(`${STALE_LEDGER}-1`);
+    vi.spyOn(cursorStore, "save").mockResolvedValue(undefined);
+    vi.spyOn(cursorStore, "getCursorLag").mockResolvedValue(5000);
+    vi.spyOn(listener as any, "processEvent").mockResolvedValue(undefined);
+    (listener as any).fencingToken = 1;
+    (listener as any).leaderElection = {
+      validateFencingToken: async () => true,
+    };
+
+    await (listener as any).applyCatchupPolicyIfNeeded();
+    await (listener as any).fetchAndProcessEvents();
+
+    expect(requests[0].cursor).toBe(`${STALE_LEDGER}-1`);
+    expect(requests[0].limit).toBe(50);
+    expect(requests[0].order).toBe("asc");
+    expect((listener as any).lastCursor).toBe("1001-1");
   });
 
   it("does NOT reset cursor when lag is within the default cap (1000 ledgers) even with malformed env var", async () => {
@@ -126,5 +164,78 @@ describe("StellarEventListener — malformed MAX_CATCHUP_LEDGERS (Issue #1998)",
 
     // Cursor must remain (lag 900 < cap 1000), not reset
     expect((listener as any).lastCursor).toBe(String(CURSOR_LEDGER));
+  });
+});
+
+// ---------------------------------------------------------------------------
+// LISTENER_BATCH_SIZE — bounds the Horizon page size per poll
+// ---------------------------------------------------------------------------
+
+describe("StellarEventListener — LISTENER_BATCH_SIZE catch-up bound", () => {
+  const ORIGINAL_ENV = { ...process.env };
+
+  beforeEach(() => {
+    vi.resetModules();
+    delete process.env.LISTENER_BATCH_SIZE;
+  });
+
+  afterEach(() => {
+    process.env = { ...ORIGINAL_ENV };
+    vi.restoreAllMocks();
+  });
+
+  it("defaults to 100 when LISTENER_BATCH_SIZE is unset", async () => {
+    const { LISTENER_BATCH_SIZE } = await import("../stellarEventListener");
+    expect(LISTENER_BATCH_SIZE).toBe(100);
+  });
+
+  it("uses the configured value when it is a valid positive integer", async () => {
+    process.env.LISTENER_BATCH_SIZE = "50";
+    const { LISTENER_BATCH_SIZE } = await import("../stellarEventListener");
+    expect(LISTENER_BATCH_SIZE).toBe(50);
+  });
+
+  it("clamps values above Horizon's page limit (200)", async () => {
+    process.env.LISTENER_BATCH_SIZE = "5000";
+    const { LISTENER_BATCH_SIZE } = await import("../stellarEventListener");
+    expect(LISTENER_BATCH_SIZE).toBe(200);
+  });
+
+  it.each(["garbage", "0", "-5", ""])("falls back to 100 for malformed value %j", async (raw) => {
+    process.env.LISTENER_BATCH_SIZE = raw;
+    const { LISTENER_BATCH_SIZE } = await import("../stellarEventListener");
+    expect(LISTENER_BATCH_SIZE).toBe(100);
+  });
+
+  it("requests exactly LISTENER_BATCH_SIZE events per poll and processes at most one page", async () => {
+    process.env.LISTENER_BATCH_SIZE = "25";
+    const { StellarEventListener, LISTENER_BATCH_SIZE } = await import("../stellarEventListener");
+    expect(LISTENER_BATCH_SIZE).toBe(25);
+
+    const getEvents = vi.fn().mockResolvedValue({ data: { _embedded: { records: [] } } });
+    const listener = new StellarEventListener({ getEvents, getCurrentLedger: vi.fn().mockResolvedValue(null) });
+    (listener as any).cursorStore = { load: vi.fn(), save: vi.fn() };
+    (listener as any).lastCursor = null;
+
+    await (listener as any).fetchAndProcessEvents();
+
+    expect(getEvents).toHaveBeenCalledTimes(1);
+    const [, params] = getEvents.mock.calls[0];
+    expect(params.limit).toBe(25);
+  });
+
+  it("propagates Horizon failures to the caller instead of swallowing them", async () => {
+    const { StellarEventListener } = await import("../stellarEventListener");
+    const failure = Object.assign(new Error("Horizon unavailable"), {
+      isAxiosError: true,
+      response: { status: 503 },
+    });
+    const listener = new StellarEventListener({
+      getEvents: vi.fn().mockRejectedValue(failure),
+      getCurrentLedger: vi.fn().mockResolvedValue(null),
+    });
+    (listener as any).lastCursor = null;
+
+    await expect((listener as any).fetchAndProcessEvents()).rejects.toThrow("Horizon unavailable");
   });
 });

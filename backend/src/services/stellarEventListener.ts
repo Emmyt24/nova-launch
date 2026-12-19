@@ -452,9 +452,14 @@ export class StellarEventListener {
           return;
         }
 
+        // Commit the cursor only after the event's projection writes have
+        // succeeded. processEvent rethrows on failure, so a failed write leaves
+        // the cursor on the previous event and the same event is retried on the
+        // next poll instead of being skipped. The in-memory cursor is advanced
+        // only after the durable save, so the two never diverge.
         await this.processEvent(event);
+        await this.cursorStore.save(event.paging_token);
         this.lastCursor = event.paging_token;
-        await this.cursorStore.save(this.lastCursor);
         this.emitCursorLagMetric(event.ledger);
         this.lagTracker.recordProcessedLedger(event.ledger);
       }
@@ -494,7 +499,16 @@ export class StellarEventListener {
       const normalized = decodeEvent(event);
 
       if (normalized.kind === 'unknown') {
-        // Already logged by decodeEvent; nothing more to do.
+        // Unsupported topic/version: skip the event (no projection write, cursor
+        // still advances) but make it observable so operators can spot a
+        // contract upgrade that the decoder registry does not cover yet.
+        // Only the topic and ledger identifiers are logged — never the payload.
+        logger.warn("Unsupported event version routed to recovery path", {
+          topic: normalized.topic,
+          eventId: event.id,
+          ledger: event.ledger,
+        });
+        IntegrationMetrics.recordEventProcessed('unknown', 'unsupported');
         return;
       }
 
@@ -561,6 +575,8 @@ export class StellarEventListener {
       });
       const kind = kindForTopic(event.topic?.[0] ?? '') ?? 'unknown';
       IntegrationMetrics.recordEventProcessed(kind, 'error');
+      // Rethrow so the caller does not commit this event's cursor.
+      throw error;
     }
   }
 

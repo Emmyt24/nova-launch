@@ -42,6 +42,7 @@ This script verifies:
 - [ ] Every `symbol!(...)` topic in `contracts/token-factory/src/events.rs` has an entry in `TOPIC_KIND`
 - [ ] Every new topic has a corresponding decoder in `DECODERS`
 - [ ] Old topic aliases are kept (not removed) to handle events from the previous contract version still in the ledger
+- Topics missing from `TOPIC_KIND` are skipped by the listener (no projection write, cursor still advances). Each one emits a `Unsupported event version routed to recovery path` warning (topic, event id, ledger only — no payload) and increments `events_processed_total{event_type="unknown",status="unsupported"}`. Alert on a sustained rise of that series after a contract upgrade; it means the registry needs a new alias.
 - [ ] Versioning tests pass: `cd backend && npm test -- eventVersioning`
 
 ### Projection Schemas

@@ -109,6 +109,43 @@ interface DeliveryTask {
   requestId?: string;
 }
 
+/**
+ * Header names the delivery pipeline owns (signature metadata, correlation
+ * and tracing IDs, and the body/encoding headers). Custom headers may never
+ * set these, whatever casing they were stored with.
+ */
+const PIPELINE_OWNED_HEADERS = new Set([
+  "x-webhook-signature",
+  "x-webhook-event",
+  "x-webhook-truncated",
+  "x-correlation-id",
+  "x-request-id",
+  "x-tx-hash",
+  "content-type",
+  "content-encoding",
+  "user-agent",
+]);
+
+/**
+ * Remove any custom header that would collide with a pipeline-owned header
+ * (case-insensitively). Defense in depth: stored rows are validated on write
+ * and filtered by `resolveCustomHeaders`, but the delivery path must not
+ * depend on that alone for signature integrity.
+ */
+export function stripPipelineOwnedHeaders(
+  customHeaders: Record<string, string>
+): Record<string, string> {
+  const safe: Record<string, string> = {};
+  for (const [name, value] of Object.entries(customHeaders)) {
+    const lower = name.toLowerCase();
+    if (PIPELINE_OWNED_HEADERS.has(lower) || lower.startsWith("x-webhook-")) {
+      continue;
+    }
+    safe[name] = value;
+  }
+  return safe;
+}
+
 export interface WebhookDeliveryResult {
   success: boolean;
   statusCode: number | null;
@@ -400,7 +437,9 @@ export class WebhookDeliveryService {
 
     // Per-subscription custom headers (e.g. gateway auth). Spread first so
     // pipeline headers always take precedence.
-    const customHeaders = resolveCustomHeaders(subscription.customHeaders);
+    const customHeaders = stripPipelineOwnedHeaders(
+      resolveCustomHeaders(subscription.customHeaders)
+    );
 
     // Per-tenant token-bucket rate limiting gate — applied BEFORE any
     // outbound HTTP call. If the tenant is within budget this resolves
@@ -600,7 +639,7 @@ export class WebhookDeliveryService {
       const response = await axios.post(subscription.url, testPayload, {
         timeout: TIMEOUT_MS,
         headers: {
-          ...resolveCustomHeaders(subscription.customHeaders),
+          ...stripPipelineOwnedHeaders(resolveCustomHeaders(subscription.customHeaders)),
           "Content-Type": "application/json",
           "X-Webhook-Signature": testPayload.signature,
           "X-Webhook-Event": "test",

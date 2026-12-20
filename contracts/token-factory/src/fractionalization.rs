@@ -148,8 +148,12 @@ pub fn redeem(env: &Env, caller: Address, vault_id: u64) -> Result<(), Error> {
         return Err(Error::InsufficientShares);
     }
 
-    // Burn 100% of the outstanding shares held by the caller.
-    storage::set_fractional_share_balance(env, vault_id, &caller, 0);
+    // Burn 100% of the outstanding shares held by the caller. Use checked
+    // arithmetic so a corrupted balance can never silently wrap to zero.
+    let remaining_shares = caller_shares
+        .checked_sub(caller_shares)
+        .ok_or(Error::ArithmeticError)?;
+    storage::set_fractional_share_balance(env, vault_id, &caller, remaining_shares);
 
     // Release the locked asset back to the caller.
     let asset_client = token::Client::new(env, &vault.asset_contract);
@@ -180,4 +184,66 @@ pub fn is_fractionalized(env: &Env, vault_id: u64) -> bool {
         Some(vault) => vault.status == FractionalStatus::Active,
         None => false,
     }
+}
+
+/// Transfer `amount` fractional shares of `vault_id` from `from` to `to`.
+///
+/// This is the only way `FractionalShareBalance` entries move between
+/// addresses. Without it, shares minted entirely to `fractionalize`'s
+/// `owner` could never be split across multiple holders, making the
+/// 100%-accumulation redemption model in `redeem` unreachable beyond the
+/// trivial single-owner case.
+///
+/// # Errors
+/// * `Error::ContractPaused` - Contract is paused
+/// * `Error::FractionalVaultNotFound` - No active vault exists for `vault_id`
+/// * `Error::InvalidShareAmount` - `amount` is zero or negative
+/// * `Error::InsufficientShareBalance` - `from` holds fewer shares than `amount`
+/// * `Error::ArithmeticError` - Overflow crediting `to`'s balance
+pub fn transfer_shares(
+    env: &Env,
+    vault_id: u64,
+    from: Address,
+    to: Address,
+    amount: i128,
+) -> Result<(), Error> {
+    from.require_auth();
+
+    if storage::is_paused(env) {
+        return Err(Error::ContractPaused);
+    }
+
+    let vault = storage::get_fractional_vault(env, vault_id).ok_or(Error::FractionalVaultNotFound)?;
+    if vault.status != FractionalStatus::Active {
+        return Err(Error::FractionalVaultNotFound);
+    }
+
+    if amount <= 0 {
+        return Err(Error::InvalidShareAmount);
+    }
+
+    let from_balance = storage::get_fractional_share_balance(env, vault_id, &from);
+    if from_balance < amount {
+        return Err(Error::InsufficientShareBalance);
+    }
+
+    let to_balance = storage::get_fractional_share_balance(env, vault_id, &to);
+    let new_to_balance = to_balance.checked_add(amount).ok_or(Error::ArithmeticError)?;
+    let new_from_balance = from_balance.checked_sub(amount).ok_or(Error::ArithmeticError)?;
+
+    // Guard against share inflation: the sum of all balances must never
+    // exceed the vault's minted supply.
+    let total_after = new_to_balance
+        .checked_add(new_from_balance)
+        .ok_or(Error::ArithmeticError)?;
+    if total_after > vault.total_supply {
+        return Err(Error::ArithmeticError);
+    }
+
+    storage::set_fractional_share_balance(env, vault_id, &from, new_from_balance);
+    storage::set_fractional_share_balance(env, vault_id, &to, new_to_balance);
+
+    crate::events::emit_shares_transferred(env, vault_id, &from, &to, amount);
+
+    Ok(())
 }

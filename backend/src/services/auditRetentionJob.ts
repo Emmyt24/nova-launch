@@ -20,6 +20,7 @@
  */
 
 import { Database } from "../config/database";
+import { logger } from "../lib/logger";
 import { MetricsCollector } from "../lib/metrics";
 import { backupService } from "./backup";
 import {
@@ -56,7 +57,8 @@ export async function runAuditArchival(
 ): Promise<{ warm: number; cold: number }> {
   const now = Date.now();
 
-  const warmCutoff = new Date(now - WARM_DAYS_START * 24 * 60 * 60 * 1000);
+  const warmDays = Math.min(WARM_DAYS_START, retentionDays);
+  const warmCutoff = new Date(now - warmDays * 24 * 60 * 60 * 1000);
   const coldCutoff = new Date(now - COLD_DAYS_START * 24 * 60 * 60 * 1000);
 
   const startedAt = new Date().toISOString();
@@ -75,12 +77,9 @@ export async function runAuditArchival(
   const warmResult = await backupService.archiveAuditRecords(warmCutoff, "warm");
 
   if (!warmResult.success) {
-    console.error(
-      JSON.stringify({
-        event: "audit_archival.warm.error",
-        error: warmResult.error,
-      })
-    );
+    logger.error("audit_archival.warm.error", {
+      error: warmResult.error,
+    });
   }
 
   await checkpointStore.save({
@@ -95,12 +94,9 @@ export async function runAuditArchival(
   const coldResult = await backupService.archiveAuditRecords(coldCutoff, "cold");
 
   if (!coldResult.success) {
-    console.error(
-      JSON.stringify({
-        event: "audit_archival.cold.error",
-        error: coldResult.error,
-      })
-    );
+    logger.error("audit_archival.cold.error", {
+      error: coldResult.error,
+    });
   }
 
   const totalArchived = warmResult.archived + coldResult.archived;
@@ -115,14 +111,11 @@ export async function runAuditArchival(
     completedAt: new Date().toISOString(),
   });
 
-  console.log(
-    JSON.stringify({
-      event: "audit_archival.complete",
-      warmArchived: warmResult.archived,
-      coldArchived: coldResult.archived,
-      totalArchived,
-    })
-  );
+  logger.info("audit_archival.complete", {
+    warmArchived: warmResult.archived,
+    coldArchived: coldResult.archived,
+    totalArchived,
+  });
 
   return { warm: warmResult.archived, cold: coldResult.archived };
 }
@@ -142,6 +135,15 @@ export async function runAuditRetention(
   // Phase 1: archive before delete.
   await runAuditArchival(retentionDays);
 
+  // Invariant check: ensure archival cutoff encompasses everything to be purged.
+  const warmDays = Math.min(WARM_DAYS_START, retentionDays);
+  const archivalWarmCutoff = new Date(Date.now() - warmDays * 24 * 60 * 60 * 1000);
+  if (archivalWarmCutoff.getTime() < cutoff.getTime()) {
+    throw new Error(
+      `Invariant violation: archival cutoff (${archivalWarmCutoff.toISOString()}) is older than purge cutoff (${cutoff.toISOString()}). Purge aborted to prevent data loss.`
+    );
+  }
+
   // Phase 2: delete from hot store.
   const allLogs = await Database.getAuditLogs();
   const toRemove = allLogs.filter((l) => l.timestamp < cutoff);
@@ -153,17 +155,63 @@ export async function runAuditRetention(
   const durationSeconds = (Date.now() - start) / 1000;
   MetricsCollector.recordBackgroundJob("audit_retention", "success", durationSeconds);
 
-  console.log(
-    JSON.stringify({
-      event: "audit_retention.complete",
-      cutoff: cutoff.toISOString(),
-      retentionDays,
-      purged: toRemove.length,
-      durationMs: Date.now() - start,
-    })
-  );
+  logger.info("audit_retention.complete", {
+    cutoff: cutoff.toISOString(),
+    retentionDays,
+    purged: toRemove.length,
+    durationMs: Date.now() - start,
+  });
 
   return toRemove.length;
+}
+
+// ── Preview (dry-run) ─────────────────────────────────────────────────────────
+
+export interface AuditRetentionPreview {
+  dryRun: true;
+  generatedAt: string;
+  retentionDays: number;
+  totalRecords: number;
+  cutoffs: { purge: string; warmArchive: string; coldArchive: string };
+  wouldArchive: { warm: number; cold: number };
+  wouldPurge: number;
+  /** False when the real job would abort its purge on the archival invariant. */
+  safeToPurge: boolean;
+}
+
+/**
+ * Report what {@link runAuditRetention} would archive and purge for
+ * `retentionDays`, using the same cutoffs and comparisons, without writing
+ * archives, saving checkpoints, purging records or recording job metrics.
+ */
+export async function previewAuditRetention(
+  retentionDays = RETENTION_DAYS,
+  now = Date.now()
+): Promise<AuditRetentionPreview> {
+  const DAY = 24 * 60 * 60 * 1000;
+  const purgeCutoff = new Date(now - retentionDays * DAY);
+  const warmCutoff = new Date(now - Math.min(WARM_DAYS_START, retentionDays) * DAY);
+  const coldCutoff = new Date(now - COLD_DAYS_START * DAY);
+
+  const allLogs = await Database.getAuditLogs();
+
+  return {
+    dryRun: true,
+    generatedAt: new Date(now).toISOString(),
+    retentionDays,
+    totalRecords: allLogs.length,
+    cutoffs: {
+      purge: purgeCutoff.toISOString(),
+      warmArchive: warmCutoff.toISOString(),
+      coldArchive: coldCutoff.toISOString(),
+    },
+    wouldArchive: {
+      warm: allLogs.filter((l) => l.timestamp < warmCutoff).length,
+      cold: allLogs.filter((l) => l.timestamp < coldCutoff).length,
+    },
+    wouldPurge: allLogs.filter((l) => l.timestamp < purgeCutoff).length,
+    safeToPurge: warmCutoff.getTime() >= purgeCutoff.getTime(),
+  };
 }
 
 // ── Scheduler ─────────────────────────────────────────────────────────────────
@@ -172,22 +220,23 @@ export async function runAuditRetention(
 export function startAuditRetentionJob(): void {
   if (_timer !== null) return;
 
-  console.log(
-    JSON.stringify({
-      event: "audit_retention.started",
-      retentionDays: RETENTION_DAYS,
-      intervalMs: INTERVAL_MS,
-    })
-  );
+  logger.info("audit_retention.started", {
+    retentionDays: RETENTION_DAYS,
+    intervalMs: INTERVAL_MS,
+  });
 
   // Run immediately on startup, then on the configured interval.
   runAuditRetention().catch((err) =>
-    console.error("audit_retention initial run failed", err)
+    logger.error("audit_retention initial run failed", {
+      error: err instanceof Error ? err.message : String(err),
+    })
   );
 
   _timer = setInterval(() => {
     runAuditRetention().catch((err) =>
-      console.error("audit_retention job failed", err)
+      logger.error("audit_retention job failed", {
+        error: err instanceof Error ? err.message : String(err),
+      })
     );
   }, INTERVAL_MS);
 

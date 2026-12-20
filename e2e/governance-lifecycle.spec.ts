@@ -30,6 +30,14 @@ const SEL = {
   proposalCard: '[data-testid="proposal-card"]',
 };
 
+// Titles of the lifecycle proposals seeded by
+// backend/src/__tests__/utils/seedIntegration.ts (lifecycleProposals).
+const SEEDED = {
+  passed: "Seeded Passed Proposal",
+  queued: "Seeded Queued Proposal",
+  executed: "Seeded Executed Proposal",
+};
+
 const BASE = "http://localhost:5173";
 const GOVERNANCE_URL = `${BASE}/governance`;
 
@@ -42,13 +50,27 @@ async function navigateToGovernance(page: Page): Promise<void> {
   await page.waitForLoadState("networkidle");
 }
 
-async function waitForStatusChip(page: Page, status: string): Promise<void> {
+async function waitForStatusChip(
+  page: Page,
+  status: string,
+  proposalTitle?: string
+): Promise<void> {
   await page.waitForFunction(
-    ({ sel, expected }: { sel: string; expected: string }) => {
-      const chip = document.querySelector(sel);
-      return chip?.textContent?.toLowerCase().includes(expected.toLowerCase());
+    ({ selCard, selChip, expected, title }: { selCard: string; selChip: string; expected: string; title?: string }) => {
+      if (title) {
+        // Scope the status chip query to the specific proposal card
+        const cards = document.querySelectorAll(selCard);
+        const card = Array.from(cards).find((c) => c.textContent?.includes(title));
+        if (!card) return false;
+        const chip = card.querySelector(selChip);
+        return chip?.textContent?.toLowerCase().includes(expected.toLowerCase());
+      } else {
+        // Fallback for unscoped queries (for tests that don't provide title)
+        const chip = document.querySelector(selChip);
+        return chip?.textContent?.toLowerCase().includes(expected.toLowerCase());
+      }
     },
-    { sel: SEL.proposalStatusChip, expected: status },
+    { selCard: SEL.proposalCard, selChip: SEL.proposalStatusChip, expected: status, title: proposalTitle },
     { timeout: 15_000 }
   );
 }
@@ -88,7 +110,8 @@ test.describe("Governance Proposal Lifecycle (#1299)", () => {
     await page.click(SEL.submitProposalBtn);
 
     // Optimistic UI: status chip should show "active" without page refresh
-    await waitForStatusChip(page, "active");
+    // Scoped to the specific proposal created by this test
+    await waitForStatusChip(page, "active", title);
 
     // The new proposal card should appear in the list
     const cards = page.locator(SEL.proposalCard);
@@ -124,6 +147,9 @@ test.describe("Governance Proposal Lifecycle (#1299)", () => {
   }) => {
     const firstCard = page.locator(SEL.proposalCard).first();
     await firstCard.waitFor({ timeout: 10_000 });
+    const cardText = await firstCard.textContent();
+    // Extract proposal title from the card to scope the status check
+    const proposalTitle = cardText?.split("\n")[0] || "";
     await firstCard.click();
 
     await page.click(SEL.voteAgainstBtn);
@@ -132,7 +158,8 @@ test.describe("Governance Proposal Lifecycle (#1299)", () => {
     });
 
     // Proposal stays active — quorum not yet reached
-    await waitForStatusChip(page, "active");
+    // Scoped to the specific proposal card
+    await waitForStatusChip(page, "active", proposalTitle);
   });
 
   // -- 3. Queue --------------------------------------------------------------
@@ -140,25 +167,31 @@ test.describe("Governance Proposal Lifecycle (#1299)", () => {
   test("passed proposal can be queued and status chip updates to 'queued'", async ({
     page,
   }) => {
-    // Navigate directly to a proposal that is in "passed" state (seeded)
+    // Navigate directly to the seeded "passed" proposal
+    // (backend/src/__tests__/utils/seedIntegration.ts → lifecycleProposals)
     await page.goto(`${GOVERNANCE_URL}?status=passed`);
     await page.waitForLoadState("networkidle");
 
-    const passedCard = page.locator(SEL.proposalCard).first();
-    await passedCard.waitFor({ timeout: 10_000 });
+    const passedCard = page
+      .locator(SEL.proposalCard)
+      .filter({ hasText: SEEDED.passed })
+      .first();
+    await expect(
+      passedCard,
+      `seeded proposal "${SEEDED.passed}" must be listed`
+    ).toBeVisible({ timeout: 10_000 });
     await passedCard.click();
 
+    // Seed data guarantees an eligible proposal — a missing button is a failure
     const queueBtn = page.locator(SEL.queueProposalBtn);
-    // Only present for eligible proposals — skip if not rendered
-    if (await queueBtn.isVisible()) {
-      await queueBtn.click();
-      await waitForStatusChip(page, "queued");
-      await expect(page.locator(SEL.toastSuccess)).toBeVisible({
-        timeout: 8_000,
-      });
-    } else {
-      test.skip(); // no passed proposal seeded in this environment
-    }
+    await expect(queueBtn).toBeVisible({ timeout: 10_000 });
+    await queueBtn.click();
+
+    // Scoped to the specific proposal
+    await waitForStatusChip(page, "queued", SEEDED.passed);
+    await expect(page.locator(SEL.toastSuccess)).toBeVisible({
+      timeout: 8_000,
+    });
   });
 
   // -- 4. Execute ------------------------------------------------------------
@@ -169,20 +202,26 @@ test.describe("Governance Proposal Lifecycle (#1299)", () => {
     await page.goto(`${GOVERNANCE_URL}?status=queued`);
     await page.waitForLoadState("networkidle");
 
-    const queuedCard = page.locator(SEL.proposalCard).first();
-    await queuedCard.waitFor({ timeout: 10_000 });
+    const queuedCard = page
+      .locator(SEL.proposalCard)
+      .filter({ hasText: SEEDED.queued })
+      .first();
+    await expect(
+      queuedCard,
+      `seeded proposal "${SEEDED.queued}" must be listed`
+    ).toBeVisible({ timeout: 10_000 });
     await queuedCard.click();
 
+    // Seed data guarantees a queued proposal — a missing button is a failure
     const executeBtn = page.locator(SEL.executeProposalBtn);
-    if (await executeBtn.isVisible()) {
-      await executeBtn.click();
-      await waitForStatusChip(page, "executed");
-      await expect(page.locator(SEL.toastSuccess)).toBeVisible({
-        timeout: 8_000,
-      });
-    } else {
-      test.skip();
-    }
+    await expect(executeBtn).toBeVisible({ timeout: 10_000 });
+    await executeBtn.click();
+
+    // Scoped to the specific proposal
+    await waitForStatusChip(page, "executed", SEEDED.queued);
+    await expect(page.locator(SEL.toastSuccess)).toBeVisible({
+      timeout: 8_000,
+    });
   });
 
   // -- 5. Real-time update via WebSocket/subscription -----------------------
@@ -229,5 +268,58 @@ test.describe("Governance Proposal Lifecycle (#1299)", () => {
     );
 
     await secondPage.close();
+  });
+
+  // -- 6. Multiple proposals: verify status checks are scoped correctly --------
+
+  test("status assertions track correct proposal when multiple proposals exist", async ({
+    page,
+  }) => {
+    // Create first proposal
+    const proposal1Title = `E2E Proposal 1 ${Date.now()}`;
+    await page.click(SEL.createProposalBtn);
+    await page.fill(SEL.proposalTitleInput, proposal1Title);
+    await page.fill(
+      SEL.proposalDescInput,
+      "First test proposal — verifies scoped status checks."
+    );
+    await page.click(SEL.submitProposalBtn);
+
+    await expect(page.locator(SEL.toastSuccess)).toBeVisible({
+      timeout: 8_000,
+    });
+
+    // Verify first proposal status (scoped to its title)
+    await waitForStatusChip(page, "active", proposal1Title);
+
+    // Create second proposal
+    const proposal2Title = `E2E Proposal 2 ${Date.now()}`;
+    await page.click(SEL.createProposalBtn);
+    await page.fill(SEL.proposalTitleInput, proposal2Title);
+    await page.fill(
+      SEL.proposalDescInput,
+      "Second test proposal — ensures status checks don't cross-contaminate."
+    );
+    await page.click(SEL.submitProposalBtn);
+
+    await expect(page.locator(SEL.toastSuccess)).toBeVisible({
+      timeout: 8_000,
+    });
+
+    // Verify second proposal status (scoped to its title)
+    await waitForStatusChip(page, "active", proposal2Title);
+
+    // Verify both proposals are visible in the list
+    const cards = page.locator(SEL.proposalCard);
+    await expect(cards.filter({ hasText: proposal1Title })).toBeVisible({
+      timeout: 10_000,
+    });
+    await expect(cards.filter({ hasText: proposal2Title })).toBeVisible({
+      timeout: 10_000,
+    });
+
+    // Both status checks should still pass because they target specific proposals
+    await waitForStatusChip(page, "active", proposal1Title);
+    await waitForStatusChip(page, "active", proposal2Title);
   });
 });

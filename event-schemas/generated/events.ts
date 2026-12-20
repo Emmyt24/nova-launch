@@ -56,6 +56,34 @@ export interface GovernanceProposalStatusChangedEventPayload {
   timestamp: string;
 }
 
+/**
+ * Published when a vote is cast on a governance proposal. Consumed by the GraphQL `proposalVoteCast` subscription (backend/src/graphql/resolvers.ts, SUBSCRIPTION_TOPICS.proposalVoteCast).
+ *
+ * Event type: `governance.proposal.voteCast`
+ */
+export interface GovernanceProposalVoteCastEventPayload {
+  /** Schema version for this event type. Bump on breaking changes. */
+  schemaVersion?: 1;
+  /** Owning token's creator address, used for tenant scoping (TenantScopedPayload). */
+  creatorAddress: string;
+  proposalId: number;
+  tokenAddress: string;
+  /** Address that cast the vote. */
+  voter: string;
+  /** Whether the vote is in support (true) or against (false) the proposal. */
+  support: boolean;
+  /** Voting power of the voter — stringified bigint (string) or raw bigint depending on the publisher; type intentionally unconstrained since JSON Schema has no bigint primitive. */
+  weight: unknown;
+  /** Total votes in favor after this vote — stringified bigint (string) or raw bigint depending on the publisher; type intentionally unconstrained since JSON Schema has no bigint primitive. */
+  votesFor: unknown;
+  /** Total votes against after this vote — stringified bigint (string) or raw bigint depending on the publisher; type intentionally unconstrained since JSON Schema has no bigint primitive. */
+  votesAgainst: unknown;
+  /** Optional reason provided with the vote. */
+  reason?: string | null;
+  txHash: string;
+  timestamp: string;
+}
+
 /** Shape published by batchTokenDeployService.ts. */
 export interface TokenDeployedEventPayloadVariant1 {
   /** Primary key of the Token record. */
@@ -75,22 +103,81 @@ export interface TokenDeployedEventPayloadVariant1 {
 /** Shape expected by the GraphQL tokenDeployed subscription (TokenDeployedPayload). */
 export interface TokenDeployedEventPayloadVariant2 {
   tokenAddress: string;
-  /** Used for tenant scoping (TenantScopedPayload). */
+  /** Stellar/Soroban address of the token creator. Used for tenant scoping in subscriptions. */
   creatorAddress: string;
+  /** Human-readable token name. */
   name: string;
+  /** Token ticker symbol. */
   symbol: string;
-  /** Stringified bigint (string) or raw bigint — see TokenDeployedPayload. */
+  /** Total supply of the token. Stringified bigint (string) or raw bigint depending on the publisher. */
   totalSupply: unknown;
+  /** Transaction hash or batch deployment identifier for traceability. */
+  txHash: string;
+  /** ISO 8601 timestamp of when the event was published. */
+  timestamp: string;
+}
+
+/**
+ * Published when a fee parameter is changed. Includes both the previous and the new value so consumers can build a complete audit trail. `schemaVersion` 2 adds `previousValue`/`newValue`; version 1 payloads only carried the new value.
+ *
+ * Event type: `fee.parameter.changed`
+ */
+export interface FeeParameterChangedEventPayload {
+  /** Schema version for this event type. Bump on breaking changes. */
+  schemaVersion?: 2;
+  /** Owning token's creator address, used for tenant scoping (TenantScopedPayload). */
+  creatorAddress: string;
+  /** Identifier of the fee parameter that changed (e.g. "transferFeeBps"). */
+  parameter: string;
+  /** Value of the fee parameter before the change — stringified bigint (string) or raw bigint depending on the publisher; type intentionally unconstrained since JSON Schema has no bigint primitive. */
+  previousValue: unknown;
+  /** Value of the fee parameter after the change — stringified bigint (string) or raw bigint depending on the publisher; type intentionally unconstrained since JSON Schema has no bigint primitive. */
+  newValue: unknown;
+  /** Address that performed the fee parameter change. */
+  changedBy: string;
   txHash: string;
   timestamp: string;
 }
 
 /**
- * Published when a token deployment is confirmed. NOTE: two distinct payload shapes are currently published under this event type — backend/src/services/batchTokenDeployService.ts publishes {tokenId, address, creator, decimals, initialSupply, metadataUri, ...}, while the GraphQL `tokenDeployed` subscription (backend/src/graphql/resolvers.ts, TokenDeployedPayload / SUBSCRIPTION_TOPICS.tokenDeployed) expects {tokenAddress, creatorAddress, totalSupply, txHash, timestamp, ...}. This is pre-existing schema drift this registry is intended to surface; both shapes are accepted here (via anyOf) until they are reconciled onto a single shape in a follow-up.
+ * Published when the token transfer allowlist mode is enabled or disabled. Consumed by admin tooling and compliance audit trails.
  *
- * Event type: `token.deployed`
+ * Event type: `token.allowlist.modeChanged`
  */
-export type TokenDeployedEventPayload = TokenDeployedEventPayloadVariant1 | TokenDeployedEventPayloadVariant2;
+export interface TokenAllowlistModeChangedEventPayload {
+  /** Schema version for this event type. Bump on breaking changes. */
+  schemaVersion?: 1;
+  /** Owning token's creator address, used for tenant scoping (TenantScopedPayload). */
+  creatorAddress: string;
+  tokenAddress: string;
+  /** Whether allowlist (restricted transfer) mode is now enabled. */
+  enabled: boolean;
+  /** Address that changed the allowlist mode. */
+  changedBy: string;
+  txHash: string;
+  timestamp: string;
+}
+
+/**
+ * Published when an address is added to or removed from a token's transfer allowlist.
+ *
+ * Event type: `token.allowlist.updated`
+ */
+export interface TokenAllowlistUpdatedEventPayload {
+  /** Schema version for this event type. Bump on breaking changes. */
+  schemaVersion?: 1;
+  /** Owning token's creator address, used for tenant scoping (TenantScopedPayload). */
+  creatorAddress: string;
+  tokenAddress: string;
+  /** Address whose allowlist status changed. */
+  account: string;
+  /** Whether the account is now allowed to transfer/mint. */
+  allowed: boolean;
+  /** Address that performed the allowlist update. */
+  changedBy: string;
+  txHash: string;
+  timestamp: string;
+}
 
 /**
  * Published when a vesting/locking vault reaches maturity and is released. Consumed by the GraphQL `vaultMatured` subscription (backend/src/graphql/resolvers.ts, SUBSCRIPTION_TOPICS.vaultMatured).
@@ -114,7 +201,11 @@ export interface VaultMaturedEventPayload {
 export interface EventPayloadMap {
   "burn.executed": BurnExecutedEventPayload;
   "example.generic": ExampleGenericEventPayload;
+  "fee.parameter.changed": FeeParameterChangedEventPayload;
   "governance.proposal.statusChanged": GovernanceProposalStatusChangedEventPayload;
+  "governance.proposal.voteCast": GovernanceProposalVoteCastEventPayload;
+  "token.allowlist.modeChanged": TokenAllowlistModeChangedEventPayload;
+  "token.allowlist.updated": TokenAllowlistUpdatedEventPayload;
   "token.deployed": TokenDeployedEventPayload;
   "vault.matured": VaultMaturedEventPayload;
 }
@@ -123,7 +214,11 @@ export interface EventPayloadMap {
 export const EVENT_SCHEMA_VERSIONS = {
   "burn.executed": 1,
   "example.generic": 1,
+  "fee.parameter.changed": 2,
   "governance.proposal.statusChanged": 1,
+  "governance.proposal.voteCast": 1,
+  "token.allowlist.modeChanged": 1,
+  "token.allowlist.updated": 1,
   "token.deployed": 1,
   "vault.matured": 1,
 } as const;

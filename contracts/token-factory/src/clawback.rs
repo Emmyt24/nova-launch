@@ -11,13 +11,18 @@
 //! - Clawback succeeds even if the target address is frozen; freezing controls
 //!   voluntary transfers, not admin-initiated reclamation.
 //!
+//! Unlike holder-initiated [`crate::burn::burn`], this path is admin-authorized and deliberately
+//! bypasses holder freeze state. Both paths reduce supply and increment `total_burned` and
+//! `burn_count`; indexers distinguish them by the `clwbk_v1` versus burn event topic rather than
+//! by those aggregate counters.
+//!
 //! ## Events
 //! Emits a `clwbk_v1` event (see [`crate::events::emit_clawback`]) with
 //! `from`, `amount`, `admin`, and `timestamp` so indexers have a full audit
 //! trail.
 
-use crate::{events, storage};
 use crate::types::Error;
+use crate::{events, storage};
 use soroban_sdk::{Address, Env};
 
 /// Clawback `amount` tokens from `from`'s balance.
@@ -77,9 +82,18 @@ pub fn clawback(
 
     // 7. Checks-Effects-Interactions: compute new values, then commit
     let new_balance = balance.checked_sub(amount).ok_or(Error::ArithmeticError)?;
-    let new_supply = info.total_supply.checked_sub(amount).ok_or(Error::ArithmeticError)?;
-    let new_burned = info.total_burned.checked_add(amount).ok_or(Error::ArithmeticError)?;
-    let new_burn_count = info.burn_count.checked_add(1).ok_or(Error::ArithmeticError)?;
+    let new_supply = info
+        .total_supply
+        .checked_sub(amount)
+        .ok_or(Error::ArithmeticError)?;
+    let new_burned = info
+        .total_burned
+        .checked_add(amount)
+        .ok_or(Error::ArithmeticError)?;
+    let new_burn_count = info
+        .burn_count
+        .checked_add(1)
+        .ok_or(Error::ArithmeticError)?;
 
     storage::set_balance(env, token_index, &from, new_balance);
     info.total_supply = new_supply;

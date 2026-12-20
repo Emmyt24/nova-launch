@@ -7,70 +7,107 @@
 #[cfg(test)]
 extern crate std;
 
+mod admin_transfer_timeout;
 mod compliance_reporting;
-mod freeze_functions;
+mod function_pause;
 mod fractionalization;
 #[cfg(test)]
 mod fractionalization_test;
-mod governance;
+mod freeze_functions;
 mod game_history;
+mod governance;
 mod ipfs_pinning;
 
+mod amm;
 mod batch_operations;
 mod batch_scheduler;
+#[cfg(test)]
+mod batch_scheduler_test;
 mod bridge;
 #[cfg(test)]
 mod bridge_test;
 mod burn;
+mod burn_rate_limit;
+#[cfg(test)]
+mod burn_rate_limit_test;
+mod buyback;
+mod campaign;
+mod campaign_breaker;
+mod campaign_validation;
+mod clawback;
 mod commit_reveal;
 #[cfg(test)]
 mod commit_reveal_test;
-mod settlement;
-mod clawback;
-mod invariants;
 mod differential_engine;
+mod dividend_distribution;
 mod event_versions;
 mod events;
+mod invariants;
 mod liquidity_mining;
 mod milestone_verification;
 mod oracle;
+mod settlement;
 #[cfg(all(test, feature = "legacy-tests"))]
 const _ISOLATED_DISABLED_milestone_verification_test: () = ();
 #[cfg(all(test, feature = "legacy-tests"))]
 const _ISOLATED_DISABLED_error_code_stability_test: () = ();
+#[cfg(test)]
+mod dividend_distribution_test;
+#[cfg(test)]
+mod event_versions_test;
+#[cfg(test)]
+mod freeze_functions_test;
+#[cfg(test)]
+mod game_history_test;
+#[cfg(test)]
+mod liquidity_mining_test;
+mod metadata_limits;
 mod mint;
+mod mint_allowance;
+#[cfg(test)]
+mod mint_allowance_test;
 mod pagination;
 mod payload_validation;
-#[cfg(feature = "legacy-tests")]
-mod proposal_queue;
-mod proposal_type_queue;
 #[cfg(test)]
 mod proposal_execution_queue_fifo_test;
+#[cfg(feature = "legacy-tests")]
+mod proposal_queue;
+#[cfg(test)]
+mod proposal_queue_test;
 mod proposal_state_machine;
+mod proposal_type_queue;
+#[cfg(test)]
+mod proposal_type_queue_max_length_test;
 mod staking;
+#[cfg(test)]
+mod staking_integration_test;
 mod storage;
 mod storage_migration;
 #[cfg(test)]
 mod test_helpers;
-#[cfg(test)]
-mod freeze_functions_test;
-#[cfg(test)]
-mod liquidity_mining_test;
-#[cfg(test)]
-mod game_history_test;
-#[cfg(test)]
-mod proposal_queue_test;
-#[cfg(test)]
-mod event_versions_test;
-#[cfg(test)]
-mod staking_integration_test;
 mod timelock;
 mod token_creation;
+#[cfg(test)]
+mod token_creation_snapshot_test;
+mod token_recovery;
 mod treasury;
 mod types;
-mod vault;
+mod upgrade_migration;
 mod validation;
+mod vault;
 mod vesting;
+mod batch_transfer;
+mod vesting_schedule;
+mod treasury_timelock;
+mod fee_tiering;
+#[cfg(test)]
+mod fee_tiering_test;
+#[cfg(test)]
+mod treasury_timelock_test;
+#[cfg(test)]
+mod vesting_schedule_test;
+#[cfg(test)]
+mod batch_transfer_test;
 
 #[cfg(test)]
 const _ISOLATED_DISABLED_arithmetic_boundary_tests: () = ();
@@ -93,10 +130,13 @@ mod payload_validation_fuzz_test;
 // #[cfg(test)]
 // mod token_lifecycle_tests; // Temporarily disabled due to pre-existing compilation errors (stale vs. current contract API)
 mod snapshot;
+#[cfg(test)]
+mod snapshot_counter_test;
+#[cfg(test)]
+mod burn_schedule_counter_test;
 
 #[cfg(test)]
 // mod buyback_integration_test;
-
 #[cfg(all(test, feature = "legacy-tests"))]
 const _ISOLATED_DISABLED_stream_claim_differential_test: () = ();
 // Property tests (annotated with Property numbers)
@@ -122,9 +162,9 @@ const _ISOLATED_DISABLED_stream_claim_differential_test: () = ();
 // mod supply_cap_test; // Temporarily disabled due to pre-existing compilation errors (stale vs. current contract API)
 
 #[cfg(test)]
-mod cross_contract_integration_test;
-#[cfg(test)]
 mod compliance_reporting_test;
+#[cfg(test)]
+mod cross_contract_integration_test;
 #[cfg(test)]
 mod invariant_tests;
 
@@ -176,14 +216,19 @@ mod vault_deposit_withdraw_test;
 #[cfg(test)]
 mod vault_balance_invariant_proptest;
 
-use soroban_sdk::{contract, contractimpl, symbol_short, Address, Bytes, BytesN, Env, String, Symbol, Vec};
+#[cfg(test)]
+mod supply_invariant_property_test;
+
+use crate::milestone_verification::MilestoneVerifier;
+use soroban_sdk::{
+    contract, contractimpl, symbol_short, Address, Bytes, BytesN, Env, String, Symbol, Vec,
+};
 use types::{
     AuctionStatus, BatchScheduleResult, BurnAuction, BuybackCampaign, CampaignStatus,
-    ContractMetadata, DynamicQuorumConfig, Error, FactoryState, PaginationCursor,
-    PreflightItemResult, Reservation, StakeInfo, StakingPool, StreamInfo, StreamPage,
-    StreamParams, TokenCreationParams, TokenInfo, TokenStats, Vault, VaultStatus,
+    ContractMetadata, DistributionRecord, DynamicQuorumConfig, Error, FactoryState,
+    PaginationCursor, PreflightItemResult, Reservation, StakeInfo, StakingPool, StreamInfo,
+    StreamPage, StreamParams, TokenCreationParams, TokenInfo, TokenStats, Vault, VaultStatus,
 };
-use crate::milestone_verification::MilestoneVerifier;
 
 #[contract]
 pub struct TokenFactory;
@@ -226,10 +271,16 @@ impl TokenFactory {
         base_fee: i128,
         metadata_fee: i128,
     ) -> Result<(), Error> {
+        // Verify admin authorization before any state mutation
+        admin.require_auth();
+
         // Early return if already initialized
         if storage::has_admin(&env) {
             return Err(Error::AlreadyInitialized);
         }
+
+        // Initialize storage version to current schema version
+        storage_migration::initialize_storage_version(&env);
 
         // Combined parameter validation (Phase 1 optimization)
         // Check both fees in single evaluation
@@ -383,6 +434,7 @@ impl TokenFactory {
         new_metadata_uri: String,
     ) -> Result<u32, Error> {
         // Only the configured governance contract may approve metadata changes.
+        metadata_limits::validate_metadata_uri(&new_metadata_uri)?;
         let governance = storage::get_governance(&env).ok_or(Error::Unauthorized)?;
         governance.require_auth();
 
@@ -454,8 +506,6 @@ impl TokenFactory {
         storage::set_governance(&env, &governance);
         Ok(())
     }
-
-
 
     /// Get the current factory state
     ///
@@ -603,6 +653,7 @@ impl TokenFactory {
 
         // Overwrite any existing pending admin (prevents stale proposals)
         storage::set_pending_admin(&env, &new_admin);
+        admin_transfer_timeout::record_proposal(&env);
 
         // Emit both the legacy and new explicit AdminTransferProposed events
         events::emit_admin_proposed(&env, &current_admin, &new_admin);
@@ -629,6 +680,7 @@ impl TokenFactory {
         new_admin.require_auth();
 
         let pending = storage::get_pending_admin(&env).ok_or(Error::Unauthorized)?;
+        admin_transfer_timeout::require_not_expired(&env)?;
 
         if new_admin != pending {
             return Err(Error::Unauthorized);
@@ -667,6 +719,11 @@ impl TokenFactory {
         events::emit_admin_cancelled(&env, &admin, &pending);
 
         Ok(())
+    }
+
+    /// Expiry timestamp of the pending admin proposal (None if none recorded)
+    pub fn pending_admin_expiry(env: Env) -> Option<u64> {
+        admin_transfer_timeout::get_expiry(&env)
     }
 
     /// Register a trusted cross-contract caller (admin only)
@@ -825,6 +882,31 @@ impl TokenFactory {
         storage::is_paused(&env)
     }
 
+    /// Pause a single function by symbol (admin only). Global pause keeps precedence.
+    pub fn pause_function(env: Env, admin: Address, func: Symbol) -> Result<(), Error> {
+        function_pause::set_function_paused(&env, &admin, func, true)
+    }
+
+    /// Clear a single function's pause flag (admin only)
+    pub fn unpause_function(env: Env, admin: Address, func: Symbol) -> Result<(), Error> {
+        function_pause::set_function_paused(&env, &admin, func, false)
+    }
+
+    /// Whether a function is effectively paused (globally or individually)
+    pub fn is_function_paused(env: Env, func: Symbol) -> bool {
+        function_pause::is_function_paused(&env, &func)
+    }
+
+    /// Current contract version number used by the upgrade migration hook
+    pub fn contract_version_number(env: Env) -> u32 {
+        upgrade_migration::get_version(&env)
+    }
+
+    /// Run the migration to `target_version` (admin only, once per version, in order)
+    pub fn run_migration(env: Env, admin: Address, target_version: u32) -> Result<u32, Error> {
+        upgrade_migration::run_migration(&env, &admin, target_version)
+    }
+
     /// Propose a fee update through the governance flow (#1385)
     ///
     /// Fees can no longer be updated directly by the admin. This is a thin
@@ -898,6 +980,206 @@ impl TokenFactory {
         let mut info = storage::get_token_info(&env, index).ok_or(Error::TokenNotFound)?;
         info.is_paused = storage::is_token_paused(&env, index);
         Ok(info)
+    }
+
+    // ── Storage TTL extension (#2242) ─────────────────────────────────────
+
+    /// Extend the TTL of a critical persistent entry (admin only).
+    ///
+    /// Persistent entries (factory config, token registry entries, allowlist
+    /// entries, …) are only guaranteed to live until their TTL expires. This
+    /// admin entry point lets operators bump the TTL of a specific critical
+    /// entry so it does not silently disappear from ledger state.
+    ///
+    /// The `kind` argument selects which critical entry to bump:
+    /// * `0` – factory configuration (`Admin`, `Treasury`, fees, pause flag)
+    /// * `1` – token registry entry for `index`
+    /// * `2` – allowlist entry for (`index`, `account`)
+    ///
+    /// # Errors
+    /// * `Error::Unauthorized` – caller is not the factory admin
+    /// * `Error::TokenNotFound` – no entry exists for the requested target
+    /// * `Error::InvalidParameters` – unknown `kind`
+    pub fn bump_ttl(
+        env: Env,
+        admin: Address,
+        kind: u32,
+        index: u32,
+        account: Option<Address>,
+    ) -> Result<(), Error> {
+        admin.require_auth();
+
+        let stored_admin = storage::get_admin(&env).ok_or(Error::MissingAdmin)?;
+        if admin != stored_admin {
+            return Err(Error::Unauthorized);
+        }
+
+        storage::bump_critical_ttl(&env, kind, index, account.as_ref())
+    }
+
+    // ── Token creation fee quote (#2244) ──────────────────────────────────
+
+    /// Quote the fee that `create_token_with_options` would charge.
+    ///
+    /// Read-only: performs no state mutation and requires no authorization.
+    /// The quote is produced by the exact same internal helper used by the
+    /// charge path, so the quoted amount always matches the amount actually
+    /// charged for identical options.
+    ///
+    /// # Arguments
+    /// * `env` - The contract environment
+    /// * `options` - The same creation options that would be passed to
+    ///   `create_token_with_options`
+    ///
+    /// # Returns
+    /// The total fee in stroops that would be charged.
+    pub fn quote_token_creation_fee(env: Env, options: types::TokenCreationOptions) -> i128 {
+        token_creation::compute_creation_fee(&env, &options)
+    }
+
+    // ── Allowlist (whitelist) transfer mode (#2245) ───────────────────────
+
+    /// Enable or disable allowlist mode for a token (creator only).
+    ///
+    /// When enabled, only allowlisted addresses may send or receive the token
+    /// and only allowlisted addresses may be minted to. The mode is chosen at
+    /// creation time via `TokenCreationOptions::allowlist_mode`; this entry
+    /// point lets the creator toggle it afterwards for compliance changes.
+    ///
+    /// # Errors
+    /// * `Error::ContractPaused` – contract is paused
+    /// * `Error::TokenNotFound` – token address not found
+    /// * `Error::Unauthorized` – caller is not the token creator
+    pub fn set_allowlist_mode(
+        env: Env,
+        token_address: Address,
+        admin: Address,
+        enabled: bool,
+    ) -> Result<(), Error> {
+        if storage::is_paused(&env) {
+            return Err(Error::ContractPaused);
+        }
+
+        admin.require_auth();
+
+        let mut token_info =
+            storage::get_token_info_by_address(&env, &token_address).ok_or(Error::TokenNotFound)?;
+
+        if token_info.creator != admin {
+            return Err(Error::Unauthorized);
+        }
+
+        token_info.allowlist_enabled = enabled;
+        storage::set_token_info_by_address(&env, &token_address, &token_info);
+
+        events::emit_allowlist_mode_set(&env, &token_address, &admin, enabled);
+        Ok(())
+    }
+
+    /// Add an address to a token's allowlist (creator only).
+    ///
+    /// # Errors
+    /// * `Error::ContractPaused` – contract is paused
+    /// * `Error::TokenNotFound` – token address not found
+    /// * `Error::Unauthorized` – caller is not the token creator
+    pub fn add_to_allowlist(
+        env: Env,
+        token_address: Address,
+        admin: Address,
+        account: Address,
+    ) -> Result<(), Error> {
+        if storage::is_paused(&env) {
+            return Err(Error::ContractPaused);
+        }
+
+        admin.require_auth();
+
+        let token_info =
+            storage::get_token_info_by_address(&env, &token_address).ok_or(Error::TokenNotFound)?;
+
+        if token_info.creator != admin {
+            return Err(Error::Unauthorized);
+        }
+
+        storage::set_allowlisted(&env, &token_address, &account, true);
+        events::emit_allowlist_updated(&env, &token_address, &admin, &account, true);
+        Ok(())
+    }
+
+    /// Remove an address from a token's allowlist (creator only).
+    ///
+    /// # Errors
+    /// * `Error::ContractPaused` – contract is paused
+    /// * `Error::TokenNotFound` – token address not found
+    /// * `Error::Unauthorized` – caller is not the token creator
+    pub fn remove_from_allowlist(
+        env: Env,
+        token_address: Address,
+        admin: Address,
+        account: Address,
+    ) -> Result<(), Error> {
+        if storage::is_paused(&env) {
+            return Err(Error::ContractPaused);
+        }
+
+        admin.require_auth();
+
+        let token_info =
+            storage::get_token_info_by_address(&env, &token_address).ok_or(Error::TokenNotFound)?;
+
+        if token_info.creator != admin {
+            return Err(Error::Unauthorized);
+        }
+
+        storage::set_allowlisted(&env, &token_address, &account, false);
+        events::emit_allowlist_updated(&env, &token_address, &admin, &account, false);
+        Ok(())
+    }
+
+    /// Check whether an address is allowlisted for a token.
+    pub fn is_allowlisted(env: Env, token_address: Address, account: Address) -> bool {
+        storage::is_allowlisted(&env, &token_address, &account)
+    }
+
+    /// Return whether allowlist mode is enabled for a token.
+    pub fn is_allowlist_mode(env: Env, token_address: Address) -> bool {
+        storage::get_token_info_by_address(&env, &token_address)
+            .map(|info| info.allowlist_enabled)
+            .unwrap_or(false)
+    }
+
+    /// Enforce allowlist mode for a transfer or mint (internal helper).
+    ///
+    /// No-op when allowlist mode is disabled for the token. When enabled, both
+    /// `from` (if any) and `to` must be allowlisted.
+    ///
+    /// # Errors
+    /// * `Error::TokenNotFound` – token address not found
+    /// * `Error::TransferRestricted` – an involved address is not allowlisted
+    pub fn check_allowlist(
+        env: Env,
+        token_address: Address,
+        from: Option<Address>,
+        to: Address,
+    ) -> Result<(), Error> {
+        let token_info =
+            storage::get_token_info_by_address(&env, &token_address).ok_or(Error::TokenNotFound)?;
+
+        if !token_info.allowlist_enabled {
+            return Ok(());
+        }
+
+        if let Some(from) = from {
+            if !storage::is_allowlisted(&env, &token_address, &from) {
+                return Err(Error::TransferRestricted);
+            }
+        }
+
+        if !storage::is_allowlisted(&env, &token_address, &to) {
+            return Err(Error::TransferRestricted);
+        }
+
+        Ok(())
     }
 
     /// Batch update admin operations (Phase 2 optimization)
@@ -977,6 +1259,12 @@ impl TokenFactory {
         game_history::history_count(&env)
     }
 
+    /// Return the index of the oldest unpruned deployment history record.
+    /// Every index below this has been pruned.
+    pub fn history_first_live_index(env: Env) -> u64 {
+        game_history::history_first_live_index(&env)
+    }
+
     /// Retrieve a single deployment history record by its history index.
     ///
     /// Returns `None` if the index is out of range or has been pruned.
@@ -1039,11 +1327,7 @@ impl TokenFactory {
     /// # Errors
     /// `Unauthorized` – Caller is not the factory admin.
     /// `InvalidParameters` – `before_index` is 0 or exceeds the history count.
-    pub fn prune_history(
-        env: Env,
-        admin: Address,
-        before_index: u64,
-    ) -> Result<u32, Error> {
+    pub fn prune_history(env: Env, admin: Address, before_index: u64) -> Result<u32, Error> {
         game_history::prune_history(&env, &admin, before_index)
     }
 
@@ -1112,30 +1396,12 @@ impl TokenFactory {
     // ═══════════════════════════════════════════════════════════════════════
     // Transfer Restriction Functions (Whitelist / Blacklist via Freeze)
     // ═══════════════════════════════════════════════════════════════════════
-
-    /// Enable or disable freeze (transfer restriction) capability for a token.
-    ///
-    /// When enabled, the token creator can freeze individual addresses, preventing
-    /// them from participating in transfers, burns, or mints (blacklist model).
-    /// When disabled, no new addresses can be frozen, but existing frozen state persists.
-    ///
-    /// # Arguments
-    /// * `token_address` - The token contract address
-    /// * `admin` - Token creator address (must authorize)
-    /// * `enabled` - `true` to enable freeze capability, `false` to disable
-    ///
-    /// # Errors
-    /// * `ContractPaused` - Contract is paused
-    /// * `TokenNotFound` - Token not found
-    /// * `Unauthorized` - Caller is not the token creator
-    pub fn set_freeze_enabled(
-        env: Env,
-        token_address: Address,
-        admin: Address,
-        enabled: bool,
-    ) -> Result<(), Error> {
-        freeze_functions::set_freeze_enabled(&env, &token_address, &admin, enabled)
-    }
+    //
+    // `freeze_enabled` is set once at token creation (see `create_token_with_freeze`
+    // below) and is immutable afterwards — mirroring `clawback_enabled`'s
+    // invariant. There is deliberately no `set_freeze_enabled` entry point:
+    // toggling it post-deployment would let a creator silently add freeze
+    // capability to a token advertised as freeze-free at launch.
 
     /// Freeze (blacklist) an address for a specific token.
     ///
@@ -1237,7 +1503,30 @@ impl TokenFactory {
     /// factory.burn(&env, caller, 0, 1_000_0000000)?;
     /// ```
     pub fn burn(env: Env, caller: Address, token_index: u32, amount: i128) -> Result<(), Error> {
+        burn_rate_limit::enforce(&env, token_index, amount)?;
         burn::burn(&env, caller, token_index, amount)
+    }
+
+    /// Configure the per-ledger-window burn cap for a token (admin only, #2229).
+    /// `max_burn == 0` clears the limit. Error 610 is returned by `burn` when over cap.
+    pub fn set_burn_rate_limit(
+        env: Env,
+        admin: Address,
+        token_index: u32,
+        window_ledgers: u32,
+        max_burn: i128,
+    ) -> Result<(), Error> {
+        burn_rate_limit::set_limit(&env, admin, token_index, window_ledgers, max_burn)
+    }
+
+    /// Get the burn rate limit as `(window_ledgers, max_burn)`, if configured (#2229).
+    pub fn get_burn_rate_limit(env: Env, token_index: u32) -> Option<(u32, i128)> {
+        burn_rate_limit::get_limit(&env, token_index)
+    }
+
+    /// Amount burned so far in the current ledger window (#2229).
+    pub fn get_burn_window_usage(env: Env, token_index: u32) -> i128 {
+        burn_rate_limit::get_window_usage(&env, token_index)
     }
 
     /// Batch burn tokens from multiple holders (admin only)
@@ -1501,7 +1790,8 @@ impl TokenFactory {
         total_fee_payment: i128,
     ) -> Result<BatchScheduleResult, Error> {
         storage::acquire_reentrancy_lock(&env)?;
-        let result = batch_scheduler::schedule_batch_reveal(&env, creator, tokens, total_fee_payment);
+        let result =
+            batch_scheduler::schedule_batch_reveal(&env, creator, tokens, total_fee_payment);
         storage::release_reentrancy_lock(&env);
         result
     }
@@ -1575,6 +1865,110 @@ impl TokenFactory {
         batch_scheduler::pending_tenants(&env)
     }
 
+    // ── Commit-reveal sessions ──────────────────────────────────────────
+
+    pub fn create_commit_reveal_session(
+        env: Env,
+        admin: Address,
+        auction_id: u64,
+        commit_start: u64,
+        commit_end: u64,
+        reveal_end: u64,
+    ) -> Result<u64, Error> {
+        commit_reveal::create_commit_reveal_session(
+            &env,
+            &admin,
+            auction_id,
+            commit_start,
+            commit_end,
+            reveal_end,
+        )
+    }
+
+    pub fn submit_commitment(
+        env: Env,
+        session_id: u64,
+        bidder: Address,
+        commitment: BytesN<32>,
+    ) -> Result<u32, Error> {
+        commit_reveal::submit_commitment(&env, session_id, &bidder, commitment)
+    }
+
+    pub fn reveal_pre_image(
+        env: Env,
+        session_id: u64,
+        bidder: Address,
+        pre_image: BytesN<32>,
+    ) -> Result<(), Error> {
+        commit_reveal::reveal_pre_image(&env, session_id, &bidder, pre_image)
+    }
+
+    pub fn finalise_commit_reveal_session(env: Env, session_id: u64) -> Result<BytesN<32>, Error> {
+        commit_reveal::finalise_session(&env, session_id)
+    }
+
+    pub fn get_commit_reveal_session(
+        env: Env,
+        session_id: u64,
+    ) -> Option<commit_reveal::CommitRevealSession> {
+        commit_reveal::get_session(&env, session_id)
+    }
+
+    pub fn get_commitment(
+        env: Env,
+        session_id: u64,
+        bidder: Address,
+    ) -> Option<commit_reveal::CommitRecord> {
+        commit_reveal::get_commitment(&env, session_id, &bidder)
+    }
+
+    // ── Fractionalized assets ───────────────────────────────────────────
+
+    pub fn fractionalize(
+        env: Env,
+        owner: Address,
+        params: types::FractionalizationParams,
+    ) -> Result<u64, Error> {
+        fractionalization::fractionalize(&env, owner, params)
+    }
+
+    pub fn redeem_fractional_asset(
+        env: Env,
+        caller: Address,
+        vault_id: u64,
+    ) -> Result<(), Error> {
+        fractionalization::redeem(&env, caller, vault_id)
+    }
+
+    pub fn transfer_fractional_shares(
+        env: Env,
+        vault_id: u64,
+        from: Address,
+        to: Address,
+        amount: i128,
+    ) -> Result<(), Error> {
+        fractionalization::transfer_shares(&env, vault_id, from, to, amount)
+    }
+
+    pub fn is_asset_fractionalized(env: Env, vault_id: u64) -> bool {
+        fractionalization::is_fractionalized(&env, vault_id)
+    }
+
+    pub fn get_fractional_vault(
+        env: Env,
+        vault_id: u64,
+    ) -> Option<types::FractionalVault> {
+        storage::get_fractional_vault(&env, vault_id)
+    }
+
+    pub fn get_fractional_share_balance(
+        env: Env,
+        vault_id: u64,
+        holder: Address,
+    ) -> i128 {
+        storage::get_fractional_share_balance(&env, vault_id, &holder)
+    }
+
     // ── Cross-contract atomic settlement (#1624) ─────────────────────────
 
     /// Phase 1: reserve `amount` of `token_index` for `proposal_id`, without
@@ -1589,20 +1983,35 @@ impl TokenFactory {
         token_index: u32,
         amount: i128,
     ) -> Result<u64, Error> {
-        settlement::prepare(&env, governance, proposal_id, recipient, token_index, amount)
+        settlement::prepare(
+            &env,
+            governance,
+            proposal_id,
+            recipient,
+            token_index,
+            amount,
+        )
     }
 
     /// Phase 2 (success path): finalize a `Prepared` reservation by minting
     /// to its recipient. On failure the reservation is left `Prepared` so
     /// the caller can explicitly `abort_settlement` it — never silently
     /// dropped.
-    pub fn commit_settlement(env: Env, governance: Address, reservation_id: u64) -> Result<(), Error> {
+    pub fn commit_settlement(
+        env: Env,
+        governance: Address,
+        reservation_id: u64,
+    ) -> Result<(), Error> {
         settlement::commit(&env, governance, reservation_id)
     }
 
     /// Release a `Prepared` reservation without minting, returning its
     /// amount to the token's available max-supply headroom.
-    pub fn abort_settlement(env: Env, governance: Address, reservation_id: u64) -> Result<(), Error> {
+    pub fn abort_settlement(
+        env: Env,
+        governance: Address,
+        reservation_id: u64,
+    ) -> Result<(), Error> {
         settlement::abort(&env, governance, reservation_id)
     }
 
@@ -1620,7 +2029,11 @@ impl TokenFactory {
 
     /// Admin-only: configure how many ledgers a reservation may sit
     /// `Prepared` before `cleanup_stuck_reservation` may force-release it.
-    pub fn set_reservation_timeout_ledgers(env: Env, admin: Address, ledgers: u32) -> Result<(), Error> {
+    pub fn set_reservation_timeout_ledgers(
+        env: Env,
+        admin: Address,
+        ledgers: u32,
+    ) -> Result<(), Error> {
         admin.require_auth();
         let stored_admin = storage::get_admin(&env).ok_or(Error::MissingAdmin)?;
         if admin != stored_admin {
@@ -1653,13 +2066,9 @@ impl TokenFactory {
     /// * `Error::TokenNotFound` - Token index does not exist
     /// * `Error::TokenPaused` - Token is currently paused
     /// * `Error::MetadataAlreadySet` - Metadata already set for this token
-    pub fn set_metadata(
-        env: Env,
-        token_index: u32,
-        metadata_uri: String,
-    ) -> Result<(), Error> {
-        let token_info =
-            storage::get_token_info(&env, token_index).ok_or(Error::TokenNotFound)?;
+    pub fn set_metadata(env: Env, token_index: u32, metadata_uri: String) -> Result<(), Error> {
+        metadata_limits::validate_metadata_uri(&metadata_uri)?;
+        let token_info = storage::get_token_info(&env, token_index).ok_or(Error::TokenNotFound)?;
         let creator = token_info.creator.clone();
         creator.require_auth();
 
@@ -1682,10 +2091,9 @@ impl TokenFactory {
             updated_at: env.ledger().timestamp(),
             updated_by: creator.clone(),
         };
-        env.storage().persistent().set(
-            &types::DataKey::MetadataHistory(token_index, 1),
-            &record,
-        );
+        env.storage()
+            .persistent()
+            .set(&types::DataKey::MetadataHistory(token_index, 1), &record);
 
         events::emit_metadata_set(&env, &info.address, &creator, &metadata_uri);
         Ok(())
@@ -1709,6 +2117,7 @@ impl TokenFactory {
     ) -> Result<(), Error> {
         admin.require_auth();
 
+        metadata_limits::validate_metadata_uri(&metadata_uri)?;
         let mut token_info =
             storage::get_token_info(&env, token_index).ok_or(Error::TokenNotFound)?;
 
@@ -1757,10 +2166,7 @@ impl TokenFactory {
     ///
     /// Returns `None` if no hash was registered when metadata was set.
     /// Off-chain consumers can use this to verify IPFS content integrity.
-    pub fn get_metadata_content_hash(
-        env: Env,
-        token_index: u32,
-    ) -> Option<BytesN<32>> {
+    pub fn get_metadata_content_hash(env: Env, token_index: u32) -> Option<BytesN<32>> {
         storage::get_metadata_content_hash(&env, token_index)
     }
 
@@ -1815,6 +2221,7 @@ impl TokenFactory {
 
         admin.require_auth();
 
+        metadata_limits::validate_metadata_uri(&new_metadata_uri)?;
         let mut token_info =
             storage::get_token_info(&env, token_index).ok_or(Error::TokenNotFound)?;
 
@@ -1921,6 +2328,7 @@ impl TokenFactory {
         metadata_uri: Option<String>,
         fee_payment: i128,
     ) -> Result<Address, Error> {
+        function_pause::require_not_paused(&env, &symbol_short!("create"))?;
         token_creation::create_token(
             &env,
             creator,
@@ -1973,6 +2381,51 @@ impl TokenFactory {
             metadata_uri,
             fee_payment,
             clawback_enabled,
+        )
+    }
+
+    /// Deploy a token with opt-in freeze capability enabled at creation time.
+    ///
+    /// Identical to `create_token` except the `freeze_enabled` flag is set
+    /// at creation time and **cannot be changed afterwards** (immutability
+    /// invariant, mirroring `clawback_enabled`). A token deployed via plain
+    /// `create_token` always has `freeze_enabled: false` for its lifetime.
+    ///
+    /// # Arguments
+    /// * `creator`        - Address deploying the token (must authorize)
+    /// * `name`           - Token name
+    /// * `symbol`         - Token symbol
+    /// * `decimals`       - Decimal places
+    /// * `initial_supply` - Initial supply minted to `creator`
+    /// * `metadata_uri`   - Optional IPFS URI
+    /// * `fee_payment`    - Fee (>= base_fee + optional metadata_fee)
+    /// * `freeze_enabled` - `true` to allow the creator to freeze holder
+    ///   balances via `freeze_address`; immutable after creation
+    ///
+    /// # Errors
+    /// Same as `create_token`.
+    pub fn create_token_with_freeze(
+        env: Env,
+        creator: Address,
+        name: String,
+        symbol: String,
+        decimals: u32,
+        initial_supply: i128,
+        metadata_uri: Option<String>,
+        fee_payment: i128,
+        freeze_enabled: bool,
+    ) -> Result<Address, Error> {
+        token_creation::create_token_with_all_options(
+            &env,
+            creator,
+            name,
+            symbol,
+            decimals,
+            initial_supply,
+            metadata_uri,
+            fee_payment,
+            false,
+            freeze_enabled,
         )
     }
 
@@ -2035,8 +2488,7 @@ impl TokenFactory {
     pub fn pause_token(env: Env, admin: Address, token_index: u32) -> Result<(), Error> {
         admin.require_auth();
         let stored_admin = storage::get_admin(&env).ok_or(Error::MissingAdmin)?;
-        let token_info =
-            storage::get_token_info(&env, token_index).ok_or(Error::TokenNotFound)?;
+        let token_info = storage::get_token_info(&env, token_index).ok_or(Error::TokenNotFound)?;
         // Allow: factory admin, token creator, or address with Pauser role
         if admin != stored_admin
             && admin != token_info.creator
@@ -2070,8 +2522,7 @@ impl TokenFactory {
     pub fn unpause_token(env: Env, admin: Address, token_index: u32) -> Result<(), Error> {
         admin.require_auth();
         let stored_admin = storage::get_admin(&env).ok_or(Error::MissingAdmin)?;
-        let token_info =
-            storage::get_token_info(&env, token_index).ok_or(Error::TokenNotFound)?;
+        let token_info = storage::get_token_info(&env, token_index).ok_or(Error::TokenNotFound)?;
         // Allow: factory admin, token creator, or address with Pauser role
         if admin != stored_admin
             && admin != token_info.creator
@@ -2136,8 +2587,7 @@ impl TokenFactory {
     ) -> Result<(), Error> {
         creator.require_auth();
 
-        let token_info =
-            storage::get_token_info(&env, token_index).ok_or(Error::TokenNotFound)?;
+        let token_info = storage::get_token_info(&env, token_index).ok_or(Error::TokenNotFound)?;
 
         if token_info.creator != creator {
             return Err(Error::Unauthorized);
@@ -2178,8 +2628,7 @@ impl TokenFactory {
     ) -> Result<(), Error> {
         creator.require_auth();
 
-        let token_info =
-            storage::get_token_info(&env, token_index).ok_or(Error::TokenNotFound)?;
+        let token_info = storage::get_token_info(&env, token_index).ok_or(Error::TokenNotFound)?;
 
         if token_info.creator != creator {
             return Err(Error::Unauthorized);
@@ -2260,11 +2709,7 @@ impl TokenFactory {
     /// # Returns
     /// * `Ok(i128)` - Total supply at the target ledger (0 if no history exists)
     /// * `Err(Error::InvalidParameters)` - If ledger is in the future
-    pub fn get_supply_at(
-        env: Env,
-        token_index: u32,
-        ledger: u32,
-    ) -> Result<i128, Error> {
+    pub fn get_supply_at(env: Env, token_index: u32, ledger: u32) -> Result<i128, Error> {
         snapshot::get_supply_at_ledger(&env, token_index, ledger)
     }
 
@@ -2277,11 +2722,7 @@ impl TokenFactory {
     ///
     /// # Returns
     /// Number of snapshots (0 if none)
-    pub fn get_balance_snapshot_count(
-        env: Env,
-        token_index: u32,
-        holder: Address,
-    ) -> u32 {
+    pub fn get_balance_snapshot_count(env: Env, token_index: u32, holder: Address) -> u32 {
         snapshot::get_balance_snapshot_count(&env, token_index, &holder)
     }
 
@@ -2333,6 +2774,97 @@ impl TokenFactory {
         snapshot_index: u32,
     ) -> Option<types::SupplySnapshot> {
         snapshot::get_supply_snapshot(&env, token_index, snapshot_index)
+    }
+
+    // ═══════════════════════════════════════════════════════════════════════
+    // Pull-Model Dividend Distribution (#1759)
+    // ═══════════════════════════════════════════════════════════════════════
+
+    /// Admin-only: open a new dividend distribution round for `token_index`.
+    ///
+    /// Takes an atomic snapshot of the token's total supply at the current
+    /// ledger and transfers `total_amount` of `asset` from `admin` into
+    /// contract-held escrow. Holders may call `claim_dividend` for their
+    /// pro-rata share until `claim_deadline_ledger`; after that, `admin` may
+    /// call `reclaim_unclaimed` to recover whatever remains.
+    ///
+    /// # Errors
+    /// `ContractPaused`, `Unauthorized`, `TokenNotFound`, `InvalidAmount`,
+    /// `InvalidParameters` (deadline not in the future),
+    /// `DistributionZeroSupply` (token has no supply to distribute against).
+    pub fn initiate_distribution(
+        env: Env,
+        admin: Address,
+        token_index: u32,
+        asset: Address,
+        total_amount: i128,
+        claim_deadline_ledger: u32,
+    ) -> Result<u32, Error> {
+        storage::acquire_reentrancy_lock(&env)?;
+        let result = dividend_distribution::initiate_distribution(
+            &env,
+            &admin,
+            token_index,
+            &asset,
+            total_amount,
+            claim_deadline_ledger,
+        );
+        storage::release_reentrancy_lock(&env);
+        result
+    }
+
+    /// Claim `holder`'s pro-rata share of `distribution_id`.
+    ///
+    /// The share is computed from `holder`'s balance at the distribution's
+    /// snapshot ledger; each holder may claim at most once per distribution.
+    ///
+    /// # Errors
+    /// `ContractPaused`, `DistributionNotFound`, `DistributionWindowClosed`,
+    /// `DistributionAlreadyClaimed`, `NothingToClaim`, `ArithmeticError`.
+    pub fn claim_dividend(env: Env, holder: Address, distribution_id: u32) -> Result<i128, Error> {
+        storage::acquire_reentrancy_lock(&env)?;
+        let result = dividend_distribution::claim_dividend(&env, &holder, distribution_id);
+        storage::release_reentrancy_lock(&env);
+        result
+    }
+
+    /// Admin-only: recover the unclaimed remainder of `distribution_id` to treasury.
+    ///
+    /// Only callable after `claim_deadline_ledger` has passed, and only once
+    /// per distribution.
+    ///
+    /// # Errors
+    /// `Unauthorized`, `DistributionNotFound`, `DistributionWindowOpen`,
+    /// `DistributionAlreadyReclaimed`, `MissingTreasury`.
+    pub fn reclaim_unclaimed(
+        env: Env,
+        admin: Address,
+        distribution_id: u32,
+    ) -> Result<i128, Error> {
+        storage::acquire_reentrancy_lock(&env)?;
+        let result = dividend_distribution::reclaim_unclaimed(&env, &admin, distribution_id);
+        storage::release_reentrancy_lock(&env);
+        result
+    }
+
+    /// Look up a distribution record by id.
+    pub fn get_distribution(env: Env, distribution_id: u32) -> Result<DistributionRecord, Error> {
+        dividend_distribution::get_distribution(&env, distribution_id)
+    }
+
+    /// Whether `holder` has already claimed their share of `distribution_id`.
+    pub fn has_claimed_dividend(env: Env, distribution_id: u32, holder: Address) -> bool {
+        dividend_distribution::has_claimed(&env, distribution_id, &holder)
+    }
+
+    /// Running total of amounts claimed so far for `distribution_id`.
+    pub fn get_dividend_claimed_total(env: Env, distribution_id: u32) -> i128 {
+        dividend_distribution::get_claimed_total(&env, distribution_id)
+    }
+
+    /// Total number of distributions initiated.
+    pub fn get_distribution_count(env: Env) -> u32 {
+        storage::get_distribution_count(&env)
     }
 
     // ═══════════════════════════════════════════════════════════════════════
@@ -2639,6 +3171,7 @@ impl TokenFactory {
         to: Address,
         amount: i128,
     ) -> Result<(), Error> {
+        function_pause::require_not_paused(&env, &symbol_short!("mint"))?;
         // Check if contract is paused
         if storage::is_paused(&env) {
             return Err(Error::ContractPaused);
@@ -2686,6 +3219,44 @@ impl TokenFactory {
     /// ```
     pub fn get_remaining_mintable(env: Env, token_index: u32) -> Option<i128> {
         mint::get_remaining_mintable(&env, token_index)
+    }
+
+    /// Grant a spender a limited, expiring mint allowance (creator only, #2228).
+    pub fn set_mint_allowance(
+        env: Env,
+        creator: Address,
+        token_index: u32,
+        spender: Address,
+        amount: i128,
+        expires_at: u64,
+    ) -> Result<(), Error> {
+        mint_allowance::set_allowance(&env, creator, token_index, spender, amount, expires_at)
+    }
+
+    /// Revoke a spender's mint allowance (creator only, #2228).
+    pub fn revoke_mint_allowance(
+        env: Env,
+        creator: Address,
+        token_index: u32,
+        spender: Address,
+    ) -> Result<(), Error> {
+        mint_allowance::revoke_allowance(&env, creator, token_index, spender)
+    }
+
+    /// Remaining unexpired mint allowance for a spender (#2228).
+    pub fn get_mint_allowance(env: Env, token_index: u32, spender: Address) -> i128 {
+        mint_allowance::get_allowance(&env, token_index, &spender)
+    }
+
+    /// Mint using a previously granted allowance (#2228).
+    pub fn mint_with_allowance(
+        env: Env,
+        spender: Address,
+        token_index: u32,
+        to: Address,
+        amount: i128,
+    ) -> Result<(), Error> {
+        mint_allowance::mint_with_allowance(&env, spender, token_index, to, amount)
     }
 
     /// Update the supply cap for a token (creator only)
@@ -2952,6 +3523,121 @@ impl TokenFactory {
     // Stream Functions
     // ═══════════════════════════════════════════════════════════════════════
 
+    /// Batch transfer `token` from `from` to many recipients (max 50), atomically,
+    /// emitting a `bt_item` event per transfer and a `bt_done` summary (#2237).
+    pub fn batch_transfer(
+        env: Env,
+        from: Address,
+        token: Address,
+        transfers: Vec<(Address, i128)>,
+    ) -> Result<u32, Error> {
+        batch_transfer::batch_transfer(&env, &from, &token, &transfers)
+    }
+
+    /// Create a cliff + linear vesting schedule, escrowing `amount` of `token` (#2236).
+    pub fn create_vesting_schedule(
+        env: Env,
+        creator: Address,
+        token: Address,
+        beneficiary: Address,
+        amount: i128,
+        start_time: u64,
+        cliff_duration: u64,
+        duration: u64,
+    ) -> Result<u64, Error> {
+        vesting_schedule::create_vesting_schedule(
+            &env,
+            &creator,
+            &token,
+            &beneficiary,
+            amount,
+            start_time,
+            cliff_duration,
+            duration,
+        )
+    }
+
+    /// Claim all vested, unclaimed tokens from a vesting schedule (#2236).
+    pub fn claim_vesting_schedule(env: Env, beneficiary: Address, id: u64) -> Result<i128, Error> {
+        vesting_schedule::claim_vesting_schedule(&env, &beneficiary, id)
+    }
+
+    /// Get a vesting schedule by id (#2236).
+    pub fn get_vesting_schedule(
+        env: Env,
+        id: u64,
+    ) -> Result<vesting_schedule::VestingSchedule, Error> {
+        vesting_schedule::get_vesting_schedule(&env, id)
+    }
+
+    /// Amount currently claimable from a vesting schedule (#2236).
+    pub fn get_vesting_claimable(env: Env, id: u64) -> Result<i128, Error> {
+        vesting_schedule::get_claimable_amount(&env, id)
+    }
+
+    /// Queue a timelocked treasury withdrawal; returns its id (#2235).
+    pub fn queue_treasury_withdrawal(
+        env: Env,
+        admin: Address,
+        recipient: Address,
+        amount: i128,
+    ) -> Result<u64, Error> {
+        treasury_timelock::queue_withdrawal(&env, &admin, &recipient, amount)
+    }
+
+    /// Cancel a queued treasury withdrawal (#2235).
+    pub fn cancel_treasury_withdrawal(env: Env, admin: Address, id: u64) -> Result<(), Error> {
+        treasury_timelock::cancel_withdrawal(&env, &admin, id)
+    }
+
+    /// Execute a queued treasury withdrawal after its delay (#2235).
+    pub fn execute_treasury_withdrawal(env: Env, admin: Address, id: u64) -> Result<(), Error> {
+        treasury_timelock::execute_withdrawal(&env, &admin, id)
+    }
+
+    /// Set the treasury withdrawal delay in seconds (#2235).
+    pub fn set_treasury_withdrawal_delay(env: Env, admin: Address, delay: u64) -> Result<(), Error> {
+        treasury_timelock::set_withdrawal_delay(&env, &admin, delay)
+    }
+
+    /// Get the treasury withdrawal delay in seconds (#2235).
+    pub fn get_treasury_withdrawal_delay(env: Env) -> u64 {
+        treasury_timelock::get_withdrawal_delay(&env)
+    }
+
+    /// Get a queued treasury withdrawal (#2235).
+    pub fn get_queued_treasury_withdrawal(
+        env: Env,
+        id: u64,
+    ) -> Result<treasury_timelock::QueuedWithdrawal, Error> {
+        treasury_timelock::get_queued_withdrawal(&env, id)
+    }
+
+    /// Set the creation-fee surcharge for a token feature (admin only) (#2234).
+    pub fn set_feature_fee(
+        env: Env,
+        admin: Address,
+        feature: Symbol,
+        fee: i128,
+    ) -> Result<(), Error> {
+        fee_tiering::set_feature_fee(&env, &admin, &feature, fee)
+    }
+
+    /// Get the surcharge configured for a feature (#2234).
+    pub fn get_feature_fee(env: Env, feature: Symbol) -> i128 {
+        fee_tiering::get_feature_fee(&env, &feature)
+    }
+
+    /// List features with a configured surcharge (#2234).
+    pub fn get_fee_tier_features(env: Env) -> Vec<Symbol> {
+        fee_tiering::get_fee_tier_features(&env)
+    }
+
+    /// Quote the creation fee (base fee plus feature surcharges) (#2234).
+    pub fn quote_creation_fee(env: Env, features: Vec<Symbol>) -> Result<i128, Error> {
+        fee_tiering::quote_creation_fee(&env, &features)
+    }
+
     /// Create a vault with either time-based unlock, milestone-based unlock, or both.
     pub fn create_vault(
         env: Env,
@@ -2969,12 +3655,24 @@ impl TokenFactory {
         const NO_VAULT_ID: u64 = u64::MAX;
 
         if storage::is_paused(&env) {
-            events::emit_operation_failed(&env, NO_VAULT_ID, Error::ContractPaused, amount, "contract_paused");
+            events::emit_operation_failed(
+                &env,
+                NO_VAULT_ID,
+                Error::ContractPaused,
+                amount,
+                "contract_paused",
+            );
             return Err(Error::ContractPaused);
         }
 
         if amount <= 0 {
-            events::emit_operation_failed(&env, NO_VAULT_ID, Error::InvalidAmount, amount, "amount_not_positive");
+            events::emit_operation_failed(
+                &env,
+                NO_VAULT_ID,
+                Error::InvalidAmount,
+                amount,
+                "amount_not_positive",
+            );
             return Err(Error::InvalidAmount);
         }
 
@@ -2983,18 +3681,36 @@ impl TokenFactory {
         let has_milestone_unlock = milestone_hash != zero_hash;
 
         if !has_time_unlock && !has_milestone_unlock {
-            events::emit_operation_failed(&env, NO_VAULT_ID, Error::InvalidParameters, amount, "missing_unlock_condition");
+            events::emit_operation_failed(
+                &env,
+                NO_VAULT_ID,
+                Error::InvalidParameters,
+                amount,
+                "missing_unlock_condition",
+            );
             return Err(Error::InvalidParameters);
         }
 
         // A verifier is required when a milestone hash is set (#1133)
         if has_milestone_unlock && verifier.is_none() {
-            events::emit_operation_failed(&env, NO_VAULT_ID, Error::InvalidParameters, amount, "milestone_without_verifier");
+            events::emit_operation_failed(
+                &env,
+                NO_VAULT_ID,
+                Error::InvalidParameters,
+                amount,
+                "milestone_without_verifier",
+            );
             return Err(Error::InvalidParameters);
         }
 
         if storage::get_token_info_by_address(&env, &token).is_none() {
-            events::emit_operation_failed(&env, NO_VAULT_ID, Error::TokenNotFound, amount, "token_not_registered");
+            events::emit_operation_failed(
+                &env,
+                NO_VAULT_ID,
+                Error::TokenNotFound,
+                amount,
+                "token_not_registered",
+            );
             return Err(Error::TokenNotFound);
         }
 
@@ -3075,7 +3791,13 @@ impl TokenFactory {
         owner.require_auth();
 
         if storage::is_paused(&env) {
-            events::emit_operation_failed(&env, vault_id, Error::ContractPaused, 0, "contract_paused");
+            events::emit_operation_failed(
+                &env,
+                vault_id,
+                Error::ContractPaused,
+                0,
+                "contract_paused",
+            );
             return Err(Error::ContractPaused);
         }
 
@@ -3101,18 +3823,36 @@ impl TokenFactory {
         let mut vault = match storage::get_vault(env, vault_id) {
             Some(v) => v,
             None => {
-                events::emit_operation_failed(env, vault_id, Error::TokenNotFound, 0, "vault_not_found");
+                events::emit_operation_failed(
+                    env,
+                    vault_id,
+                    Error::TokenNotFound,
+                    0,
+                    "vault_not_found",
+                );
                 return Err(Error::TokenNotFound);
             }
         };
 
         if vault.owner != *owner {
-            events::emit_operation_failed(env, vault_id, Error::Unauthorized, vault.total_amount, "not_vault_owner");
+            events::emit_operation_failed(
+                env,
+                vault_id,
+                Error::Unauthorized,
+                vault.total_amount,
+                "not_vault_owner",
+            );
             return Err(Error::Unauthorized);
         }
 
         if vault.status != VaultStatus::Active {
-            events::emit_operation_failed(env, vault_id, Error::InvalidParameters, vault.total_amount, "vault_not_active");
+            events::emit_operation_failed(
+                env,
+                vault_id,
+                Error::InvalidParameters,
+                vault.total_amount,
+                "vault_not_active",
+            );
             return Err(Error::InvalidParameters);
         }
 
@@ -3121,7 +3861,13 @@ impl TokenFactory {
         let zero_hash = BytesN::from_array(env, &[0u8; 32]);
         if vault.milestone_hash != zero_hash {
             if !vault.milestone_verified {
-                events::emit_operation_failed(env, vault_id, Error::MilestoneUnauthorized, vault.total_amount, "milestone_not_verified");
+                events::emit_operation_failed(
+                    env,
+                    vault_id,
+                    Error::MilestoneUnauthorized,
+                    vault.total_amount,
+                    "milestone_not_verified",
+                );
                 return Err(Error::MilestoneUnauthorized);
             }
         }
@@ -3129,19 +3875,37 @@ impl TokenFactory {
         // Time-based unlock check
         let current_time = env.ledger().timestamp();
         if vault.unlock_time > 0 && current_time < vault.unlock_time {
-            events::emit_operation_failed(env, vault_id, Error::InvalidParameters, vault.total_amount, "cliff_not_reached");
+            events::emit_operation_failed(
+                env,
+                vault_id,
+                Error::InvalidParameters,
+                vault.total_amount,
+                "cliff_not_reached",
+            );
             return Err(Error::InvalidParameters);
         }
 
         let claimable = match vault.total_amount.checked_sub(vault.claimed_amount) {
             Some(v) => v,
             None => {
-                events::emit_operation_failed(env, vault_id, Error::ArithmeticError, vault.total_amount, "claimable_underflow");
+                events::emit_operation_failed(
+                    env,
+                    vault_id,
+                    Error::ArithmeticError,
+                    vault.total_amount,
+                    "claimable_underflow",
+                );
                 return Err(Error::ArithmeticError);
             }
         };
         if claimable <= 0 {
-            events::emit_operation_failed(env, vault_id, Error::NothingToClaim, claimable, "nothing_to_claim");
+            events::emit_operation_failed(
+                env,
+                vault_id,
+                Error::NothingToClaim,
+                claimable,
+                "nothing_to_claim",
+            );
             return Err(Error::NothingToClaim);
         }
 
@@ -3181,39 +3945,75 @@ impl TokenFactory {
         actor.require_auth();
 
         if storage::is_paused(&env) {
-            events::emit_operation_failed(&env, vault_id, Error::ContractPaused, 0, "contract_paused");
+            events::emit_operation_failed(
+                &env,
+                vault_id,
+                Error::ContractPaused,
+                0,
+                "contract_paused",
+            );
             return Err(Error::ContractPaused);
         }
 
         let mut vault = match storage::get_vault(&env, vault_id) {
             Some(v) => v,
             None => {
-                events::emit_operation_failed(&env, vault_id, Error::TokenNotFound, 0, "vault_not_found");
+                events::emit_operation_failed(
+                    &env,
+                    vault_id,
+                    Error::TokenNotFound,
+                    0,
+                    "vault_not_found",
+                );
                 return Err(Error::TokenNotFound);
             }
         };
         let admin = storage::get_admin(&env).ok_or(Error::MissingAdmin)?;
         if actor != vault.creator && actor != admin {
-            events::emit_operation_failed(&env, vault_id, Error::Unauthorized, vault.total_amount, "not_creator_or_admin");
+            events::emit_operation_failed(
+                &env,
+                vault_id,
+                Error::Unauthorized,
+                vault.total_amount,
+                "not_creator_or_admin",
+            );
             return Err(Error::Unauthorized);
         }
 
         if vault.status != VaultStatus::Active {
-            events::emit_operation_failed(&env, vault_id, Error::InvalidParameters, vault.total_amount, "vault_not_active");
+            events::emit_operation_failed(
+                &env,
+                vault_id,
+                Error::InvalidParameters,
+                vault.total_amount,
+                "vault_not_active",
+            );
             return Err(Error::InvalidParameters);
         }
 
         let remaining_amount = match vault.total_amount.checked_sub(vault.claimed_amount) {
             Some(v) => v.max(0),
             None => {
-                events::emit_operation_failed(&env, vault_id, Error::ArithmeticError, vault.total_amount, "remaining_amount_underflow");
+                events::emit_operation_failed(
+                    &env,
+                    vault_id,
+                    Error::ArithmeticError,
+                    vault.total_amount,
+                    "remaining_amount_underflow",
+                );
                 return Err(Error::ArithmeticError);
             }
         };
 
         vault.status = VaultStatus::Cancelled;
         if let Err(e) = storage::set_vault(&env, &vault) {
-            events::emit_operation_failed(&env, vault_id, e, remaining_amount, "vault_persist_failed");
+            events::emit_operation_failed(
+                &env,
+                vault_id,
+                e,
+                remaining_amount,
+                "vault_persist_failed",
+            );
             return Err(e);
         }
         events::emit_vault_cancelled(&env, vault_id, &actor, remaining_amount);
@@ -3276,7 +4076,13 @@ impl TokenFactory {
     /// Claim the currently-vested (and unclaimed) balance of a stream.
     pub fn claim_stream(env: Env, recipient: Address, stream_id: u64) -> Result<i128, Error> {
         if storage::is_paused(&env) {
-            events::emit_operation_failed(&env, stream_id, Error::ContractPaused, 0, "contract_paused");
+            events::emit_operation_failed(
+                &env,
+                stream_id,
+                Error::ContractPaused,
+                0,
+                "contract_paused",
+            );
             return Err(Error::ContractPaused);
         }
 
@@ -3299,7 +4105,8 @@ impl TokenFactory {
         // external token transfer happens after (CEI pattern), matching
         // `claim_vault_inner`.
         let stream = storage::get_stream(&env, stream_id).ok_or(Error::StreamNotFound)?;
-        let token_info = storage::get_token_info(&env, stream.token_index).ok_or(Error::TokenNotFound)?;
+        let token_info =
+            storage::get_token_info(&env, stream.token_index).ok_or(Error::TokenNotFound)?;
         let token_client = soroban_sdk::token::Client::new(&env, &token_info.address);
         token_client.transfer(&env.current_contract_address(), &recipient, &claimed);
 
@@ -3310,7 +4117,13 @@ impl TokenFactory {
     /// recipient and returning the unvested remainder to the creator.
     pub fn cancel_stream(env: Env, actor: Address, stream_id: u64) -> Result<(), Error> {
         if storage::is_paused(&env) {
-            events::emit_operation_failed(&env, stream_id, Error::ContractPaused, 0, "contract_paused");
+            events::emit_operation_failed(
+                &env,
+                stream_id,
+                Error::ContractPaused,
+                0,
+                "contract_paused",
+            );
             return Err(Error::ContractPaused);
         }
 
@@ -3330,7 +4143,8 @@ impl TokenFactory {
         };
 
         let stream = storage::get_stream(&env, stream_id).ok_or(Error::StreamNotFound)?;
-        let token_info = storage::get_token_info(&env, stream.token_index).ok_or(Error::TokenNotFound)?;
+        let token_info =
+            storage::get_token_info(&env, stream.token_index).ok_or(Error::TokenNotFound)?;
         let token_client = soroban_sdk::token::Client::new(&env, &token_info.address);
         let contract_address = env.current_contract_address();
         if vested_unclaimed > 0 {
@@ -3442,8 +4256,7 @@ impl TokenFactory {
         caller: Address,
         recurring_stream_id: u64,
     ) -> Result<u64, Error> {
-        let result =
-            recurring_stream::trigger_recurring_period(&env, &caller, recurring_stream_id);
+        let result = recurring_stream::trigger_recurring_period(&env, &caller, recurring_stream_id);
         if let Err(e) = &result {
             events::emit_operation_failed(
                 &env,
@@ -3477,8 +4290,12 @@ impl TokenFactory {
     }
 
     /// Get a recurring stream by id.
-    pub fn get_recurring_stream(env: Env, recurring_stream_id: u64) -> Result<RecurringStream, Error> {
-        storage::get_recurring_stream(&env, recurring_stream_id).ok_or(Error::RecurringStreamNotFound)
+    pub fn get_recurring_stream(
+        env: Env,
+        recurring_stream_id: u64,
+    ) -> Result<RecurringStream, Error> {
+        storage::get_recurring_stream(&env, recurring_stream_id)
+            .ok_or(Error::RecurringStreamNotFound)
     }
 
     /// Configure the per-epoch vault withdrawal circuit breaker limit (admin only, #1362).
@@ -3541,20 +4358,38 @@ impl TokenFactory {
         verifier.require_auth();
 
         if storage::is_paused(&env) {
-            events::emit_operation_failed(&env, vault_id, Error::ContractPaused, 0, "contract_paused");
+            events::emit_operation_failed(
+                &env,
+                vault_id,
+                Error::ContractPaused,
+                0,
+                "contract_paused",
+            );
             return Err(Error::ContractPaused);
         }
 
         let mut vault = match storage::get_vault(&env, vault_id) {
             Some(v) => v,
             None => {
-                events::emit_operation_failed(&env, vault_id, Error::TokenNotFound, 0, "vault_not_found");
+                events::emit_operation_failed(
+                    &env,
+                    vault_id,
+                    Error::TokenNotFound,
+                    0,
+                    "vault_not_found",
+                );
                 return Err(Error::TokenNotFound);
             }
         };
 
         if vault.status != VaultStatus::Active {
-            events::emit_operation_failed(&env, vault_id, Error::InvalidParameters, vault.total_amount, "vault_not_active");
+            events::emit_operation_failed(
+                &env,
+                vault_id,
+                Error::InvalidParameters,
+                vault.total_amount,
+                "vault_not_active",
+            );
             return Err(Error::InvalidParameters);
         }
 
@@ -3562,19 +4397,37 @@ impl TokenFactory {
         match &vault.verifier {
             Some(v) if *v == verifier => {}
             _ => {
-                events::emit_operation_failed(&env, vault_id, Error::MilestoneUnauthorized, vault.total_amount, "not_designated_verifier");
+                events::emit_operation_failed(
+                    &env,
+                    vault_id,
+                    Error::MilestoneUnauthorized,
+                    vault.total_amount,
+                    "not_designated_verifier",
+                );
                 return Err(Error::MilestoneUnauthorized);
             }
         }
 
         if vault.milestone_verified {
-            events::emit_operation_failed(&env, vault_id, Error::MilestoneAlreadyVerified, vault.total_amount, "milestone_already_verified");
+            events::emit_operation_failed(
+                &env,
+                vault_id,
+                Error::MilestoneAlreadyVerified,
+                vault.total_amount,
+                "milestone_already_verified",
+            );
             return Err(Error::MilestoneAlreadyVerified);
         }
 
         vault.milestone_verified = true;
         if let Err(e) = storage::set_vault(&env, &vault) {
-            events::emit_operation_failed(&env, vault_id, e, vault.total_amount, "vault_persist_failed");
+            events::emit_operation_failed(
+                &env,
+                vault_id,
+                e,
+                vault.total_amount,
+                "vault_persist_failed",
+            );
             return Err(e);
         }
 
@@ -3601,30 +4454,60 @@ impl TokenFactory {
         proposer.require_auth();
 
         if storage::is_paused(&env) {
-            events::emit_operation_failed(&env, vault_id, Error::ContractPaused, 0, "contract_paused");
+            events::emit_operation_failed(
+                &env,
+                vault_id,
+                Error::ContractPaused,
+                0,
+                "contract_paused",
+            );
             return Err(Error::ContractPaused);
         }
 
         let vault = match storage::get_vault(&env, vault_id) {
             Some(v) => v,
             None => {
-                events::emit_operation_failed(&env, vault_id, Error::TokenNotFound, 0, "vault_not_found");
+                events::emit_operation_failed(
+                    &env,
+                    vault_id,
+                    Error::TokenNotFound,
+                    0,
+                    "vault_not_found",
+                );
                 return Err(Error::TokenNotFound);
             }
         };
 
         if vault.status != VaultStatus::Active {
-            events::emit_operation_failed(&env, vault_id, Error::InvalidParameters, vault.total_amount, "vault_not_active");
+            events::emit_operation_failed(
+                &env,
+                vault_id,
+                Error::InvalidParameters,
+                vault.total_amount,
+                "vault_not_active",
+            );
             return Err(Error::InvalidParameters);
         }
 
         if proposer != vault.owner && proposer != vault.creator {
-            events::emit_operation_failed(&env, vault_id, Error::Unauthorized, vault.total_amount, "not_owner_or_creator");
+            events::emit_operation_failed(
+                &env,
+                vault_id,
+                Error::Unauthorized,
+                vault.total_amount,
+                "not_owner_or_creator",
+            );
             return Err(Error::Unauthorized);
         }
 
         if storage::get_pending_vault_owner_change(&env, vault_id).is_some() {
-            events::emit_operation_failed(&env, vault_id, Error::VaultOwnerChangePending, vault.total_amount, "owner_change_already_pending");
+            events::emit_operation_failed(
+                &env,
+                vault_id,
+                Error::VaultOwnerChangePending,
+                vault.total_amount,
+                "owner_change_already_pending",
+            );
             return Err(Error::VaultOwnerChangePending);
         }
 
@@ -3662,27 +4545,51 @@ impl TokenFactory {
         approver.require_auth();
 
         if storage::is_paused(&env) {
-            events::emit_operation_failed(&env, vault_id, Error::ContractPaused, 0, "contract_paused");
+            events::emit_operation_failed(
+                &env,
+                vault_id,
+                Error::ContractPaused,
+                0,
+                "contract_paused",
+            );
             return Err(Error::ContractPaused);
         }
 
         let mut vault = match storage::get_vault(&env, vault_id) {
             Some(v) => v,
             None => {
-                events::emit_operation_failed(&env, vault_id, Error::TokenNotFound, 0, "vault_not_found");
+                events::emit_operation_failed(
+                    &env,
+                    vault_id,
+                    Error::TokenNotFound,
+                    0,
+                    "vault_not_found",
+                );
                 return Err(Error::TokenNotFound);
             }
         };
 
         if vault.status != VaultStatus::Active {
-            events::emit_operation_failed(&env, vault_id, Error::InvalidParameters, vault.total_amount, "vault_not_active");
+            events::emit_operation_failed(
+                &env,
+                vault_id,
+                Error::InvalidParameters,
+                vault.total_amount,
+                "vault_not_active",
+            );
             return Err(Error::InvalidParameters);
         }
 
         let mut change = match storage::get_pending_vault_owner_change(&env, vault_id) {
             Some(c) => c,
             None => {
-                events::emit_operation_failed(&env, vault_id, Error::VaultOwnerChangeNotFound, vault.total_amount, "no_pending_owner_change");
+                events::emit_operation_failed(
+                    &env,
+                    vault_id,
+                    Error::VaultOwnerChangeNotFound,
+                    vault.total_amount,
+                    "no_pending_owner_change",
+                );
                 return Err(Error::VaultOwnerChangeNotFound);
             }
         };
@@ -3691,16 +4598,34 @@ impl TokenFactory {
         let is_creator = approver == vault.creator;
 
         if !is_owner && !is_creator {
-            events::emit_operation_failed(&env, vault_id, Error::Unauthorized, vault.total_amount, "not_owner_or_creator");
+            events::emit_operation_failed(
+                &env,
+                vault_id,
+                Error::Unauthorized,
+                vault.total_amount,
+                "not_owner_or_creator",
+            );
             return Err(Error::Unauthorized);
         }
 
         if is_owner && change.owner_approved {
-            events::emit_operation_failed(&env, vault_id, Error::VaultOwnerChangeAlreadyApproved, vault.total_amount, "owner_already_approved");
+            events::emit_operation_failed(
+                &env,
+                vault_id,
+                Error::VaultOwnerChangeAlreadyApproved,
+                vault.total_amount,
+                "owner_already_approved",
+            );
             return Err(Error::VaultOwnerChangeAlreadyApproved);
         }
         if is_creator && change.creator_approved {
-            events::emit_operation_failed(&env, vault_id, Error::VaultOwnerChangeAlreadyApproved, vault.total_amount, "creator_already_approved");
+            events::emit_operation_failed(
+                &env,
+                vault_id,
+                Error::VaultOwnerChangeAlreadyApproved,
+                vault.total_amount,
+                "creator_already_approved",
+            );
             return Err(Error::VaultOwnerChangeAlreadyApproved);
         }
 
@@ -3718,7 +4643,13 @@ impl TokenFactory {
             let old_owner = vault.owner.clone();
             vault.owner = change.new_owner.clone();
             if let Err(e) = storage::set_vault(&env, &vault) {
-                events::emit_operation_failed(&env, vault_id, e, vault.total_amount, "vault_persist_failed");
+                events::emit_operation_failed(
+                    &env,
+                    vault_id,
+                    e,
+                    vault.total_amount,
+                    "vault_persist_failed",
+                );
                 return Err(e);
             }
             storage::remove_pending_vault_owner_change(&env, vault_id);
@@ -4080,6 +5011,27 @@ impl TokenFactory {
         compliance_reporting::get_jurisdiction_rules(&env, &jurisdiction)
     }
 
+    /// Assign the compliance jurisdiction that `mint`/`burn`/`admin_burn`
+    /// enforce rules against for `token_address` (admin only).
+    ///
+    /// # Errors
+    /// * `Error::Unauthorized`  – Caller is not the admin.
+    /// * `Error::TokenNotFound` – `token_address` is not a registered token.
+    pub fn set_token_jurisdiction(
+        env: Env,
+        admin: Address,
+        token_address: Address,
+        jurisdiction: soroban_sdk::String,
+    ) -> Result<(), Error> {
+        compliance_reporting::set_token_jurisdiction(&env, &admin, token_address, jurisdiction)
+    }
+
+    /// Return the compliance jurisdiction currently assigned to `token_address`
+    /// (the default jurisdiction if none has been explicitly assigned).
+    pub fn get_token_jurisdiction(env: Env, token_address: Address) -> soroban_sdk::String {
+        compliance_reporting::get_token_jurisdiction(&env, &token_address)
+    }
+
     // ═══════════════════════════════════════════════════════
     //  Multi-Signature Admin Operations
     // ═══════════════════════════════════════════════════════
@@ -4169,8 +5121,7 @@ impl TokenFactory {
     ) -> Result<u64, Error> {
         proposer.require_auth();
 
-        let config = storage::get_multisig_config(&env)
-            .ok_or(Error::MultiSigNotConfigured)?;
+        let config = storage::get_multisig_config(&env).ok_or(Error::MultiSigNotConfigured)?;
 
         // Verify proposer is a signer
         if !config.signers.contains(&proposer) {
@@ -4225,8 +5176,7 @@ impl TokenFactory {
     ) -> Result<(), Error> {
         approver.require_auth();
 
-        let config = storage::get_multisig_config(&env)
-            .ok_or(Error::MultiSigNotConfigured)?;
+        let config = storage::get_multisig_config(&env).ok_or(Error::MultiSigNotConfigured)?;
 
         if !config.signers.contains(&approver) {
             return Err(Error::NotASigner);
@@ -4283,8 +5233,7 @@ impl TokenFactory {
     ) -> Result<(), Error> {
         executor.require_auth();
 
-        let config = storage::get_multisig_config(&env)
-            .ok_or(Error::MultiSigNotConfigured)?;
+        let config = storage::get_multisig_config(&env).ok_or(Error::MultiSigNotConfigured)?;
 
         if !config.signers.contains(&executor) {
             return Err(Error::NotASigner);
@@ -4399,7 +5348,10 @@ impl TokenFactory {
                 let base_fee = i128::from_le_bytes(base_buf);
 
                 let mut meta_buf = [0u8; 16];
-                proposal.payload.slice(16..32).copy_into_slice(&mut meta_buf);
+                proposal
+                    .payload
+                    .slice(16..32)
+                    .copy_into_slice(&mut meta_buf);
                 let metadata_fee = i128::from_le_bytes(meta_buf);
 
                 if base_fee < 0 || metadata_fee < 0 {
@@ -4474,7 +5426,108 @@ impl TokenFactory {
     pub fn pending_rewards(env: Env, caller: Address, pool_id: u64) -> Result<i128, Error> {
         staking::pending_rewards(&env, caller, pool_id)
     }
+}
 
+#[cfg(test)]
+mod ttl_quote_allowlist_test {
+    use crate::{types::TokenCreationOptions, TokenFactory, TokenFactoryClient};
+    use soroban_sdk::{Address, Env};
+
+    fn setup() -> (Env, Address, Address, Address, TokenFactoryClient<'static>) {
+        let env = Env::default();
+        env.mock_all_auths();
+        let admin = Address::generate(&env);
+        let treasury = Address::generate(&env);
+        let creator = Address::generate(&env);
+        let contract_id = env.register_contract(None, TokenFactory);
+        let client = TokenFactoryClient::new(&env, &contract_id);
+        client.initialize(&admin, &treasury, &100, &50);
+        (env, admin, treasury, creator, client)
+    }
+
+    fn default_options() -> TokenCreationOptions {
+        TokenCreationOptions {
+            metadata_uri: None,
+            allowlist_mode: false,
+        }
+    }
+
+    // ── #2242 TTL bump ───────────────────────────────────────────────────
+
+    #[test]
+    fn test_bump_ttl_requires_admin() {
+        let (_env, _admin, _treasury, creator, client) = setup();
+        let result = client.bump_ttl(&creator, &0, &0, &None);
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_bump_ttl_factory_config_succeeds() {
+        let (_env, admin, _treasury, _creator, client) = setup();
+        assert!(client.bump_ttl(&admin, &0, &0, &None).is_ok());
+    }
+
+    #[test]
+    fn test_bump_ttl_unknown_kind_rejected() {
+        let (_env, admin, _treasury, _creator, client) = setup();
+        assert!(client.bump_ttl(&admin, &99, &0, &None).is_err());
+    }
+
+    // ── #2244 Fee quote ──────────────────────────────────────────────────
+
+    #[test]
+    fn test_quote_matches_base_fee_without_metadata() {
+        let (_env, _admin, _treasury, _creator, client) = setup();
+        let quote = client.quote_token_creation_fee(&default_options());
+        assert_eq!(quote, client.get_base_fee());
+    }
+
+    #[test]
+    fn test_quote_includes_metadata_fee() {
+        let (env, _admin, _treasury, _creator, client) = setup();
+        let mut options = default_options();
+        options.metadata_uri = Some(soroban_sdk::String::from_str(&env, "ipfs://cid"));
+        let quote = client.quote_token_creation_fee(&options);
+        assert_eq!(quote, client.get_base_fee() + client.get_metadata_fee());
+    }
+
+    #[test]
+    fn test_quote_is_read_only() {
+        let (_env, _admin, _treasury, _creator, client) = setup();
+        let before = client.get_state();
+        let _ = client.quote_token_creation_fee(&default_options());
+        let after = client.get_state();
+        assert_eq!(before.base_fee, after.base_fee);
+        assert_eq!(before.metadata_fee, after.metadata_fee);
+    }
+
+    // ── #2245 Allowlist mode ─────────────────────────────────────────────
+
+    #[test]
+    fn test_allowlist_mode_defaults_off() {
+        let (_env, _admin, _treasury, _creator, client) = setup();
+        let token = Address::generate(&_env);
+        assert!(!client.is_allowlist_mode(&token));
+    }
+
+    #[test]
+    fn test_add_to_allowlist_requires_creator() {
+        let (env, _admin, _treasury, _creator, client) = setup();
+        let token = Address::generate(&env);
+        let stranger = Address::generate(&env);
+        let account = Address::generate(&env);
+        assert!(client
+            .add_to_allowlist(&token, &stranger, &account)
+            .is_err());
+    }
+
+    #[test]
+    fn test_allowlist_check_noop_when_disabled() {
+        let (env, _admin, _treasury, _creator, client) = setup();
+        let token = Address::generate(&env);
+        let to = Address::generate(&env);
+        assert!(client.check_allowlist(&token, &None, &to).is_err());
+    }
 }
 
 // Temporarily disabled - requires create_token implementation
@@ -4509,7 +5562,6 @@ mod fee_collection_test;
 
 #[cfg(test)]
 // mod burn_property_test;
-
 #[cfg(test)]
 // mod supply_conservation_test;
 // #[cfg(test)]
@@ -4544,7 +5596,6 @@ mod fee_collection_test;
 // Temporarily disabled - has compilation errors
 // #[cfg(test)]
 // mod fuzz_test;
-
 #[cfg(all(test, feature = "legacy-tests"))]
 const _ISOLATED_DISABLED_token_pause_test: () = ();
 #[cfg(all(test, feature = "legacy-tests"))]
@@ -4553,7 +5604,6 @@ const _ISOLATED_DISABLED_rbac_test: () = ();
 // mod token_stats_test;
 
 // mod integration_test;
-
 #[cfg(all(test, feature = "legacy-tests"))]
 mod gas_benchmark_comprehensive;
 #[cfg(all(test, feature = "legacy-tests"))]
@@ -4561,13 +5611,11 @@ const _ISOLATED_DISABLED_gas_regression_test: () = ();
 #[cfg(test)]
 mod gas_benchmark_proposal_queue;
 #[cfg(test)]
-// mod gas_compute_thresholds;
-
+mod gas_compute_thresholds;
 #[cfg(all(test, feature = "legacy-tests"))]
 const _ISOLATED_DISABLED_bench_test: () = ();
 #[cfg(test)]
 // mod pagination_integration_test;
-
 #[cfg(all(test, feature = "legacy-tests"))]
 const _ISOLATED_DISABLED_treasury_integration_test: () = ();
 // #[cfg(test)]
@@ -4590,20 +5638,17 @@ const _ISOLATED_DISABLED_event_replay_test: () = ();
 #[cfg(all(test, feature = "legacy-tests"))]
 const _ISOLATED_DISABLED_batch_token_creation_test: () = ();
 #[cfg(test)]
-// mod campaign_stateful_fuzz_test;
-
-#[cfg(all(test, feature = "legacy-tests"))]
-const _ISOLATED_DISABLED_accounting_property_test: () = ();
+mod campaign_stateful_fuzz_test;
+#[cfg(test)]
+mod accounting_property_test;
 #[cfg(all(test, feature = "legacy-tests"))]
 const _ISOLATED_DISABLED_stream_status_transition_property_test: () = ();
 #[cfg(all(test, feature = "legacy-tests"))]
 const _ISOLATED_DISABLED_stream_lifecycle_integration_test: () = ();
 #[cfg(test)]
 // mod vault_claim_property_test;
-
 #[cfg(test)]
 // mod vault_unlock_time_property_test;
-
 #[cfg(all(test, feature = "legacy-tests"))]
 const _ISOLATED_DISABLED_vault_cancellation_test: () = ();
 #[cfg(all(test, feature = "legacy-tests"))]
@@ -4736,5 +5781,40 @@ mod verifier_injection_test {
         let claimed = client.claim_vault(&owner, &vault_id, &None);
         assert_eq!(claimed, 500_000i128);
     }
-}
 
+    // ─── [ISSUE #1909] TokenFactory::initialize authorization regression tests ──
+
+    #[test]
+    #[should_panic]
+    fn test_initialize_requires_admin_authorization() {
+        let env = Env::default();
+        // Do NOT mock all auths — this test verifies that initialize checks auth
+        let admin = Address::generate(&env);
+        let treasury = Address::generate(&env);
+
+        let contract_id = env.register_contract(None, TokenFactory);
+        let client = TokenFactoryClient::new(&env, &contract_id);
+
+        // This should fail because admin.require_auth() is called but admin hasn't authorized
+        client.initialize(&admin, &treasury, &100, &50);
+    }
+
+    #[test]
+    fn test_initialize_succeeds_with_admin_authorization() {
+        let env = Env::default();
+        env.mock_all_auths();
+
+        let admin = Address::generate(&env);
+        let treasury = Address::generate(&env);
+
+        let contract_id = env.register_contract(None, TokenFactory);
+        let client = TokenFactoryClient::new(&env, &contract_id);
+
+        // This should succeed because env.mock_all_auths() authorizes all calls
+        client.initialize(&admin, &treasury, &100, &50);
+
+        // Verify initialization succeeded by checking that we can call admin-only functions
+        let result = client.set_milestone_verifier(&admin);
+        assert!(result.is_ok());
+    }
+}

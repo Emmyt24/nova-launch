@@ -10,53 +10,155 @@ import {
 } from "../types/webhook";
 import webhookService from "./webhookService";
 import webhookDeadLetterService from "./webhookDeadLetterService";
-import { IntegrationMetrics } from "../monitoring/metrics/prometheus-config";
 import {
+  IntegrationMetrics,
   webhookDeliveryLatency,
   MetricsCollector,
 } from "../lib/metrics";
 import { CircuitBreaker } from "../lib/circuitBreaker";
 import { WorkerPool } from "../lib/WorkerPool";
+import { getRequestId } from "../lib/async-context";
+import logger from "../lib/logger";
 import {
   createRedisClient,
   incrementSlidingWindow,
 } from "../middleware/rateLimiter";
+import { applyPayloadSizeLimit, getMaxPayloadBytes } from "./webhookPayloadLimit";
+import { resolveCustomHeaders } from "./webhookCustomHeaders";
 import tenantWebhookRateLimiter, {
   TenantWebhookRateLimiter,
 } from "./tenantWebhookRateLimiter";
 
 const gzipAsync = promisify(gzip);
 
-const TIMEOUT_MS = parseInt(process.env.WEBHOOK_TIMEOUT_MS || "5000");
-const MAX_RETRIES = parseInt(process.env.WEBHOOK_MAX_RETRIES || "3");
-const RETRY_DELAY_MS = parseInt(process.env.WEBHOOK_RETRY_DELAY_MS || "1000");
+/**
+ * Read a positive integer from an environment variable.
+ *
+ * Parses with an explicit radix of 10 and validates the result. If the raw
+ * value is missing, non-numeric, non-finite, or not strictly positive, the
+ * provided default is returned and a warning is logged. The warning names the
+ * variable but never echoes its raw value, so misconfigured secrets or
+ * unexpected input are not leaked into logs.
+ */
+function envInt(name: string, defaultValue: number): number {
+  const raw = process.env[name];
+  if (raw === undefined || raw.trim() === "") {
+    return defaultValue;
+  }
+  const parsed = Number.parseInt(raw, 10);
+  if (!Number.isFinite(parsed) || parsed <= 0) {
+    console.warn(
+      JSON.stringify({
+        event: "webhook.config.invalid",
+        variable: name,
+        fallback: defaultValue,
+        message: "Invalid numeric value; using default",
+      })
+    );
+    return defaultValue;
+  }
+  return parsed;
+}
+
+// Delivery tunables. Each falls back to its default (with a warning) when the
+// env var is missing or not a positive integer, so a typo cannot silently
+// disable timeouts or retries (e.g. by producing NaN).
+const TIMEOUT_MS = envInt("WEBHOOK_TIMEOUT_MS", 5000);
+const MAX_RETRIES = envInt("WEBHOOK_MAX_RETRIES", 3);
+const RETRY_DELAY_MS = envInt("WEBHOOK_RETRY_DELAY_MS", 1000);
 
 // Bounded concurrency for the delivery worker pool. Workers fan out up to
 // this many deliveries at once; everything beyond that waits in the pool's
 // internal queue, which is what provides back-pressure under high
 // subscription counts instead of unbounded `Promise.allSettled` fan-out.
-const WORKER_CONCURRENCY = parseInt(process.env.WEBHOOK_WORKER_CONCURRENCY || "10");
+const DEFAULT_WORKER_CONCURRENCY = "10";
+
+/**
+ * Parse WEBHOOK_WORKER_CONCURRENCY, failing fast with an error that names the
+ * misconfigured env var rather than letting WorkerPool throw a generic
+ * "concurrency must be >= 1" error during module load.
+ */
+export function parseWorkerConcurrency(
+  raw: string | undefined = process.env.WEBHOOK_WORKER_CONCURRENCY
+): number {
+  const value = (raw || DEFAULT_WORKER_CONCURRENCY).trim();
+  const parsed = Number.parseInt(value, 10);
+  if (!/^\d+$/.test(value) || !Number.isFinite(parsed) || parsed < 1) {
+    throw new Error(
+      `WEBHOOK_WORKER_CONCURRENCY must be a positive integer (got "${raw}")`
+    );
+  }
+  return parsed;
+}
 
 // Per-tenant delivery rate limit, enforced inside each pool worker (not as
-// HTTP middleware, since this code path is not a request handler).
-const TENANT_RATE_LIMIT_WINDOW_MS = parseInt(
-  process.env.WEBHOOK_TENANT_RATE_LIMIT_WINDOW_MS || "60000"
+// HTTP middleware, since this code path is not a request handler). Both values
+// fall back to their defaults (with a warning) when misconfigured.
+const TENANT_RATE_LIMIT_WINDOW_MS = envInt(
+  "WEBHOOK_TENANT_RATE_LIMIT_WINDOW_MS",
+  60000
 );
-const TENANT_RATE_LIMIT_MAX = parseInt(
-  process.env.WEBHOOK_TENANT_RATE_LIMIT_MAX || "60"
-);
+const TENANT_RATE_LIMIT_MAX = envInt("WEBHOOK_TENANT_RATE_LIMIT_MAX", 60);
 
 interface DeliveryTask {
   subscription: WebhookSubscription;
   event: WebhookEventType;
   data: WebhookEventData;
   correlationId: string;
+  /** Captured at trigger time — the worker may run outside the request's async context (#2186). */
+  requestId?: string;
+}
+
+/**
+ * Header names the delivery pipeline owns (signature metadata, correlation
+ * and tracing IDs, and the body/encoding headers). Custom headers may never
+ * set these, whatever casing they were stored with.
+ */
+const PIPELINE_OWNED_HEADERS = new Set([
+  "x-webhook-signature",
+  "x-webhook-event",
+  "x-webhook-truncated",
+  "x-correlation-id",
+  "x-request-id",
+  "x-tx-hash",
+  "content-type",
+  "content-encoding",
+  "user-agent",
+]);
+
+/**
+ * Remove any custom header that would collide with a pipeline-owned header
+ * (case-insensitively). Defense in depth: stored rows are validated on write
+ * and filtered by `resolveCustomHeaders`, but the delivery path must not
+ * depend on that alone for signature integrity.
+ */
+export function stripPipelineOwnedHeaders(
+  customHeaders: Record<string, string>
+): Record<string, string> {
+  const safe: Record<string, string> = {};
+  for (const [name, value] of Object.entries(customHeaders)) {
+    const lower = name.toLowerCase();
+    if (PIPELINE_OWNED_HEADERS.has(lower) || lower.startsWith("x-webhook-")) {
+      continue;
+    }
+    safe[name] = value;
+  }
+  return safe;
+}
+
+export interface WebhookDeliveryResult {
+  success: boolean;
+  statusCode: number | null;
+  attempts: number;
+  error: string | null;
 }
 
 export class WebhookDeliveryService {
   private circuitBreaker: CircuitBreaker;
   // Read at construction time so tests can override via process.env before new WebhookDeliveryService()
   private readonly compressionThresholdBytes: number;
+  // Read at construction time for the same reason as compressionThresholdBytes.
+  private readonly maxPayloadBytes: number;
   private readonly pool: WorkerPool<DeliveryTask>;
   // Lazily created so environments/tests without Redis never pay the
   // connection cost unless a delivery actually needs rate-limit checking.
@@ -65,24 +167,32 @@ export class WebhookDeliveryService {
 
   constructor(rateLimiter: TenantWebhookRateLimiter = tenantWebhookRateLimiter) {
     this.rateLimiter = rateLimiter;
+    // Circuit-breaker thresholds fall back to their defaults (with a warning)
+    // when the env vars are missing or not positive integers.
     this.circuitBreaker = new CircuitBreaker({
-      failureThreshold: parseInt(process.env.WEBHOOK_CIRCUIT_BREAKER_FAILURE_THRESHOLD || "5"),
-      successThreshold: parseInt(process.env.WEBHOOK_CIRCUIT_BREAKER_SUCCESS_THRESHOLD || "2"),
-      timeoutMs: parseInt(process.env.WEBHOOK_CIRCUIT_BREAKER_TIMEOUT_MS || "60000"),
+      failureThreshold: envInt("WEBHOOK_CIRCUIT_BREAKER_FAILURE_THRESHOLD", 5),
+      successThreshold: envInt("WEBHOOK_CIRCUIT_BREAKER_SUCCESS_THRESHOLD", 2),
+      timeoutMs: envInt("WEBHOOK_CIRCUIT_BREAKER_TIMEOUT_MS", 60000),
     });
-    // Payloads larger than this threshold (bytes) are gzip-compressed on delivery.
-    this.compressionThresholdBytes = parseInt(
-      process.env.WEBHOOK_COMPRESSION_THRESHOLD_BYTES || "1024"
+    // Payloads larger than this threshold (bytes) are gzip-compressed on
+    // delivery. Falls back to 1024 (with a warning) when misconfigured.
+    this.compressionThresholdBytes = envInt(
+      "WEBHOOK_COMPRESSION_THRESHOLD_BYTES",
+      1024
     );
+    // Payloads larger than this (bytes) are truncated before delivery.
+    this.maxPayloadBytes = getMaxPayloadBytes();
     this.pool = new WorkerPool<DeliveryTask>({
-      concurrency: WORKER_CONCURRENCY,
-      worker: (task) =>
-        this.deliverWebhook(
+      concurrency: parseWorkerConcurrency(),
+      worker: async (task) => {
+        await this.deliverWebhook(
           task.subscription,
           task.event,
           task.data,
-          task.correlationId
-        ),
+          task.correlationId,
+          task.requestId
+        );
+      },
     });
   }
 
@@ -101,20 +211,38 @@ export class WebhookDeliveryService {
     );
 
     const cid = correlationId || `whk_${Date.now().toString(36)}`;
-    console.log(
-      JSON.stringify({ event: 'webhook.trigger', correlationId: cid, webhookEvent: event, subscriptionCount: subscriptions.length })
-    );
+    const requestId = getRequestId();
+    logger.info('webhook.trigger', {
+      correlationId: cid,
+      ...(requestId && { requestId }),
+      webhookEvent: event,
+      subscriptionCount: subscriptions.length,
+    });
 
     // Deliver through the bounded worker pool. Concurrency is capped by
     // WEBHOOK_WORKER_CONCURRENCY; once every worker slot is busy, additional
     // enqueue() calls wait their turn rather than starting immediately —
     // this is the back-pressure mechanism for high subscription counts.
     this.reportPoolMetrics();
-    await Promise.allSettled(
+    const results = await Promise.allSettled(
       subscriptions.map((subscription) =>
-        this.pool.enqueue({ subscription, event, data, correlationId: cid })
+        this.pool.enqueue({ subscription, event, data, correlationId: cid, requestId })
       )
     );
+    // A rejected task means its terminal failure could not be recorded
+    // (e.g. dead-letter write failed). Surface it to operators; the job is
+    // never silently acknowledged.
+    results.forEach((result, index) => {
+      if (result.status === "rejected") {
+        const reason = result.reason;
+        logger.error('webhook.dispatch.unrecorded_failure', {
+          correlationId: cid,
+          subscriptionId: subscriptions[index].id,
+          webhookEvent: event,
+          error: reason instanceof Error ? reason.message : String(reason),
+        });
+      }
+    });
     this.reportPoolMetrics();
   }
 
@@ -166,16 +294,81 @@ export class WebhookDeliveryService {
   }
 
   /**
-   * Deliver webhook to a single subscription with circuit breaker and retry logic
+   * Deliver webhook to a single subscription with circuit breaker and retry logic.
+   *
+   * ## Two-tier rate limiting design
+   *
+   * Every delivery passes through **two independent rate limiters applied in
+   * sequence**. Understanding both is essential when tuning the related env
+   * vars, especially in multi-instance deployments.
+   *
+   * ### Tier 1 — Redis sliding-window limiter (`isWithinTenantRateLimit`)
+   *
+   * - **What it protects against:** Bursty per-tenant delivery volume at the
+   *   infrastructure level across the entire fleet. The window tracks how many
+   *   deliveries a tenant has triggered within `WEBHOOK_TENANT_RATE_LIMIT_WINDOW_MS`
+   *   (default 60 000 ms) and rejects deliveries that would exceed
+   *   `WEBHOOK_TENANT_RATE_LIMIT_MAX` (default 60) within that window.
+   * - **Failure mode — fail-open:** If Redis is unavailable (connection error,
+   *   timeout, or `REDIS_URL` is not set) the check resolves `true`
+   *   (allowed). A Redis outage therefore does **not** stop webhook delivery;
+   *   it temporarily lifts this limiter only.
+   * - **Multi-instance behavior:** The Redis key is shared across all running
+   *   delivery-worker instances. Counts are global: 10 instances each firing
+   *   6 deliveries/min for the same tenant all count toward the same window.
+   *   This makes Tier 1 the authoritative cross-process bound.
+   * - **Behavior on excess:** A single one-shot retry (after a brief back-off)
+   *   is attempted before the delivery is skipped and logged as rate-limited.
+   *   The delivery is **not** queued for later — it is dropped.
+   *
+   * ### Tier 2 — In-memory token-bucket limiter (`this.rateLimiter.acquire`)
+   *
+   * - **What it protects against:** Per-tenant delivery pacing within a single
+   *   worker process. The bucket smooths out short bursts and prevents one
+   *   active tenant from monopolizing outbound HTTP concurrency at the process
+   *   level.
+   * - **Failure mode — queue-not-drop:** `acquire()` never rejects. If the
+   *   bucket is empty, the call suspends until a token refills. Deliveries are
+   *   always eventually attempted; they are paced, not dropped.
+   * - **Multi-instance caveat:** `TenantWebhookRateLimiter` is an in-memory
+   *   `Map` (see `tenantWebhookRateLimiter.ts`). Each delivery-worker process
+   *   maintains its own independent set of buckets. If N instances run in
+   *   parallel, the effective throughput permitted by Tier 2 alone is
+   *   `N × ratePerMinute`. Tier 1 (Redis) is therefore the cross-instance
+   *   ceiling; Tier 2 is a per-process shaping layer beneath it.
+   * - **Configuration:** `WEBHOOK_RATE_LIMIT_PER_MINUTE` (default 100) and
+   *   `WEBHOOK_RATE_LIMIT_BURST` (default 20).
+   *
+   * ### Operator guidance — keeping the limits consistent
+   *
+   * To reason about effective limits:
+   *
+   * ```
+   * Tier 1 Redis limit  : WEBHOOK_TENANT_RATE_LIMIT_MAX per WEBHOOK_TENANT_RATE_LIMIT_WINDOW_MS
+   * Tier 2 bucket limit : WEBHOOK_RATE_LIMIT_PER_MINUTE (× number of worker instances)
+   * ```
+   *
+   * - Set `WEBHOOK_TENANT_RATE_LIMIT_MAX` ≥ `WEBHOOK_RATE_LIMIT_PER_MINUTE × N` so
+   *   that the Redis limit is the effective ceiling and the bucket limiter only
+   *   shapes intra-process pacing. If the Redis limit is tighter than the
+   *   per-process bucket, deliveries will be silently dropped at Tier 1 even
+   *   though Tier 2 has capacity.
+   * - If delivery workers are never run as more than one instance, the Tier 2
+   *   config is the de-facto pacing control and the Redis limit acts as a
+   *   safety ceiling — either configuration is valid as long as they are set
+   *   consciously.
+   *
    * @internal
    */
   async deliverWebhook(
     subscription: WebhookSubscription,
     event: WebhookEventType,
     data: WebhookEventData,
-    correlationId?: string
-  ): Promise<void> {
+    correlationId?: string,
+    requestId?: string
+  ): Promise<WebhookDeliveryResult> {
     const cid = correlationId || `whk_${Date.now().toString(36)}`;
+    const rid = requestId ?? getRequestId();
 
     // Per-tenant rate limit: the subscription owner (createdBy) is the
     // closest thing to a tenant id on this model. One slow retry-after-delay
@@ -185,16 +378,49 @@ export class WebhookDeliveryService {
     if (!(await this.isWithinTenantRateLimit(tenantId))) {
       await this.delay(TENANT_RATE_LIMIT_WINDOW_MS / TENANT_RATE_LIMIT_MAX);
       if (!(await this.isWithinTenantRateLimit(tenantId))) {
-        console.warn(
-          JSON.stringify({ event: 'webhook.rate_limited', correlationId: cid, subscriptionId: subscription.id, tenantId })
-        );
-        return;
+        logger.warn('webhook.rate_limited', {
+          correlationId: cid,
+          subscriptionId: subscription.id,
+          tenantId,
+        });
+        return { success: false, statusCode: null, attempts: 0, error: "Rate limited" };
       }
+    }
+
+    // Enforce the max payload size before signing so the signature covers
+    // exactly what is delivered.
+    const limited = applyPayloadSizeLimit(event, data, {
+      maxBytes: this.maxPayloadBytes,
+    });
+    // Even the minimal truncated form can exceed the limit (e.g. a very small
+    // WEBHOOK_MAX_PAYLOAD_BYTES). Refuse to send rather than deliver an
+    // oversized body. Logs sizes only, never payload contents.
+    if (!limited.withinLimit) {
+      logger.error('webhook.payload_too_large', {
+        correlationId: cid,
+        subscriptionId: subscription.id,
+        webhookEvent: event,
+        originalSizeBytes: limited.originalSizeBytes,
+        finalSizeBytes: limited.finalSizeBytes,
+        maxSizeBytes: limited.maxSizeBytes,
+      });
+      return { success: false, statusCode: null, attempts: 0, error: "Payload exceeds size limit" };
+    }
+    if (limited.truncated) {
+      logger.warn('webhook.payload_truncated', {
+        correlationId: cid,
+        subscriptionId: subscription.id,
+        webhookEvent: event,
+        originalSizeBytes: limited.originalSizeBytes,
+        finalSizeBytes: limited.finalSizeBytes,
+        maxSizeBytes: limited.maxSizeBytes,
+        droppedFields: limited.droppedFields,
+      });
     }
 
     const payload = webhookService.createPayload(
       event,
-      data,
+      limited.data,
       subscription.secret
     );
 
@@ -202,9 +428,18 @@ export class WebhookDeliveryService {
     const extraHeaders: Record<string, string> = {
       'X-Correlation-Id': cid,
     };
+    // Forward the originating request ID so receivers can join their logs to ours (#2186)
+    if (rid) extraHeaders['X-Request-Id'] = rid;
     // Include originating tx hash if present in data
     const txHash = (data as unknown as Record<string, unknown>).transactionHash as string | undefined;
     if (txHash) extraHeaders['X-Tx-Hash'] = txHash;
+    if (limited.truncated) extraHeaders['X-Webhook-Truncated'] = 'true';
+
+    // Per-subscription custom headers (e.g. gateway auth). Spread first so
+    // pipeline headers always take precedence.
+    const customHeaders = stripPipelineOwnedHeaders(
+      resolveCustomHeaders(subscription.customHeaders)
+    );
 
     // Per-tenant token-bucket rate limiting gate — applied BEFORE any
     // outbound HTTP call. If the tenant is within budget this resolves
@@ -212,7 +447,7 @@ export class WebhookDeliveryService {
     // resolves once a token refills (see TenantWebhookRateLimiter).
     await this.rateLimiter.acquire(tenantId);
 
-    return this.circuitBreaker.execute(async () => {
+    return this.circuitBreaker.execute(async (): Promise<WebhookDeliveryResult> => {
       let lastError: string | null = null;
       let statusCode: number | null = null;
       let success = false;
@@ -232,9 +467,14 @@ export class WebhookDeliveryService {
       for (let attempt = 1; attempt <= MAX_RETRIES; attempt++) {
         attempts = attempt;
         try {
-          console.log(
-            JSON.stringify({ event: 'webhook.attempt', correlationId: cid, url: subscription.url, attempt, maxRetries: MAX_RETRIES, compressed: useCompression && !compressionDisabled, ...(txHash && { txHash }) })
-          );
+          logger.info('webhook.attempt', {
+            correlationId: cid,
+            url: subscription.url,
+            attempt,
+            maxRetries: MAX_RETRIES,
+            compressed: useCompression && !compressionDisabled,
+            ...(txHash && { txHash }),
+          });
 
           const sendCompressed = useCompression && !compressionDisabled && compressedBody !== null;
           const requestBody = sendCompressed ? compressedBody : rawBody;
@@ -245,6 +485,7 @@ export class WebhookDeliveryService {
           const response = await axios.post(subscription.url, requestBody, {
             timeout: TIMEOUT_MS,
             headers: {
+              ...customHeaders,
               ...contentHeaders,
               "X-Webhook-Signature": payload.signature,
               "X-Webhook-Event": event,
@@ -258,9 +499,12 @@ export class WebhookDeliveryService {
           success = true;
           lastError = null;
 
-          console.log(
-            JSON.stringify({ event: 'webhook.delivered', correlationId: cid, url: subscription.url, statusCode, ...(txHash && { txHash }) })
-          );
+          logger.info('webhook.delivered', {
+            correlationId: cid,
+            url: subscription.url,
+            statusCode,
+            ...(txHash && { txHash }),
+          });
 
           // Update last triggered timestamp
           await webhookService.updateLastTriggered(subscription.id);
@@ -271,9 +515,14 @@ export class WebhookDeliveryService {
           statusCode = axiosError.response?.status || null;
           lastError = axiosError.message;
 
-          console.error(
-            JSON.stringify({ event: 'webhook.failed', correlationId: cid, url: subscription.url, attempt, statusCode, error: lastError, ...(txHash && { txHash }) })
-          );
+          logger.error('webhook.failed', {
+            correlationId: cid,
+            url: subscription.url,
+            attempt,
+            statusCode,
+            error: lastError,
+            ...(txHash && { txHash }),
+          });
 
           // 415 Unsupported Media Type — consumer cannot accept encoded content;
           // disable compression and retry with the uncompressed body.
@@ -317,7 +566,10 @@ export class WebhookDeliveryService {
         lastError
       );
 
-      // Route exhausted deliveries to dead-letter store
+      // Route exhausted deliveries to dead-letter store. The record must be
+      // persisted before this delivery is considered finished: if the write
+      // fails, the error propagates so the queue job is not acknowledged and
+      // the terminal failure is not silently lost.
       if (!success && attempts >= MAX_RETRIES) {
         try {
           const deadLetterId = await webhookDeadLetterService.storeDeadLetter(
@@ -329,19 +581,31 @@ export class WebhookDeliveryService {
             attempts
           );
           IntegrationMetrics.recordWebhookDeadLetter(event);
-          console.warn(
-            JSON.stringify({ event: 'webhook.deadletter', correlationId: cid, deadLetterId, subscriptionId: subscription.id, attempts: MAX_RETRIES, ...(txHash && { txHash }) })
-          );
+          logger.warn('webhook.deadletter', {
+            correlationId: cid,
+            deadLetterId,
+            subscriptionId: subscription.id,
+            attempts: MAX_RETRIES,
+            ...(txHash && { txHash }),
+          });
         } catch (dlError) {
-          console.error(
-            JSON.stringify({ event: 'webhook.deadletter.error', correlationId: cid, subscriptionId: subscription.id, error: dlError })
-          );
+          logger.error('webhook.deadletter.error', {
+            correlationId: cid,
+            subscriptionId: subscription.id,
+            error: dlError instanceof Error ? dlError.message : String(dlError),
+          });
+          throw dlError;
         }
       } else if (!success) {
-        console.warn(
-          JSON.stringify({ event: 'webhook.failed', correlationId: cid, subscriptionId: subscription.id, attempts, ...(txHash && { txHash }) })
-        );
+        logger.warn('webhook.failed', {
+          correlationId: cid,
+          subscriptionId: subscription.id,
+          attempts,
+          ...(txHash && { txHash }),
+        });
       }
+
+      return { success, statusCode, attempts, error: lastError };
     });
   }
 
@@ -375,6 +639,7 @@ export class WebhookDeliveryService {
       const response = await axios.post(subscription.url, testPayload, {
         timeout: TIMEOUT_MS,
         headers: {
+          ...stripPipelineOwnedHeaders(resolveCustomHeaders(subscription.customHeaders)),
           "Content-Type": "application/json",
           "X-Webhook-Signature": testPayload.signature,
           "X-Webhook-Event": "test",
@@ -384,7 +649,10 @@ export class WebhookDeliveryService {
 
       return response.status >= 200 && response.status < 300;
     } catch (error) {
-      console.error("Test webhook failed:", error);
+      logger.error('webhook.test_failed', {
+        subscriptionId: subscription.id,
+        error: error instanceof Error ? error.message : String(error),
+      });
       return false;
     }
   }

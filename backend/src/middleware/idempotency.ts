@@ -1,6 +1,13 @@
+import { createHash } from "crypto";
 import { Request, Response, NextFunction } from "express";
 import type Redis from "ioredis";
-import { BadRequestError } from "../lib/errors";
+import { BadRequestError, ConflictError } from "../lib/errors";
+
+/**
+ * General API-request idempotency keyed by a caller-provided `Idempotency-Key` header.
+ * Inbound provider webhook retries use `services/webhookDeduplication.ts` instead, because those
+ * deliveries have provider-owned event IDs and a distinct replay/retention lifecycle.
+ */
 
 export const IDEMPOTENCY_HEADER = "idempotency-key";
 
@@ -14,6 +21,28 @@ interface StoredResult {
   statusCode: number;
   body: unknown;
   createdAt: number;
+  /** Fingerprint of the request payload that produced this result (see `requestFingerprint`). */
+  fingerprint?: string;
+}
+
+/**
+ * Deterministic SHA-256 fingerprint of a JSON request body. Object keys are sorted so that
+ * semantically identical payloads match regardless of key order. Only the digest is stored.
+ */
+export function fingerprintJsonBody(body: unknown): string {
+  const canonical = (value: unknown): string => {
+    if (Array.isArray(value)) return `[${value.map(canonical).join(",")}]`;
+    if (value !== null && typeof value === "object") {
+      const record = value as Record<string, unknown>;
+      const entries = Object.keys(record)
+        .sort()
+        .filter((k) => record[k] !== undefined)
+        .map((k) => `${JSON.stringify(k)}:${canonical(record[k])}`);
+      return `{${entries.join(",")}}`;
+    }
+    return JSON.stringify(value) ?? "null";
+  };
+  return createHash("sha256").update(canonical(body), "utf8").digest("hex");
 }
 
 /**
@@ -21,9 +50,14 @@ interface StoredResult {
  */
 export interface IIdempotencyStore {
   get(key: string): StoredResult | undefined | Promise<StoredResult | undefined>;
-  complete(key: string, statusCode: number, body: unknown): void | Promise<void>;
+  complete(
+    key: string,
+    statusCode: number,
+    body: unknown,
+    fingerprint?: string,
+  ): void | Promise<void>;
   isInFlight(key: string): boolean | Promise<boolean>;
-  markInFlight(key: string): void | Promise<void>;
+  markInFlight(key: string): boolean | Promise<boolean>;
   clearInFlight(key: string): void | Promise<void>;
   delete(key: string): void | Promise<void>;
   purgeExpired(): void | Promise<void>;
@@ -52,12 +86,11 @@ export class IdempotencyStore implements IIdempotencyStore {
 
   /** @deprecated Use complete() instead. Kept for backwards compatibility. */
   set(key: string, statusCode: number, body: unknown): void {
-    this.store.set(key, { statusCode, body, createdAt: Date.now() });
-    this.inFlight.delete(key);
+    this.complete(key, statusCode, body);
   }
 
-  complete(key: string, statusCode: number, body: unknown): void {
-    this.store.set(key, { statusCode, body, createdAt: Date.now() });
+  complete(key: string, statusCode: number, body: unknown, fingerprint?: string): void {
+    this.store.set(key, { statusCode, body, createdAt: Date.now(), fingerprint });
     this.inFlight.delete(key);
   }
 
@@ -65,8 +98,10 @@ export class IdempotencyStore implements IIdempotencyStore {
     return this.inFlight.has(key);
   }
 
-  markInFlight(key: string): void {
+  markInFlight(key: string): boolean {
+    if (this.inFlight.has(key)) return false;
     this.inFlight.add(key);
+    return true;
   }
 
   clearInFlight(key: string): void {
@@ -119,8 +154,13 @@ export class RedisIdempotencyStore implements IIdempotencyStore {
     }
   }
 
-  async complete(key: string, statusCode: number, body: unknown): Promise<void> {
-    const value = JSON.stringify({ statusCode, body, createdAt: Date.now() });
+  async complete(
+    key: string,
+    statusCode: number,
+    body: unknown,
+    fingerprint?: string,
+  ): Promise<void> {
+    const value = JSON.stringify({ statusCode, body, createdAt: Date.now(), fingerprint });
     await this.redis.set(this.RESULT_PREFIX + key, value, "EX", this.ttlSeconds);
     await this.redis.del(this.IN_FLIGHT_PREFIX + key);
   }
@@ -134,15 +174,17 @@ export class RedisIdempotencyStore implements IIdempotencyStore {
    * Atomically acquires an in-flight lock using SETNX.
    * Returns true if the lock was acquired (key was not already in-flight).
    */
-  async markInFlight(key: string): Promise<void> {
+  async markInFlight(key: string): Promise<boolean> {
     // SETNX: set if not exists; EX for safety expiry (same as result window)
-    await this.redis.set(
+    const result = await this.redis.set(
       this.IN_FLIGHT_PREFIX + key,
       "1",
       "EX",
       this.ttlSeconds,
       "NX",
     );
+    // SET with NX returns "OK" on success, null if key already existed
+    return result === "OK";
   }
 
   async clearInFlight(key: string): Promise<void> {
@@ -183,11 +225,22 @@ setInterval(() => idempotencyStore.purgeExpired(), 60 * 60 * 1000).unref();
  *    `{ status: 'PROCESSING', requestId: '<key>' }` and `Idempotency-Status: processing`.
  *  - If the key is absent, the request is passed through unmodified.
  *  - Keys longer than MAX_KEY_LENGTH or containing non-printable characters are rejected 400.
+ *  - If `requestFingerprint` is configured and a COMPLETED result was stored for the key with a
+ *    different fingerprint, the request is rejected with 409 CONFLICT and nothing is replayed
+ *    or executed. Results stored without a fingerprint are replayed as before.
  *
  * @param store   IIdempotencyStore instance (defaults to the module-level singleton)
+ * @param options.keyScope  Optional namespace for stored keys (e.g. the tenant), so two
+ *                          callers reusing the same header value never share a result.
+ * @param options.requestFingerprint  Optional payload fingerprint (e.g. `fingerprintJsonBody`)
+ *                          used to reject a key reused with a different request payload.
  */
 export function createIdempotencyMiddleware(
   store: IIdempotencyStore = idempotencyStore,
+  options: {
+    keyScope?: (req: Request) => string | undefined;
+    requestFingerprint?: (req: Request) => string | undefined;
+  } = {},
 ) {
   return function idempotencyMiddleware(
     req: Request,
@@ -212,40 +265,87 @@ export function createIdempotencyMiddleware(
       return;
     }
 
+    const scope = options.keyScope?.(req);
+    const storeKey = scope ? `${scope}:${key}` : key;
+    const fingerprint = options.requestFingerprint?.(req);
+
     // Async handler to support both sync and async stores
     const handle = async (): Promise<void> => {
       // Check for completed result first
-      const stored = await store.get(key);
+      const stored = await store.get(storeKey);
       if (stored) {
         res.setHeader(IDEMPOTENCY_HEADER, key);
+        if (
+          stored.fingerprint !== undefined &&
+          fingerprint !== undefined &&
+          stored.fingerprint !== fingerprint
+        ) {
+          res.setHeader("Idempotency-Status", "mismatch");
+          const err = new ConflictError(
+            "Idempotency-Key was already used with a different request payload",
+          );
+          res.status(err.httpStatus).json(err.toHttpResponse());
+          return;
+        }
         res.setHeader("Idempotency-Status", "replayed");
         res.status(stored.statusCode).json(stored.body);
         return;
       }
 
-      // Check if the key is in-flight
-      const inFlight = await store.isInFlight(key);
-      if (inFlight) {
+      // Atomically mark as in-flight; returns true if lock acquired, false if already in-flight
+      const acquired = await store.markInFlight(storeKey);
+      if (!acquired) {
         res.setHeader(IDEMPOTENCY_HEADER, key);
         res.setHeader("Idempotency-Status", "processing");
         res.status(409).json({ status: "PROCESSING", requestId: key });
         return;
       }
 
-      // Mark as in-flight before handing off to the handler
-      await store.markInFlight(key);
+      // Set once the in-flight lock has been completed or cleared, so the
+      // res.json path and the finish/close fallback never both act on it.
+      let settled = false;
+      const isSuccess = () => res.statusCode >= 200 && res.statusCode < 300;
 
       // Intercept res.json to capture the response for future replays
       const originalJson = res.json.bind(res) as (body: unknown) => Response;
       res.json = (body: unknown): Response => {
+        settled = true;
         // Only cache successful (2xx) responses
-        if (res.statusCode >= 200 && res.statusCode < 300) {
-          void store.complete(key, res.statusCode, body);
+        if (isSuccess()) {
+          void store.complete(storeKey, res.statusCode, body, fingerprint);
         } else {
-          void store.clearInFlight(key);
+          void store.clearInFlight(storeKey);
         }
         return originalJson(body);
       };
+
+      // Capture bodies sent via res.send() so a 2xx non-JSON response can
+      // still be stored for replay. res.json() also routes through send(),
+      // but by then `settled` is already set and the fallback below no-ops.
+      let sentBody: unknown = null;
+      const originalSend = res.send.bind(res) as (body?: unknown) => Response;
+      res.send = (body?: unknown): Response => {
+        if (!settled && body !== undefined) {
+          sentBody = Buffer.isBuffer(body) ? body.toString("utf8") : body;
+        }
+        return originalSend(body);
+      };
+
+      // Fallback for responses that never go through res.json — res.send(),
+      // res.end(), res.sendStatus(), Express's default error handler, or a
+      // client disconnect. Without this the lock would stay held until the
+      // window expires and every retry would get 409 PROCESSING.
+      const settleOnEnd = (): void => {
+        if (settled) return;
+        settled = true;
+        if (res.writableFinished && isSuccess()) {
+          void store.complete(storeKey, res.statusCode, sentBody, fingerprint);
+        } else {
+          void store.clearInFlight(storeKey);
+        }
+      };
+      res.once("finish", settleOnEnd);
+      res.once("close", settleOnEnd);
 
       next();
     };

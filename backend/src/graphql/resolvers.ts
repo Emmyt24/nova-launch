@@ -4,13 +4,31 @@
  * All resolvers are read-only (Query only). BigInt values from Prisma are
  * converted to strings before returning so JSON serialisation is lossless.
  *
- * Pagination: `limit` is capped at 100; `offset` defaults to 0.
+ * Pagination: `limit` is capped at 100; `offset` defaults to 0. The Relay
+ * `*Connection` resolvers use `first` / `after` instead — see ./connection.ts.
+ *
+ * Error-sanitization convention
+ * -----------------------------
+ * Every resolver in this file that touches `prisma` wraps its body in
+ * `try { ... } catch (err) { handleDbError(<name>, err) }`. `handleDbError`
+ * logs the real error server-side and re-throws a generic
+ * `GraphQLError("Internal server error")`, so raw Prisma / driver errors
+ * (which can disclose schema, table and connection details) never reach a
+ * GraphQL client. New Query / field resolvers that read from the database are
+ * expected to follow the same pattern — see `handleDbError` below for the
+ * rationale and the one deliberate exception (Subscription resolvers).
  */
 
 import { GraphQLError } from "graphql";
+import { ProposalType } from "@prisma/client";
 import { prisma } from "../lib/prisma";
 import { logger } from "../lib/logger";
 import { eventBus, EventBus } from "../services/eventBus";
+import {
+  ConnectionArgs,
+  buildConnection,
+  connectionQueryArgs,
+} from "./connection";
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -25,7 +43,34 @@ function paginate(args: { limit?: number | null; offset?: number | null }) {
   };
 }
 
-/** Log the real error server-side and throw a sanitized client-facing error. */
+/**
+ * Log the real error server-side and throw a sanitized client-facing error.
+ *
+ * Convention (enforced by review, covered by resolvers.test.ts):
+ *   EVERY resolver that calls `prisma` MUST catch and route through this helper:
+ *
+ *       async myResolver(_, args) {
+ *         try {
+ *           return await prisma.thing.findMany(...);
+ *         } catch (err) {
+ *           handleDbError("myResolver", err);
+ *         }
+ *       }
+ *
+ * Why: Prisma / pg errors embed internal detail — table and column names,
+ * constraint names, connection strings, and full stack traces. Throwing them
+ * straight out of a resolver leaks that detail to every GraphQL client. This
+ * helper records the real error (message + stack) via the server logger and
+ * replaces it with an opaque `GraphQLError("Internal server error")` that
+ * carries no internal information. Never `throw err` (or a `new GraphQLError`
+ * built from `err.message`) directly from a resolver.
+ *
+ * Deliberate exception: the `Subscription` resolvers below do NOT wrap through
+ * here — their `subscribe`/`resolve` functions only bridge the in-process
+ * `eventBus` and map payload shapes; they never touch `prisma`, so there is no
+ * database error to sanitize. Any subscription resolver that starts querying
+ * the database must adopt the same try/catch + `handleDbError` pattern.
+ */
 function handleDbError(resolver: string, err: unknown): never {
   logger.error(`GraphQL resolver error in ${resolver}`, {
     error: err instanceof Error ? err.message : String(err),
@@ -48,6 +93,50 @@ export function bigintToString<T>(obj: T): T {
     ) as T;
   }
   return obj;
+}
+
+/**
+ * Shared implementation for Relay connection resolvers. Argument validation
+ * errors (bad `first` / `after`) are surfaced to the client as-is; only
+ * database errors are sanitized through `handleDbError`.
+ */
+/**
+ * Minimal structural view of a Prisma model delegate used by
+ * `resolveConnection`. Declared with `unknown`-typed query arguments so the
+ * concrete Prisma delegates (whose argument types are far richer) are
+ * assignable without an `as any` cast, while still type-checking the call
+ * sites below.
+ */
+interface ConnectionDelegate<T extends { id: string }> {
+  findMany: (q: unknown) => Promise<T[]>;
+  count: (q: unknown) => Promise<number>;
+}
+
+async function resolveConnection<T extends { id: string }>(
+  resolver: string,
+  args: ConnectionArgs,
+  where: Record<string, unknown>,
+  delegate: ConnectionDelegate<T>
+) {
+  const { first, ...query } = connectionQueryArgs(args);
+  try {
+    const [rows, totalCount] = await Promise.all([
+      delegate.findMany({
+        where,
+        orderBy: [{ createdAt: "desc" }, { id: "desc" }],
+        ...query,
+      }),
+      delegate.count({ where }),
+    ]);
+    return buildConnection(
+      bigintToString(rows),
+      first,
+      args.after != null,
+      totalCount
+    );
+  } catch (err) {
+    handleDbError(resolver, err);
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -73,6 +162,15 @@ export const SUBSCRIPTION_TOPICS = {
  * connection JWT during the graphql-ws `connection_init` handshake (see
  * graphql/index.ts). It is undefined only for unauthenticated connections,
  * which never receive any events.
+ *
+ * The full handshake contract — where the JWT is read from in the
+ * `connection_init` payload, that `tenantId` / `tenant_id` populates
+ * `tenant.id`, how a missing/invalid/expired token is rejected (4403 close,
+ * zero events), and the requirement that this path stay compatible with
+ * `TokenService.generateTokenPair` — is documented on
+ * `resolveTenantFromConnectionParams` in graphql/index.ts. Keep the two in
+ * sync; the executable spec is
+ * src/graphql/__tests__/subscriptions.integration.test.ts.
  */
 export interface SubscriptionContext {
   tenant?: { id: string; name?: string };
@@ -247,6 +345,19 @@ export const resolvers = {
       }
     },
 
+    /** Relay connection over tokens, optionally filtered by creator. */
+    async tokensConnection(
+      _: unknown,
+      args: ConnectionArgs & { creator?: string }
+    ) {
+      return resolveConnection(
+        "tokensConnection",
+        args,
+        args.creator ? { creator: args.creator } : {},
+        prisma.token
+      );
+    },
+
     // ── Stream ──────────────────────────────────────────────────────────────
 
     /** Fetch a single stream by its on-chain streamId. */
@@ -287,6 +398,27 @@ export const resolvers = {
       } catch (err) {
         handleDbError("streams", err);
       }
+    },
+
+    /** Relay connection over streams with optional filters. */
+    async streamsConnection(
+      _: unknown,
+      args: ConnectionArgs & {
+        creator?: string;
+        recipient?: string;
+        status?: string;
+      }
+    ) {
+      const where: Record<string, unknown> = {};
+      if (args.creator) where.creator = args.creator;
+      if (args.recipient) where.recipient = args.recipient;
+      if (args.status) where.status = args.status;
+      return resolveConnection(
+        "streamsConnection",
+        args,
+        where,
+        prisma.stream
+      );
     },
 
     // ── Governance ──────────────────────────────────────────────────────────
@@ -498,7 +630,7 @@ export const resolvers = {
         const ahead = await prisma.proposal.count({
           where: {
             status: "QUEUED",
-            proposalType: parent.proposalType as any,
+            proposalType: parent.proposalType as ProposalType,
             createdAt: { lt: new Date(parent.createdAt) },
           },
         });

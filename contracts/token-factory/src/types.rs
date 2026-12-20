@@ -171,6 +171,10 @@ pub struct TokenCreationParams {
     /// This flag is **immutable after creation** — it cannot be toggled later.
     /// Set `true` only for regulated use-cases (e.g. stablecoins, tokenized securities).
     pub clawback_enabled: bool,
+    /// Whether the creator may freeze individual holder balances via
+    /// `freeze_address`. This flag is **immutable after creation** — it
+    /// cannot be toggled later, matching `clawback_enabled`'s invariant.
+    pub freeze_enabled: bool,
 }
 
 /// Outcome of validating a single item during a batch pre-flight dry-run.
@@ -682,12 +686,16 @@ pub struct TokenStats {
 /// * `price` - Raw price value (must be > 0)
 /// * `decimals` - Number of decimal places in `price` (e.g. 7 means price / 10^7)
 /// * `timestamp` - Ledger timestamp when the price was recorded
+/// * `source` - The oracle address that submitted this price. Used by
+///   `get_price` to reject a price whose source has since been deauthorized,
+///   even if the price has not yet aged out past `max_age_seconds`.
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PriceData {
     pub price: i128,
     pub decimals: u32,
     pub timestamp: u64,
+    pub source: Address,
 }
 
 /// Global oracle configuration stored in instance storage.
@@ -900,6 +908,9 @@ pub enum DataKey {
     // Game / deployment history
     HistoryCount,
     HistoryRecord(u64),
+    /// Index of the oldest unpruned history record. Query functions start
+    /// scanning here instead of 0 so they never rescan pruned indices.
+    HistoryFirstLiveIndex,
     // Referral system
     ReferralInfo(Address),
     ReferralCommissionRate,
@@ -1003,6 +1014,16 @@ pub enum DataKey {
     NextStakingPoolId,
     /// A user's stake within a pool: (pool_id, staker) → StakeInfo
     UserStake(u64, Address),
+    // ── AMM constant-product pools ────────────────────────────────────────
+    /// AMM pool state keyed by (token_index_a, token_index_b) — indices always
+    /// stored in ascending order so the key is canonical regardless of swap direction.
+    AmmPool(u32, u32),
+    /// Total number of AMM pools created (instance counter).
+    AmmPoolCount,
+    /// LP share balance for a provider in a pool: (token_a, token_b, provider).
+    AmmShares(u32, u32, Address),
+    /// Total LP shares outstanding for a pool: (token_a, token_b).
+    AmmTotalShares(u32, u32),
 }
 
 /// A point-in-time record of a token holder's balance.
@@ -1178,6 +1199,52 @@ pub struct MultiSigProposal {
     pub approval_count: u32,
 }
 
+/// Contract-level error codes representing failure conditions.
+///
+/// # Wire-Stability & Append-Only Convention
+///
+/// On-chain Soroban contract invocations return raw numeric error codes (`ScError::Contract(u32)`).
+/// Off-chain systems, client SDKs, event indexers, and backend services depend on these numeric
+/// codes remaining wire-stable across contract upgrades.
+///
+/// **Rule for adding new error variants:**
+/// 1. **Append-Only Numeric Allocation**:
+///    - New error variants MUST be assigned monotonically increasing unique numbers appended at
+///      the end of the existing sequence (e.g. `NextError = Self(146)`).
+///    - NEVER renumber, reorder, or recycle existing numeric codes, as doing so shifts existing
+///      error discriminants and breaks backwards compatibility with deployed clients and databases.
+///
+/// 2. **Off-Chain Name Mapping (`name(&self)`)**:
+///    - If the error can be emitted as part of public contract operations or events (such as
+///      `emit_operation_failed` or vault/stream/dividend/staking entry points), add the corresponding
+///      numeric code to the `match` expression in [`Error::name`].
+///    - Unmapped error codes safely fall back to `"UnknownError"`.
+///
+/// 3. **Lockstep Backend & Frontend Synchronization**:
+///    Whenever a new `Error` variant is added or mapped in `Error::name()`, ensure the following
+///    downstream consumers are updated in lockstep if they consume or translate that error:
+///    - `backend/src/services/vaultEventParser.ts`: Update `VaultErrorCode` enum if the error pertains
+///      to vault lifecycle operations parsed by the backend. (Note: unlisted codes still parse cleanly
+///      via `VaultErrorName` fallback).
+///    - `backend/src/services/dividendService.ts`: Update `CONTRACT_ERROR_MAP` if the error pertains to
+///      dividend claims or distributions.
+///    - `backend/src/__tests__/contract-consistency.test.ts`: Update `ContractError` enum to keep test
+///      assertions aligned with on-chain error definitions.
+///    - `frontend/src/utils/errors.ts` & `docs/CONTRACT_ERROR_MATRIX.md`: Update user-facing error messages
+///      and recovery suggestions if client UI workflows can trigger the error.
+///
+/// # Exceptions & Historical Quirks
+///
+/// Contributors should note the following intentional exceptions and historical quirks:
+/// - **Non-Sequential Placement**: Some legacy error constants were defined out of strict numeric order
+///   (for example, `MetadataNotSet = Self(80)` defined before multi-sig error `Self(72)`). The numeric
+///   discriminant itself is wire-pinned, regardless of source declaration order.
+/// - **Historical Discriminant Overlaps**: Early burn schedule errors (codes 83–85) share numerical
+///   values with storage migration and dividend errors. To preserve wire compatibility for existing
+///   callers, these historic discriminants are pinned as-is rather than shifted.
+/// - **Selective `name()` Coverage**: [`Error::name`] intentionally maps errors relevant to public
+///   entry-point failure event reporting (vaults, staking, dividends) rather than every internal error.
+///   Unknown error codes fall back to `"UnknownError"` to prevent breaking event parsing.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Error(pub u32);
 
@@ -1356,6 +1423,25 @@ impl Error {
     pub const StakingNotActive: Self = Self(134);
     pub const InvalidRewardRate: Self = Self(135);
     pub const InsufficientStake: Self = Self(136);
+    // AMM constant-product pool errors (#AMM)
+    /// Pool for this token pair already exists.
+    pub const PoolAlreadyExists: Self = Self(137);
+    /// No pool found for this token pair.
+    pub const PoolNotFound: Self = Self(138);
+    /// Both token indices in a pair must be distinct.
+    pub const IdenticalTokens: Self = Self(139);
+    /// Liquidity amounts must both be greater than zero.
+    pub const ZeroLiquidity: Self = Self(140);
+    /// Swap input amount must be greater than zero.
+    pub const ZeroAmountIn: Self = Self(141);
+    /// Computed swap output is zero (dust input).
+    pub const ZeroAmountOut: Self = Self(142);
+    /// Caller holds no LP shares in this pool.
+    pub const ZeroShares: Self = Self(143);
+    /// One or both reserves are zero; pool has no liquidity.
+    pub const InsufficientReserves: Self = Self(144);
+    /// LP share burn amount exceeds the caller's balance.
+    pub const SharesExceedBalance: Self = Self(145);
 
     /// Stable string name for this error code, for off-chain event payloads
     /// (see `emit_operation_failed`). Covers the vault entry-point error
@@ -1383,6 +1469,12 @@ impl Error {
             134 => "StakingNotActive",
             135 => "InvalidRewardRate",
             136 => "InsufficientStake",
+            100 => "DistributionNotFound",
+            101 => "DistributionWindowClosed",
+            102 => "DistributionWindowOpen",
+            103 => "DistributionAlreadyClaimed",
+            104 => "DistributionAlreadyReclaimed",
+            105 => "DistributionZeroSupply",
             _ => "UnknownError",
         }
     }
@@ -1841,7 +1933,7 @@ mod tests {
     #[test]
     fn test_campaign_field_ordering_deterministic() {
         let (env, contract_id) = setup();
-        
+
         // Create two identical campaigns
         let campaign1 = super::BuybackCampaign {
             id: 1,
@@ -1886,12 +1978,24 @@ mod tests {
 
         // Verify serialization produces identical results
         env.as_contract(&contract_id, || {
-            env.storage().instance().set(&DataKey::BuybackCampaign(1), &campaign1);
-            env.storage().instance().set(&DataKey::BuybackCampaign(2), &campaign2);
-            
-            let decoded1: super::BuybackCampaign = env.storage().instance().get(&DataKey::BuybackCampaign(1)).unwrap();
-            let decoded2: super::BuybackCampaign = env.storage().instance().get(&DataKey::BuybackCampaign(2)).unwrap();
-            
+            env.storage()
+                .instance()
+                .set(&DataKey::BuybackCampaign(1), &campaign1);
+            env.storage()
+                .instance()
+                .set(&DataKey::BuybackCampaign(2), &campaign2);
+
+            let decoded1: super::BuybackCampaign = env
+                .storage()
+                .instance()
+                .get(&DataKey::BuybackCampaign(1))
+                .unwrap();
+            let decoded2: super::BuybackCampaign = env
+                .storage()
+                .instance()
+                .get(&DataKey::BuybackCampaign(2))
+                .unwrap();
+
             assert_eq!(decoded1, decoded2);
         });
     }
@@ -1899,7 +2003,7 @@ mod tests {
     #[test]
     fn test_campaign_storage_retrieval_by_id() {
         let (env, contract_id) = setup();
-        
+
         let campaigns = vec![
             super::BuybackCampaign {
                 id: 0,
@@ -1942,13 +2046,18 @@ mod tests {
         env.as_contract(&contract_id, || {
             // Store campaigns
             for campaign in &campaigns {
-                env.storage().instance().set(&DataKey::BuybackCampaign(campaign.id), campaign);
+                env.storage()
+                    .instance()
+                    .set(&DataKey::BuybackCampaign(campaign.id), campaign);
             }
 
             // Retrieve and verify each campaign
             for campaign in &campaigns {
-                let retrieved: super::BuybackCampaign = 
-                    env.storage().instance().get(&DataKey::BuybackCampaign(campaign.id)).unwrap();
+                let retrieved: super::BuybackCampaign = env
+                    .storage()
+                    .instance()
+                    .get(&DataKey::BuybackCampaign(campaign.id))
+                    .unwrap();
                 assert_eq!(retrieved, *campaign);
             }
         });
@@ -1961,14 +2070,32 @@ mod tests {
 
         env.as_contract(&contract_id, || {
             // Store campaign indexes for creator
-            env.storage().instance().set(&DataKey::CampaignByCreator(creator.clone(), 0), &10u64);
-            env.storage().instance().set(&DataKey::CampaignByCreator(creator.clone(), 1), &20u64);
-            env.storage().instance().set(&DataKey::CreatorCampaignCount(creator.clone()), &2u32);
+            env.storage()
+                .instance()
+                .set(&DataKey::CampaignByCreator(creator.clone(), 0), &10u64);
+            env.storage()
+                .instance()
+                .set(&DataKey::CampaignByCreator(creator.clone(), 1), &20u64);
+            env.storage()
+                .instance()
+                .set(&DataKey::CreatorCampaignCount(creator.clone()), &2u32);
 
             // Retrieve and verify
-            let campaign_id_0: u64 = env.storage().instance().get(&DataKey::CampaignByCreator(creator.clone(), 0)).unwrap();
-            let campaign_id_1: u64 = env.storage().instance().get(&DataKey::CampaignByCreator(creator.clone(), 1)).unwrap();
-            let count: u32 = env.storage().instance().get(&DataKey::CreatorCampaignCount(creator.clone())).unwrap();
+            let campaign_id_0: u64 = env
+                .storage()
+                .instance()
+                .get(&DataKey::CampaignByCreator(creator.clone(), 0))
+                .unwrap();
+            let campaign_id_1: u64 = env
+                .storage()
+                .instance()
+                .get(&DataKey::CampaignByCreator(creator.clone(), 1))
+                .unwrap();
+            let count: u32 = env
+                .storage()
+                .instance()
+                .get(&DataKey::CreatorCampaignCount(creator.clone()))
+                .unwrap();
 
             assert_eq!(campaign_id_0, 10);
             assert_eq!(campaign_id_1, 20);
@@ -1983,14 +2110,32 @@ mod tests {
 
         env.as_contract(&contract_id, || {
             // Store campaign indexes for token
-            env.storage().instance().set(&DataKey::CampaignByToken(token_index, 0), &100u64);
-            env.storage().instance().set(&DataKey::CampaignByToken(token_index, 1), &200u64);
-            env.storage().instance().set(&DataKey::TokenCampaignCount(token_index), &2u32);
+            env.storage()
+                .instance()
+                .set(&DataKey::CampaignByToken(token_index, 0), &100u64);
+            env.storage()
+                .instance()
+                .set(&DataKey::CampaignByToken(token_index, 1), &200u64);
+            env.storage()
+                .instance()
+                .set(&DataKey::TokenCampaignCount(token_index), &2u32);
 
             // Retrieve and verify
-            let campaign_id_0: u64 = env.storage().instance().get(&DataKey::CampaignByToken(token_index, 0)).unwrap();
-            let campaign_id_1: u64 = env.storage().instance().get(&DataKey::CampaignByToken(token_index, 1)).unwrap();
-            let count: u32 = env.storage().instance().get(&DataKey::TokenCampaignCount(token_index)).unwrap();
+            let campaign_id_0: u64 = env
+                .storage()
+                .instance()
+                .get(&DataKey::CampaignByToken(token_index, 0))
+                .unwrap();
+            let campaign_id_1: u64 = env
+                .storage()
+                .instance()
+                .get(&DataKey::CampaignByToken(token_index, 1))
+                .unwrap();
+            let count: u32 = env
+                .storage()
+                .instance()
+                .get(&DataKey::TokenCampaignCount(token_index))
+                .unwrap();
 
             assert_eq!(campaign_id_0, 100);
             assert_eq!(campaign_id_1, 200);
@@ -2001,7 +2146,7 @@ mod tests {
     #[test]
     fn test_campaign_status_all_variants() {
         let (env, contract_id) = setup();
-        
+
         let statuses = [
             (super::CampaignStatus::Active, "Active"),
             (super::CampaignStatus::Paused, "Paused"),
@@ -2022,7 +2167,7 @@ mod tests {
     #[test]
     fn test_campaign_with_max_values() {
         let (env, contract_id) = setup();
-        
+
         let campaign = super::BuybackCampaign {
             id: u64::MAX,
             token_index: u32::MAX,
@@ -2043,8 +2188,14 @@ mod tests {
         };
 
         env.as_contract(&contract_id, || {
-            env.storage().instance().set(&DataKey::BuybackCampaign(campaign.id), &campaign);
-            let decoded: super::BuybackCampaign = env.storage().instance().get(&DataKey::BuybackCampaign(campaign.id)).unwrap();
+            env.storage()
+                .instance()
+                .set(&DataKey::BuybackCampaign(campaign.id), &campaign);
+            let decoded: super::BuybackCampaign = env
+                .storage()
+                .instance()
+                .get(&DataKey::BuybackCampaign(campaign.id))
+                .unwrap();
             assert_eq!(decoded, campaign);
         });
     }
@@ -2052,7 +2203,7 @@ mod tests {
     #[test]
     fn test_campaign_with_min_values() {
         let (env, contract_id) = setup();
-        
+
         let campaign = super::BuybackCampaign {
             id: 0,
             token_index: 0,
@@ -2073,10 +2224,275 @@ mod tests {
         };
 
         env.as_contract(&contract_id, || {
-            env.storage().instance().set(&DataKey::BuybackCampaign(campaign.id), &campaign);
-            let decoded: super::BuybackCampaign = env.storage().instance().get(&DataKey::BuybackCampaign(campaign.id)).unwrap();
+            env.storage()
+                .instance()
+                .set(&DataKey::BuybackCampaign(campaign.id), &campaign);
+            let decoded: super::BuybackCampaign = env
+                .storage()
+                .instance()
+                .get(&DataKey::BuybackCampaign(campaign.id))
+                .unwrap();
             assert_eq!(decoded, campaign);
         });
+    }
+
+    // ─────────────────────────────────────────────────────────────────────
+    // Error-code documentation sync (#2257)
+    // ─────────────────────────────────────────────────────────────────────
+
+    /// The canonical error-code documentation table. It must stay in sync
+    /// with the `Error` associated constants; `test_error_docs_match_error_enum`
+    /// enforces this.
+    const ERROR_DOCS: &str = include_str!("../../../../docs/ERROR_CODES.md");
+
+    /// Parse the markdown table in `docs/ERROR_CODES.md` into
+    /// `(code, name)` pairs.
+    ///
+    /// Rows are expected to look like:
+    /// `| 14 | `ContractPaused` | ... | ... |`
+    fn parse_error_docs(docs: &str) -> Vec<(u32, String)> {
+        let mut entries = Vec::new();
+        for line in docs.lines() {
+            let line = line.trim();
+            if !line.starts_with('|') {
+                continue;
+            }
+            let cells: Vec<&str> = line.trim_matches('|').split('|').map(str::trim).collect();
+            if cells.len() < 2 {
+                continue;
+            }
+            let code = match cells[0].parse::<u32>() {
+                Ok(code) => code,
+                // Header / separator rows are not numeric.
+                Err(_) => continue,
+            };
+            let name = cells[1].trim_matches('`').trim().to_string();
+            entries.push((code, name));
+        }
+        entries
+    }
+
+    /// Every documented `(code, name)` pair must correspond to an `Error`
+    /// constant, and every `Error` constant must be documented.
+    #[test]
+    fn test_error_docs_match_error_enum() {
+        use super::Error;
+
+        // (code, name) for every public error constant.
+        let expected: &[(u32, &str)] = &[
+            (Error::InsufficientFee.0, "InsufficientFee"),
+            (Error::Unauthorized.0, "Unauthorized"),
+            (Error::InvalidParameters.0, "InvalidParameters"),
+            (Error::TokenNotFound.0, "TokenNotFound"),
+            (Error::MetadataAlreadySet.0, "MetadataAlreadySet"),
+            (Error::AlreadyInitialized.0, "AlreadyInitialized"),
+            (Error::InsufficientBalance.0, "InsufficientBalance"),
+            (Error::ArithmeticError.0, "ArithmeticError"),
+            (Error::BatchTooLarge.0, "BatchTooLarge"),
+            (Error::InvalidAmount.0, "InvalidAmount"),
+            (Error::ClawbackDisabled.0, "ClawbackDisabled"),
+            (Error::InvalidBurnAmount.0, "InvalidBurnAmount"),
+            (Error::BurnAmountExceedsBalance.0, "BurnAmountExceedsBalance"),
+            (Error::ContractPaused.0, "ContractPaused"),
+            (Error::InvalidTokenParams.0, "InvalidTokenParams"),
+            (Error::BatchCreationFailed.0, "BatchCreationFailed"),
+            (Error::StreamNotFound.0, "StreamNotFound"),
+            (Error::InvalidSchedule.0, "InvalidSchedule"),
+            (Error::StreamCancelled.0, "StreamCancelled"),
+            (Error::CliffNotReached.0, "CliffNotReached"),
+            (Error::NothingToClaim.0, "NothingToClaim"),
+            (Error::MissingAdmin.0, "MissingAdmin"),
+            (Error::MissingTreasury.0, "MissingTreasury"),
+            (Error::InvalidBaseFee.0, "InvalidBaseFee"),
+            (Error::InvalidMetadataFee.0, "InvalidMetadataFee"),
+            (Error::InconsistentTokenCount.0, "InconsistentTokenCount"),
+            (Error::WithdrawalCapExceeded.0, "WithdrawalCapExceeded"),
+            (Error::RecipientNotAllowed.0, "RecipientNotAllowed"),
+            (Error::TimelockNotExpired.0, "TimelockNotExpired"),
+            (Error::ChangeAlreadyExecuted.0, "ChangeAlreadyExecuted"),
+            (Error::ChangeNotFound.0, "ChangeNotFound"),
+            (Error::MaxSupplyExceeded.0, "MaxSupplyExceeded"),
+            (Error::InvalidMaxSupply.0, "InvalidMaxSupply"),
+            (Error::MintingDisabled.0, "MintingDisabled"),
+            (Error::TokenPaused.0, "TokenPaused"),
+            (Error::FreezeNotEnabled.0, "FreezeNotEnabled"),
+            (Error::AddressFrozen.0, "AddressFrozen"),
+            (Error::AddressNotFrozen.0, "AddressNotFrozen"),
+            (Error::ProposalInTerminalState.0, "ProposalInTerminalState"),
+            (Error::InvalidStateTransition.0, "InvalidStateTransition"),
+            (Error::InvalidTimeWindow.0, "InvalidTimeWindow"),
+            (Error::PayloadTooLarge.0, "PayloadTooLarge"),
+            (Error::ProposalNotFound.0, "ProposalNotFound"),
+            (Error::VotingNotStarted.0, "VotingNotStarted"),
+            (Error::VotingEnded.0, "VotingEnded"),
+            (Error::VotingClosed.0, "VotingClosed"),
+            (Error::AlreadyVoted.0, "AlreadyVoted"),
+            (Error::ProposalNotQueued.0, "ProposalNotQueued"),
+            (Error::ProposalCancelled.0, "ProposalCancelled"),
+            (Error::QuorumNotMet.0, "QuorumNotMet"),
+            (Error::CampaignNotFound.0, "CampaignNotFound"),
+            (Error::InvalidBudget.0, "InvalidBudget"),
+            (Error::InsufficientBudget.0, "InsufficientBudget"),
+            (Error::PriceTriggerNotMet.0, "PriceTriggerNotMet"),
+            (Error::CampaignExpiredError.0, "CampaignExpiredError"),
+            (Error::IntervalNotElapsed.0, "IntervalNotElapsed"),
+            (Error::AirdropNotFound.0, "AirdropNotFound"),
+            (Error::AirdropAlreadyClaimed.0, "AirdropAlreadyClaimed"),
+            (Error::InvalidMerkleProof.0, "InvalidMerkleProof"),
+            (Error::AirdropExpired.0, "AirdropExpired"),
+            (Error::AirdropNotStarted.0, "AirdropNotStarted"),
+            (Error::TemplateNotFound.0, "TemplateNotFound"),
+            (Error::UpgradeUnauthorized.0, "UpgradeUnauthorized"),
+            (Error::MigrationFailed.0, "MigrationFailed"),
+            (Error::CampaignAlreadyPaused.0, "CampaignAlreadyPaused"),
+            (Error::CampaignNotPaused.0, "CampaignNotPaused"),
+            (Error::CampaignCompleted.0, "CampaignCompleted"),
+            (Error::CampaignCancelled.0, "CampaignCancelled"),
+            (Error::DynamicQuorumDisabled.0, "DynamicQuorumDisabled"),
+            (
+                Error::InsufficientParticipationHistory.0,
+                "InsufficientParticipationHistory",
+            ),
+            (Error::InvalidQuorumBounds.0, "InvalidQuorumBounds"),
+            (Error::MultiSigNotConfigured.0, "MultiSigNotConfigured"),
+            (Error::MultiSigProposalNotFound.0, "MultiSigProposalNotFound"),
+            (Error::MultiSigAlreadyApproved.0, "MultiSigAlreadyApproved"),
+            (Error::MultiSigProposalExecuted.0, "MultiSigProposalExecuted"),
+            (Error::MultiSigProposalCancelled.0, "MultiSigProposalCancelled"),
+            (Error::MultiSigThresholdNotMet.0, "MultiSigThresholdNotMet"),
+            (Error::NotASigner.0, "NotASigner"),
+            (Error::InvalidThreshold.0, "InvalidThreshold"),
+            (Error::MetadataNotSet.0, "MetadataNotSet"),
+            (Error::BurnScheduleNotFound.0, "BurnScheduleNotFound"),
+            (Error::BurnScheduleLocked.0, "BurnScheduleLocked"),
+            (Error::StorageMigrationAlreadyRun.0, "StorageMigrationAlreadyRun"),
+            (
+                Error::StorageMigrationNotRequired.0,
+                "StorageMigrationNotRequired",
+            ),
+            (Error::DividendDistributionFailed.0, "DividendDistributionFailed"),
+            (Error::DividendZeroHolders.0, "DividendZeroHolders"),
+            (Error::DividendOverflow.0, "DividendOverflow"),
+            (Error::DividendExceedsPool.0, "DividendExceedsPool"),
+            (Error::BurnScheduleAlreadyExecuted.0, "BurnScheduleAlreadyExecuted"),
+            (Error::BurnScheduleCancelled.0, "BurnScheduleCancelled"),
+            (Error::InvalidUnlockTime.0, "InvalidUnlockTime"),
+            (Error::PartialBatchFailure.0, "PartialBatchFailure"),
+            (Error::StreamDisputed.0, "StreamDisputed"),
+            (Error::StreamNotDisputed.0, "StreamNotDisputed"),
+            (Error::DisputeAlreadyRaised.0, "DisputeAlreadyRaised"),
+            (Error::CampaignFinalizationFailed.0, "CampaignFinalizationFailed"),
+            (Error::ProposalNotCancellable.0, "ProposalNotCancellable"),
+            (Error::BurnReentrancyDetected.0, "BurnReentrancyDetected"),
+            (Error::InvalidMetadataHash.0, "InvalidMetadataHash"),
+            (Error::MetadataHashMismatch.0, "MetadataHashMismatch"),
+            (Error::MilestoneUnauthorized.0, "MilestoneUnauthorized"),
+            (Error::MilestoneAlreadyVerified.0, "MilestoneAlreadyVerified"),
+            (Error::VaultOwnerChangePending.0, "VaultOwnerChangePending"),
+            (Error::VaultOwnerChangeNotFound.0, "VaultOwnerChangeNotFound"),
+            (
+                Error::VaultOwnerChangeAlreadyApproved.0,
+                "VaultOwnerChangeAlreadyApproved",
+            ),
+            (Error::DistributionNotFound.0, "DistributionNotFound"),
+            (Error::DistributionWindowClosed.0, "DistributionWindowClosed"),
+            (Error::DistributionWindowOpen.0, "DistributionWindowOpen"),
+            (Error::DistributionAlreadyClaimed.0, "DistributionAlreadyClaimed"),
+            (
+                Error::DistributionAlreadyReclaimed.0,
+                "DistributionAlreadyReclaimed",
+            ),
+            (Error::DistributionZeroSupply.0, "DistributionZeroSupply"),
+            (Error::CommitRevealSessionNotFound.0, "CommitRevealSessionNotFound"),
+            (Error::CommitWindowClosed.0, "CommitWindowClosed"),
+            (Error::RevealWindowClosed.0, "RevealWindowClosed"),
+            (Error::RevealWindowOpen.0, "RevealWindowOpen"),
+            (Error::AlreadyCommitted.0, "AlreadyCommitted"),
+            (Error::AlreadyRevealed.0, "AlreadyRevealed"),
+            (Error::CommitmentMismatch.0, "CommitmentMismatch"),
+            (Error::NoBidderCommitment.0, "NoBidderCommitment"),
+            (Error::NoValidReveals.0, "NoValidReveals"),
+            (Error::AlreadyFinalised.0, "AlreadyFinalised"),
+            (Error::TooManyBidders.0, "TooManyBidders"),
+            (Error::ComplianceRuleExists.0, "ComplianceRuleExists"),
+            (Error::ComplianceRuleNotFound.0, "ComplianceRuleNotFound"),
+            (Error::ComplianceCheckFailed.0, "ComplianceCheckFailed"),
+            (Error::FreezeCooldownActive.0, "FreezeCooldownActive"),
+            (Error::ContinuationAlreadyPending.0, "ContinuationAlreadyPending"),
+            (Error::NoContinuationPending.0, "NoContinuationPending"),
+            (
+                Error::ContinuationNotYetEligible.0,
+                "ContinuationNotYetEligible",
+            ),
+            (Error::ReservationNotFound.0, "ReservationNotFound"),
+            (Error::ReservationNotPending.0, "ReservationNotPending"),
+            (Error::ReservationNotYetStuck.0, "ReservationNotYetStuck"),
+            (Error::InvalidProof.0, "InvalidProof"),
+            (Error::VerificationUnavailable.0, "VerificationUnavailable"),
+            (Error::ProposalNotAtQueueFront.0, "ProposalNotAtQueueFront"),
+            (Error::VaultCircuitBreakerActive.0, "VaultCircuitBreakerActive"),
+            (Error::MetadataImmutable.0, "MetadataImmutable"),
+            (Error::DuplicateSigners.0, "DuplicateSigners"),
+            (Error::StakingPoolNotFound.0, "StakingPoolNotFound"),
+            (Error::StakingNotActive.0, "StakingNotActive"),
+            (Error::InvalidRewardRate.0, "InvalidRewardRate"),
+            (Error::InsufficientStake.0, "InsufficientStake"),
+            (Error::PoolAlreadyExists.0, "PoolAlreadyExists"),
+            (Error::PoolNotFound.0, "PoolNotFound"),
+            (Error::IdenticalTokens.0, "IdenticalTokens"),
+            (Error::ZeroLiquidity.0, "ZeroLiquidity"),
+            (Error::ZeroAmountIn.0, "ZeroAmountIn"),
+            (Error::ZeroAmountOut.0, "ZeroAmountOut"),
+            (Error::ZeroShares.0, "ZeroShares"),
+            (Error::InsufficientReserves.0, "InsufficientReserves"),
+            (Error::SharesExceedBalance.0, "SharesExceedBalance"),
+        ];
+
+        let documented = parse_error_docs(ERROR_DOCS);
+        assert!(
+            !documented.is_empty(),
+            "docs/ERROR_CODES.md must contain a markdown table of error codes"
+        );
+
+        // Every documented row must match a known constant.
+        for (code, name) in &documented {
+            let found = expected
+                .iter()
+                .find(|(c, n)| c == code && n == name)
+                .unwrap_or_else(|| {
+                    panic!(
+                        "docs/ERROR_CODES.md documents `{name}` = {code}, \
+                         which does not match any Error constant"
+                    )
+                });
+            assert_eq!(found.0, *code);
+        }
+
+        // Every constant must be documented.
+        for (code, name) in expected {
+            assert!(
+                documented.iter().any(|(c, n)| c == code && n == name),
+                "Error::{name} = {code} is missing from docs/ERROR_CODES.md"
+            );
+        }
+    }
+
+    /// Every code mapped by `Error::name()` must be documented, and the
+    /// documented name must agree with `Error::name()`.
+    #[test]
+    fn test_error_name_matches_docs() {
+        use super::Error;
+
+        let documented = parse_error_docs(ERROR_DOCS);
+        for (code, name) in &documented {
+            let mapped = Error(*code).name();
+            if mapped != "UnknownError" {
+                assert_eq!(
+                    mapped, name,
+                    "Error::name() for code {code} is `{mapped}` but docs say `{name}`"
+                );
+            }
+        }
     }
 }
 // ═══════════════════════════════════════════════════════════════════════

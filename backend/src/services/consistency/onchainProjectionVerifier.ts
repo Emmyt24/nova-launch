@@ -1,11 +1,12 @@
-import { PrismaClient } from "@prisma/client";
+import { Prisma, PrismaClient } from "@prisma/client";
 import axios from "axios";
+import { logger } from "../../lib/logger";
 
 /**
  * On-Chain to Backend Projection Verifier
  *
  * Provides automated consistency verification between on-chain contract state
- * and backend database projections for tokens and burns.
+ * and backend database projections for tokens, burns and stream vaults.
  *
  * Usage:
  * - CI pipelines: Run as part of integration tests
@@ -47,8 +48,20 @@ export interface OnChainFactoryState {
   tokenCount: number;
 }
 
+/**
+ * On-chain vault (stream escrow) state, folded from the contract's
+ * `vlt_cr_v1` / `vlt_cl_v1` / `vlt_cn_v1` events.
+ */
+export interface OnChainVaultState {
+  streamId: number;
+  creator: string;
+  recipient: string;
+  amount: bigint;
+  status: "CREATED" | "CLAIMED" | "CANCELLED";
+}
+
 export interface ConsistencyDiff {
-  entity: "token" | "burn" | "factory";
+  entity: "token" | "burn" | "factory" | "vault";
   identifier: string;
   field: string;
   backendValue: string | number | boolean | null;
@@ -75,6 +88,90 @@ export interface VerifierConfig {
     amountDriftPercent?: number;
     countDriftAbsolute?: number;
   };
+}
+
+/**
+ * Minimal shape of a Horizon contract event record, as returned by
+ * `GET /contracts/:id/events`. Fields are optional because Horizon payloads
+ * are untrusted input and may omit any of them.
+ */
+interface HorizonEventRecord {
+  topic?: unknown[];
+  value?: unknown;
+  transaction_hash?: string;
+  id?: string;
+  paging_token?: string;
+}
+
+/**
+ * Type guard narrowing an untrusted value to a `HorizonEventRecord`.
+ */
+function isHorizonEventRecord(value: unknown): value is HorizonEventRecord {
+  return typeof value === "object" && value !== null;
+}
+
+/**
+ * Narrow an untrusted value to a plain object so its fields can be read.
+ */
+function asRecord(value: unknown): Record<string, unknown> {
+  return typeof value === "object" && value !== null
+    ? (value as Record<string, unknown>)
+    : {};
+}
+
+/**
+ * Coerce an untrusted value to a string, falling back to `""`.
+ */
+function toStringValue(value: unknown): string {
+  return typeof value === "string" ? value : "";
+}
+
+/**
+ * Coerce an untrusted value to a bigint, falling back to `0n`.
+ */
+function toBigIntValue(value: unknown): bigint {
+  if (typeof value === "bigint") return value;
+  if (typeof value === "number" && Number.isFinite(value)) {
+    return BigInt(Math.trunc(value));
+  }
+  if (typeof value === "string" && value.trim() !== "") {
+    try {
+      return BigInt(value);
+    } catch {
+      return BigInt(0);
+    }
+  }
+  return BigInt(0);
+}
+
+/**
+ * Coerce an untrusted value to a boolean, falling back to `false`.
+ */
+function toBooleanValue(value: unknown): boolean {
+  return typeof value === "boolean" ? value : false;
+}
+
+/**
+ * Coerce an untrusted value to an integer, falling back to `0`.
+ */
+function toIntValue(value: unknown): number {
+  if (typeof value === "number" && Number.isFinite(value)) {
+    return Math.trunc(value);
+  }
+  if (typeof value === "string") {
+    const parsed = parseInt(value, 10);
+    return Number.isNaN(parsed) ? 0 : parsed;
+  }
+  return 0;
+}
+
+/**
+ * Extract the embedded event records from a Horizon response body.
+ */
+function extractEventRecords(data: unknown): unknown[] {
+  const embedded = asRecord(asRecord(data)._embedded);
+  const records = embedded.records;
+  return Array.isArray(records) ? records : [];
 }
 
 // ============================================================================
@@ -116,12 +213,16 @@ export class OnChainDataFetcher {
         }
       );
 
-      if (response.data?._embedded?.records?.length > 0) {
-        return this.parseFactoryStateFromEvents(response.data._embedded.records);
+      const records = extractEventRecords(response.data);
+      if (records.length > 0) {
+        return this.parseFactoryStateFromEvents(records);
       }
       return null;
     } catch (error) {
-      console.warn("Failed to fetch factory state from Horizon:", error);
+      logger.warn("Failed to fetch factory state from Horizon", {
+        factoryContractId: this.factoryContractId,
+        error: error instanceof Error ? error.message : String(error),
+      });
       return null;
     }
   }
@@ -157,43 +258,127 @@ export class OnChainDataFetcher {
         }
       );
 
-      if (response.data?._embedded?.records) {
-        return response.data._embedded.records
+      const records = extractEventRecords(response.data);
+      if (records.length > 0) {
+        return records
+          .filter(isHorizonEventRecord)
           .filter(
-            (r: any) =>
-              r.topic?.[0] === "tok_burn" || r.topic?.[0] === "adm_burn"
+            (r) => r.topic?.[0] === "tok_burn" || r.topic?.[0] === "adm_burn"
           )
-          .map((r: any) => this.parseBurnEvent(r));
+          .map((r) => this.parseBurnEvent(r));
       }
       return [];
     } catch (error) {
-      console.warn(
-        `Failed to fetch burn events for ${tokenAddress}:`,
-        error
-      );
+      logger.warn("Failed to fetch burn events from Horizon", {
+        tokenAddress,
+        factoryContractId: this.factoryContractId,
+        error: error instanceof Error ? error.message : String(error),
+      });
       return null;
     }
   }
 
-  private parseFactoryStateFromEvents(events: any[]): OnChainFactoryState {
+  /**
+   * Fetch every vault lifecycle event from Horizon and fold them into the
+   * current per-vault state. Returns null when the factory contract isn't
+   * configured or the event lookup fails, so callers can report "could not
+   * compare" instead of treating every vault as missing on-chain.
+   */
+  async fetchVaultStates(
+    maxPages = 50
+  ): Promise<Map<number, OnChainVaultState> | null> {
+    if (!this.factoryContractId) {
+      return null;
+    }
+
+    const states = new Map<number, OnChainVaultState>();
+    let cursor: string | undefined;
+
+    try {
+      for (let page = 0; page < maxPages; page++) {
+        const response = await axios.get(
+          `${this.horizonUrl}/contracts/${this.factoryContractId}/events`,
+          {
+            params: { limit: 200, order: "asc", ...(cursor ? { cursor } : {}) },
+            timeout: 15000,
+          }
+        );
+
+        const records = extractEventRecords(response.data);
+        for (const record of records) {
+          this.applyVaultEvent(states, record);
+        }
+
+        if (records.length < 200) break;
+        const lastRecord = records[records.length - 1];
+        cursor = isHorizonEventRecord(lastRecord)
+          ? lastRecord.paging_token
+          : undefined;
+        if (!cursor) break;
+      }
+      return states;
+    } catch (error) {
+      logger.warn("Failed to fetch vault events from Horizon", {
+        factoryContractId: this.factoryContractId,
+        error: error instanceof Error ? error.message : String(error),
+      });
+      return null;
+    }
+  }
+
+  private applyVaultEvent(
+    states: Map<number, OnChainVaultState>,
+    event: unknown
+  ): void {
+    if (!isHorizonEventRecord(event)) return;
+    const topic = event.topic?.[0];
+    const value = asRecord(event.value);
+    const streamId = Number(
+      value.stream_id ?? value.streamId ?? event.topic?.[1]
+    );
+    if (!Number.isInteger(streamId)) return;
+
+    if (topic === "vlt_cr_v1") {
+      states.set(streamId, {
+        streamId,
+        creator: toStringValue(value.creator),
+        recipient: toStringValue(value.recipient),
+        amount: toBigIntValue(value.amount),
+        status: "CREATED",
+      });
+      return;
+    }
+
+    const existing = states.get(streamId);
+    if (!existing) return;
+    if (topic === "vlt_cl_v1") existing.status = "CLAIMED";
+    if (topic === "vlt_cn_v1") existing.status = "CANCELLED";
+  }
+
+  private parseFactoryStateFromEvents(events: unknown[]): OnChainFactoryState {
     const latest = events[0];
+    const value = isHorizonEventRecord(latest)
+      ? asRecord(latest.value)
+      : {};
     return {
-      admin: latest?.value?.admin || "",
-      treasury: latest?.value?.treasury || "",
-      baseFee: BigInt(latest?.value?.base_fee || "0"),
-      metadataFee: BigInt(latest?.value?.metadata_fee || "0"),
-      paused: latest?.value?.paused || false,
-      tokenCount: parseInt(latest?.value?.token_count || "0", 10),
+      admin: toStringValue(value.admin),
+      treasury: toStringValue(value.treasury),
+      baseFee: toBigIntValue(value.base_fee),
+      metadataFee: toBigIntValue(value.metadata_fee),
+      paused: toBooleanValue(value.paused),
+      tokenCount: toIntValue(value.token_count),
     };
   }
 
-  private parseBurnEvent(event: any): OnChainBurnRecord {
-    const value = event.value || {};
+  private parseBurnEvent(event: HorizonEventRecord): OnChainBurnRecord {
+    const value = asRecord(event.value);
+    const topicToken = event.topic?.[1];
     return {
-      tokenAddress: value.token_address || event.topic?.[1] || "",
-      from: value.from || "",
-      amount: BigInt(value.amount || "0"),
-      burnedBy: value.burned_by || value.from || "",
+      tokenAddress:
+        toStringValue(value.token_address) || toStringValue(topicToken),
+      from: toStringValue(value.from),
+      amount: toBigIntValue(value.amount),
+      burnedBy: toStringValue(value.burned_by) || toStringValue(value.from),
       isAdminBurn: event.topic?.[0] === "adm_burn",
       txHash: event.transaction_hash || event.id || "",
     };
@@ -395,6 +580,160 @@ export class OnChainProjectionVerifier {
   }
 
   /**
+   * Compare every projected vault (`Stream` row) with the state folded from
+   * on-chain vault events. Read-only: unlike `checkBurnTotals`, this never
+   * auto-reconciles. It only reports.
+   */
+  async checkVaultConsistency(): Promise<{
+    diffs: ConsistencyDiff[];
+    errors: string[];
+    projected: number;
+    onChain: number;
+  }> {
+    const diffs: ConsistencyDiff[] = [];
+    const errors: string[] = [];
+
+    try {
+      const streams = await this.prisma.stream.findMany({
+        select: {
+          streamId: true,
+          creator: true,
+          recipient: true,
+          amount: true,
+          status: true,
+        },
+        orderBy: { streamId: "asc" },
+      });
+
+      const onChain = await this.fetcher.fetchVaultStates();
+      if (onChain === null) {
+        errors.push("Could not fetch on-chain vault state");
+        return { diffs, errors, projected: streams.length, onChain: 0 };
+      }
+
+      const seen = new Set<number>();
+      for (const stream of streams) {
+        seen.add(stream.streamId);
+        const identifier = String(stream.streamId);
+        const chain = onChain.get(stream.streamId);
+
+        if (!chain) {
+          diffs.push({
+            entity: "vault",
+            identifier,
+            field: "existence",
+            backendValue: "exists",
+            onChainValue: null,
+            severity: "error",
+          });
+          continue;
+        }
+
+        if (stream.status !== chain.status) {
+          diffs.push({
+            entity: "vault",
+            identifier,
+            field: "status",
+            backendValue: stream.status,
+            onChainValue: chain.status,
+            severity: "error",
+          });
+        }
+
+        if (!this.isWithinTolerance(stream.amount, chain.amount)) {
+          diffs.push({
+            entity: "vault",
+            identifier,
+            field: "amount",
+            backendValue: stream.amount.toString(),
+            onChainValue: chain.amount.toString(),
+            severity: "error",
+          });
+        }
+
+        for (const field of ["creator", "recipient"] as const) {
+          if (chain[field] && stream[field] !== chain[field]) {
+            diffs.push({
+              entity: "vault",
+              identifier,
+              field,
+              backendValue: stream[field],
+              onChainValue: chain[field],
+              severity: "error",
+            });
+          }
+        }
+      }
+
+      for (const [streamId, chain] of onChain) {
+        if (seen.has(streamId)) continue;
+        diffs.push({
+          entity: "vault",
+          identifier: String(streamId),
+          field: "existence",
+          backendValue: null,
+          onChainValue: "exists",
+          // A vault created moments ago may simply not be ingested yet.
+          severity: chain.status === "CREATED" ? "warning" : "error",
+        });
+      }
+
+      return { diffs, errors, projected: streams.length, onChain: onChain.size };
+    } catch (error) {
+      errors.push(
+        `Vault consistency check failed: ${error instanceof Error ? error.message : String(error)}`
+      );
+      return { diffs, errors, projected: 0, onChain: 0 };
+    }
+  }
+
+  /**
+   * Structured report of on-chain vault state vs. the projection, for the
+   * admin reconciliation endpoint (#2208). Mismatches are grouped by kind so
+   * operators can tell missing rows apart from drifted fields.
+   */
+  async buildVaultReconciliationReport(): Promise<VaultReconciliationReport> {
+    const startTime = Date.now();
+    const { diffs, errors, projected, onChain } =
+      await this.checkVaultConsistency();
+
+    const mismatches: VaultMismatch[] = diffs.map((d) => ({
+      streamId: Number(d.identifier),
+      kind:
+        d.field !== "existence"
+          ? "field_mismatch"
+          : d.backendValue === null
+            ? "missing_in_projection"
+            : "missing_on_chain",
+      field: d.field,
+      projectionValue: d.backendValue,
+      onChainValue: d.onChainValue,
+      severity: d.severity,
+    }));
+
+    const count = (kind: VaultMismatch["kind"]) =>
+      mismatches.filter((m) => m.kind === kind).length;
+
+    return {
+      consistent: mismatches.length === 0 && errors.length === 0,
+      generatedAt: new Date().toISOString(),
+      durationMs: Date.now() - startTime,
+      summary: {
+        projectedVaults: projected,
+        onChainVaults: onChain,
+        mismatchedVaults: new Set(mismatches.map((m) => m.streamId)).size,
+        totalMismatches: mismatches.length,
+        missingOnChain: count("missing_on_chain"),
+        missingInProjection: count("missing_in_projection"),
+        fieldMismatches: count("field_mismatch"),
+        errors: errors.length,
+      },
+      mismatches,
+      errors,
+    };
+  }
+
+  /**
    * Check a single token's burn consistency
    */
   async checkTokenBurnConsistency(
@@ -494,7 +833,9 @@ export class OnChainProjectionVerifier {
     }
 
     // Build update payload — only fields that differ
-    const updateData: Record<string, any> = { lastReconciledAt: now };
+    const updateData: Prisma.TokenUncheckedUpdateInput = {
+      lastReconciledAt: now,
+    };
 
     if (token.totalBurned !== onChainTotalBurned) {
       updateData.totalBurned = onChainTotalBurned;
@@ -614,6 +955,38 @@ export class OnChainProjectionVerifier {
 }
 
 // ============================================================================
+// Vault reconciliation report
+// ============================================================================
+
+export interface VaultMismatch {
+  streamId: number;
+  kind: "missing_on_chain" | "missing_in_projection" | "field_mismatch";
+  /** `"existence"` for missing rows, otherwise the drifted field. */
+  field: string;
+  projectionValue: string | number | boolean | null;
+  onChainValue: string | number | boolean | null;
+  severity: "error" | "warning";
+}
+
+export interface VaultReconciliationReport {
+  consistent: boolean;
+  generatedAt: string;
+  durationMs: number;
+  summary: {
+    projectedVaults: number;
+    onChainVaults: number;
+    mismatchedVaults: number;
+    totalMismatches: number;
+    missingOnChain: number;
+    missingInProjection: number;
+    fieldMismatches: number;
+    errors: number;
+  };
+  mismatches: VaultMismatch[];
+  errors: string[];
+}
+
+// ============================================================================
 // Reconciliation
 // ============================================================================
 
@@ -649,7 +1022,15 @@ export async function runAndPrintConsistencyCheck(
   try {
     const verifier = new OnChainProjectionVerifier(prisma, config);
     const result = await verifier.runFullCheck();
-    console.log(verifier.formatResults(result));
+    logger.info("On-chain projection consistency check completed", {
+      consistent: result.consistent,
+      totalChecked: result.totalChecked,
+      tokensChecked: result.tokensChecked,
+      burnsChecked: result.burnsChecked,
+      diffCount: result.diffs.length,
+      errorCount: result.errors.length,
+      durationMs: result.duration,
+    });
     return result.consistent;
   } finally {
     await prisma.$disconnect();

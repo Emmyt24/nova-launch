@@ -2,6 +2,12 @@ use crate::storage;
 use crate::types::Error;
 use soroban_sdk::{symbol_short, Address, Env};
 
+// Holder-initiated burns require the holder's authorization and follow token pause/compliance
+// gates. Admin reclamation is implemented separately by `crate::clawback`, may operate on a
+// frozen holder, and emits a distinct event. Both operations intentionally contribute to the
+// same `TokenInfo::total_burned` and `burn_count` aggregates; analytics must use event topics when
+// it needs to distinguish holder burns from clawbacks.
+
 const MAX_BATCH_BURN: u32 = 100;
 
 pub fn burn(env: &Env, caller: Address, token_index: u32, amount: i128) -> Result<(), Error> {
@@ -27,6 +33,20 @@ fn burn_inner(env: &Env, caller: &Address, token_index: u32, amount: i128) -> Re
     if storage::is_token_paused(env, token_index) {
         return Err(Error::TokenPaused);
     }
+
+    // Compliance gate (#1853): jurisdiction is derived from contract storage,
+    // never supplied by the caller.
+    let jurisdiction = storage::get_token_jurisdiction(env, &info.address);
+    crate::compliance_reporting::check_compliance(
+        env,
+        jurisdiction,
+        crate::compliance_reporting::TransferParams {
+            token_address: info.address.clone(),
+            from: caller.clone(),
+            to: caller.clone(),
+            amount,
+        },
+    )?;
 
     let balance = storage::get_balance(env, token_index, caller);
     if balance < amount {
@@ -103,6 +123,24 @@ fn admin_burn_inner(
     if storage::is_token_paused(env, token_index) {
         return Err(Error::TokenPaused);
     }
+
+    // Compliance gate (#1853): jurisdiction is derived from contract storage,
+    // never supplied by the caller.
+    let jurisdiction = storage::get_token_jurisdiction(env, &info.address);
+    crate::compliance_reporting::check_compliance(
+        env,
+        jurisdiction,
+        crate::compliance_reporting::TransferParams {
+            token_address: info.address.clone(),
+            from: holder.clone(),
+            to: holder.clone(),
+            amount,
+        },
+    )?;
+
+    // Allowlist gate (#2245): admin burns move balances out of the holder's
+    // account, so the holder must be allowlisted when allowlist mode is on.
+    crate::allowlist::check_allowlist(env, token_index, holder)?;
 
     let balance = storage::get_balance(env, token_index, holder);
     if balance < amount {
@@ -192,6 +230,10 @@ fn batch_burn_inner(
         let (ref holder, amount) = burns.get(i).unwrap();
         validate_amount(amount)?;
         validate_address(holder)?;
+
+        // Allowlist gate (#2245): each holder whose balance is debited must be
+        // allowlisted when allowlist mode is enabled.
+        crate::allowlist::check_allowlist(env, token_index, holder)?;
 
         let balance = storage::get_balance(env, token_index, holder);
         if balance < amount {
@@ -328,6 +370,7 @@ mod burn_reentrancy_tests {
             is_paused: false,
             clawback_enabled: true,
             freeze_enabled: false,
+            allowlist_enabled: false,
         };
         storage::set_token_info(env, token_index, &info);
         storage::set_balance(env, token_index, &holder, 1_000_000);
@@ -347,7 +390,10 @@ mod burn_reentrancy_tests {
         assert_eq!(info.total_supply, 1_000_000 - 100);
         assert_eq!(info.total_burned, 100);
         assert_eq!(info.burn_count, 1);
-        assert_eq!(storage::get_balance(&env, token_index, &holder), 1_000_000 - 100);
+        assert_eq!(
+            storage::get_balance(&env, token_index, &holder),
+            1_000_000 - 100
+        );
     }
 
     /// Reentrancy lock is released after a successful burn.
@@ -397,5 +443,83 @@ mod burn_reentrancy_tests {
             "supply invariant violated"
         );
     }
-}
 
+    /// Admin burn is rejected when allowlist mode is on and the holder is not
+    /// allowlisted (#2245).
+    #[test]
+    fn test_admin_burn_rejected_when_holder_not_allowlisted() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let (holder, token_index) = setup_token(&env);
+        let admin = Address::generate(&env);
+        storage::set_admin(&env, &admin);
+
+        let mut info = storage::get_token_info(&env, token_index).unwrap();
+        info.allowlist_enabled = true;
+        storage::set_token_info(&env, token_index, &info);
+
+        let result = admin_burn(&env, admin.clone(), token_index, holder.clone(), 100);
+        assert_eq!(result, Err(Error::NotAllowlisted));
+
+        // Balance and aggregates untouched on rejection.
+        let info = storage::get_token_info(&env, token_index).unwrap();
+        assert_eq!(info.total_supply, 1_000_000);
+        assert_eq!(info.total_burned, 0);
+        assert_eq!(storage::get_balance(&env, token_index, &holder), 1_000_000);
+    }
+
+    /// Admin burn succeeds when allowlist mode is on and the holder is
+    /// allowlisted (#2245).
+    #[test]
+    fn test_admin_burn_allowed_when_holder_allowlisted() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let (holder, token_index) = setup_token(&env);
+        let admin = Address::generate(&env);
+        storage::set_admin(&env, &admin);
+
+        let mut info = storage::get_token_info(&env, token_index).unwrap();
+        info.allowlist_enabled = true;
+        storage::set_token_info(&env, token_index, &info);
+        crate::allowlist::add_to_allowlist(&env, &admin, token_index, holder.clone()).unwrap();
+
+        admin_burn(&env, admin.clone(), token_index, holder.clone(), 100).unwrap();
+
+        let info = storage::get_token_info(&env, token_index).unwrap();
+        assert_eq!(info.total_supply, 1_000_000 - 100);
+        assert_eq!(info.total_burned, 100);
+        assert_eq!(storage::get_balance(&env, token_index, &holder), 1_000_000 - 100);
+    }
+
+    /// Batch burn rejects the whole batch when any holder is not allowlisted
+    /// (#2245).
+    #[test]
+    fn test_batch_burn_rejected_when_holder_not_allowlisted() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let (holder, token_index) = setup_token(&env);
+        let admin = Address::generate(&env);
+        storage::set_admin(&env, &admin);
+
+        let mut info = storage::get_token_info(&env, token_index).unwrap();
+        info.allowlist_enabled = true;
+        storage::set_token_info(&env, token_index, &info);
+        crate::allowlist::add_to_allowlist(&env, &admin, token_index, holder.clone()).unwrap();
+
+        let other = Address::generate(&env);
+        storage::set_balance(&env, token_index, &other, 500);
+
+        let mut burns = soroban_sdk::Vec::new(&env);
+        burns.push_back((holder.clone(), 100));
+        burns.push_back((other.clone(), 100));
+
+        let result = batch_burn(&env, admin.clone(), token_index, burns);
+        assert_eq!(result, Err(Error::NotAllowlisted));
+
+        // No partial state changes.
+        let info = storage::get_token_info(&env, token_index).unwrap();
+        assert_eq!(info.total_supply, 1_000_000);
+        assert_eq!(storage::get_balance(&env, token_index, &holder), 1_000_000);
+        assert_eq!(storage::get_balance(&env, token_index, &other), 500);
+    }
+}

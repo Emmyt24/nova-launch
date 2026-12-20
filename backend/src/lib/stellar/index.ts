@@ -6,6 +6,9 @@
  */
 
 import * as StellarSdk from "@stellar/stellar-sdk";
+import { withRequestIdPropagation } from "./requestIdPropagation";
+
+export { withRequestIdPropagation } from "./requestIdPropagation";
 
 export interface StellarNetworkConfig {
   network: "testnet" | "mainnet";
@@ -28,16 +31,20 @@ export const stellarConfig: StellarNetworkConfig = {
 export function getHorizonServer(
   config: StellarNetworkConfig = stellarConfig
 ): StellarSdk.Horizon.Server {
-  return new StellarSdk.Horizon.Server(config.horizonUrl);
+  return withRequestIdPropagation(
+    new StellarSdk.Horizon.Server(config.horizonUrl)
+  );
 }
 
 /** Get or create Soroban RPC server instance */
 export function getSorobanServer(
   config: StellarNetworkConfig = stellarConfig
 ): StellarSdk.rpc.Server {
-  return new StellarSdk.rpc.Server(config.sorobanRpcUrl, {
-    timeout: 30 * 1000,
-  });
+  return withRequestIdPropagation(
+    new StellarSdk.rpc.Server(config.sorobanRpcUrl, {
+      timeout: 30 * 1000,
+    })
+  );
 }
 
 /**
@@ -51,7 +58,7 @@ export function getSorobanServer(
 export async function fetchAccountInfo(
   publicKey: string,
   config: StellarNetworkConfig = stellarConfig
-): Promise<StellarSdk.Horizon.AccountResponse> {
+): Promise<StellarSdk.Horizon.ServerApi.AccountRecord> {
   if (!/^G[A-Z0-9]{55}$/.test(publicKey)) {
     throw new Error(`Invalid Stellar public key: ${publicKey}`);
   }
@@ -71,13 +78,15 @@ export async function fetchAccountInfo(
 export async function submitTransaction(
   txXdr: string,
   config: StellarNetworkConfig = stellarConfig
-): Promise<StellarSdk.Horizon.SubmitTransactionResponse> {
+): Promise<StellarSdk.Horizon.HorizonApi.SubmitTransactionResponse> {
   if (!txXdr || typeof txXdr !== "string") {
     throw new Error("Invalid transaction XDR");
   }
 
   const horizon = getHorizonServer(config);
-  return horizon.submitTransaction(txXdr);
+  const networkPassphrase = getNetworkPassphrase(config);
+  const tx = StellarSdk.TransactionBuilder.fromXDR(txXdr, networkPassphrase);
+  return horizon.submitTransaction(tx);
 }
 
 /**
@@ -91,9 +100,9 @@ export function getNetworkPassphrase(
 ): string {
   switch (config.network) {
     case "mainnet":
-      return StellarSdk.Networks.PUBLIC_NETWORK_PASSPHRASE;
+      return StellarSdk.Networks.PUBLIC;
     case "testnet":
-      return StellarSdk.Networks.TESTNET_NETWORK_PASSPHRASE;
+      return StellarSdk.Networks.TESTNET;
     default:
       throw new Error(`Unknown network: ${config.network}`);
   }
@@ -114,7 +123,6 @@ export function createTransactionBuilder(
   return new StellarSdk.TransactionBuilder(sourceAccount, {
     fee: StellarSdk.BASE_FEE,
     networkPassphrase: passphrase,
-    v1: true,
   });
 }
 
@@ -127,17 +135,15 @@ export function createTransactionBuilder(
 export async function getCurrentBaseFee(
   config: StellarNetworkConfig = stellarConfig
 ): Promise<number> {
-  const horizon = getHorizonServer(config);
-  const server = new StellarSdk.Horizon.Server(config.horizonUrl);
+  const server = getHorizonServer(config);
   try {
-    const ledger = await server.ledgers().limit(1).order("desc").call();
-    const feeStats = await server.feeStats().call();
+    const feeStats = await server.feeStats();
     return Math.max(
-      StellarSdk.BASE_FEE,
-      parseInt(feeStats.max_fee.mode as string)
+      Number(StellarSdk.BASE_FEE),
+      parseInt(feeStats.max_fee.mode, 10)
     );
   } catch (error) {
-    return StellarSdk.BASE_FEE;
+    return Number(StellarSdk.BASE_FEE);
   }
 }
 
@@ -173,7 +179,7 @@ export async function addressExists(
 export async function getAccountBalances(
   publicKey: string,
   config: StellarNetworkConfig = stellarConfig
-): Promise<StellarSdk.Horizon.BalanceLineAsset[]> {
+): Promise<StellarSdk.Horizon.HorizonApi.BalanceLine[]> {
   const account = await fetchAccountInfo(publicKey, config);
   return account.balances;
 }

@@ -17,11 +17,39 @@
  *   DB_CONNECT_TIMEOUT_MS    – connection acquisition timeout ms    (default 5000)
  *   DB_IDLE_TIMEOUT_MS       – idle connection eviction timeout ms  (default 30000)
  *
+ * DB_POOL_MAX and DB_CONNECT_TIMEOUT_MS genuinely configure the real Prisma
+ * pool: lib/prisma.ts appends them to DATABASE_URL as `connection_limit` and
+ * `pool_timeout` (seconds) before constructing the PrismaClient. Any of those
+ * parameters already present on DATABASE_URL take precedence. When unset,
+ * Prisma's own defaults apply (the defaults above are only what
+ * getPoolConfig() reports). DB_POOL_MIN and DB_IDLE_TIMEOUT_MS have no Prisma
+ * connection-string equivalent and are informational only.
+ *
  * Security notes (OWASP DB hardening):
  *  - Connection string is read from env only; never hard-coded.
  *  - Query parameters are always passed as bound values (Prisma handles this).
  *  - Pool size is capped to prevent resource exhaustion.
  *  - Health-check uses a read-only probe (`SELECT 1`) with a short timeout.
+ *
+ * ## Two parallel database layers — which one to use
+ *
+ * This is **one of two independent database access layers** in the backend.
+ * The table below summarizes when to use each:
+ *
+ * | Layer | File | Technology | When to use |
+ * |-------|------|------------|-------------|
+ * | Prisma ORM | `backend/src/lib/db.ts` ← you are here | Prisma singleton | **Default for all new code** |
+ * | Raw pg | `backend/src/database/db.ts` | `pg.Pool` | Direct SQL, bulk ops, raw-transaction control |
+ *
+ * **New code should default to this file (Prisma).** The CRUD helpers exported
+ * below (`createToken`, `createBurnRecord`, `upsertUser`, etc.) cover the
+ * common cases. Use `backend/src/database/db.ts` only when you need
+ * capabilities that Prisma does not expose (e.g. `COPY`, advisory locks,
+ * `LISTEN`/`NOTIFY`, or explicit `BEGIN`/`COMMIT` transaction control).
+ *
+ * Subsystems that intentionally use the raw-pg layer are documented in
+ * `backend/src/database/db.ts` — open that file if you need to understand
+ * which services bypass Prisma and why.
  */
 
 import { prisma } from "./prisma";
@@ -90,6 +118,10 @@ export interface HealthCheckResult {
 
 /**
  * Runs a lightweight `SELECT 1` probe against the database.
+ *
+ * This is the single source of truth for the Prisma `SELECT 1` health probe.
+ * The probe in `lib/health/health.service.ts` delegates here so the two
+ * implementations cannot drift (timeout defaults, error message formats).
  *
  * Updates the internal pool stats on every call so that
  * `getPoolStats()` always reflects the latest state.
@@ -244,11 +276,12 @@ export async function upsertDailyAnalytics(
 }
 
 // ---------------------------------------------------------------------------
-// Legacy connection test (kept for backwards compatibility)
+// Legacy connection test (kept for backward compatibility)
 // ---------------------------------------------------------------------------
 
 /**
- * @deprecated Use `checkDatabaseHealth()` instead.
+ * @deprecated Use `checkDatabaseHealth` instead. Kept as a thin wrapper so
+ * existing call sites keep working while there is a single probe implementation.
  */
 export async function testConnection(): Promise<boolean> {
   const result = await checkDatabaseHealth();

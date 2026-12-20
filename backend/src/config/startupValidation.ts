@@ -7,6 +7,10 @@
  * Call validateEnvVars() first (fail-fast on missing/malformed vars), then
  * runStartupValidation() after validateEnv() and before app.listen().
  *
+ * This module's schemas are the authoritative deployment-time list of required variables.
+ * `env.ts` subsequently parses those values into the typed runtime `BackendEnv` and applies safe
+ * development defaults; live reachability checks belong here and run only after parsing succeeds.
+ *
  * Validation rules:
  *  1. All required vars must be present and non-empty.
  *  2. TWILIO_ACCOUNT_SID must start with "AC".
@@ -19,6 +23,7 @@
 import { z } from 'zod';
 import { BackendEnv } from './env';
 import { outboundFetch } from '../lib/outboundHttpClient';
+import { logger } from '../lib/logger';
 
 // ---------------------------------------------------------------------------
 // Internal probe helpers
@@ -34,7 +39,7 @@ const nonEmptyString = z.string().min(1, 'must be a non-empty string');
  * Required vars: missing any of these triggers process.exit(1).
  * Optional vars: absence produces a warning but execution continues.
  */
-const REQUIRED_SCHEMAS = {
+export const REQUIRED_SCHEMAS = {
   // ── Auth ──────────────────────────────────────────────────────────────────
   Auth: z.object({
     JWT_SECRET: nonEmptyString.describe('JWT signing secret'),
@@ -77,7 +82,7 @@ const REQUIRED_SCHEMAS = {
   }),
 } as const;
 
-const OPTIONAL_VARS: Record<string, { service: string; description: string }> = {
+export const OPTIONAL_VARS: Record<string, { service: string; description: string }> = {
   REDIS_URL: { service: 'Cache', description: 'Redis connection URL (defaults to localhost)' },
   SENTRY_DSN: { service: 'Observability', description: 'Sentry DSN for error tracking' },
   FACTORY_CONTRACT_ID: { service: 'Stellar', description: 'Soroban factory contract ID (required on mainnet)' },
@@ -137,47 +142,27 @@ export function validateEnvVars(env: NodeJS.ProcessEnv = process.env): void {
     }
   }
 
-  // Emit warnings for optional missing vars
+  // Emit warnings for optional missing vars (names/descriptions only — no values)
   if (warnings.length > 0) {
-    const byService: Record<string, ValidationWarning[]> = {};
-    for (const w of warnings) {
-      (byService[w.service] ??= []).push(w);
-    }
-    console.warn('\n⚠️  Optional environment variables not set:');
-    for (const [service, vars] of Object.entries(byService)) {
-      console.warn(`  [${service}]`);
-      for (const v of vars) {
-        console.warn(`    • ${v.variable}: ${v.description}`);
-      }
-    }
-    console.warn('');
+    logger.warn('Optional environment variables not set', {
+      missing: warnings.map((w) => ({
+        service: w.service,
+        variable: w.variable,
+        description: w.description,
+      })),
+    });
   }
 
   // Fail fast if any required vars are missing or malformed
   if (failures.length > 0) {
-    const byService: Record<string, ValidationFailure[]> = {};
-    for (const f of failures) {
-      (byService[f.service] ??= []).push(f);
-    }
-
-    const lines: string[] = [
-      '',
-      '❌ Startup failed — missing or invalid environment variables:',
-      '',
-    ];
-    for (const [service, vars] of Object.entries(byService)) {
-      lines.push(`  [${service}]`);
-      for (const v of vars) {
-        lines.push(`    • ${v.variable}: ${v.message}`);
-      }
-    }
-    lines.push('');
-    lines.push(
-      'Set the missing variables in your .env file or deployment environment and restart.'
-    );
-    lines.push('');
-
-    console.error(lines.join('\n'));
+    logger.error('Startup failed — missing or invalid environment variables', {
+      failures: failures.map((f) => ({
+        service: f.service,
+        variable: f.variable,
+        message: f.message,
+      })),
+      hint: 'Set the missing variables in your .env file or deployment environment and restart.',
+    });
     process.exit(1);
   }
 }
@@ -366,7 +351,7 @@ export async function runStartupValidation(env: BackendEnv): Promise<void> {
   const allOk = networkOk && dbCheck.ok;
 
   if (allOk) {
-    console.log('✅ Startup validation passed. Network report:', JSON.stringify(networkReport));
+    logger.info('Startup validation passed', { networkReport });
     return;
   }
 
@@ -391,6 +376,8 @@ export async function runStartupValidation(env: BackendEnv): Promise<void> {
   if (isProduction) {
     throw new Error(message);
   } else {
-    console.warn(`⚠️  ${message}`);
+    logger.warn('Startup validation failed', {
+      failures: failures.map((c) => ({ name: c.name, error: c.error })),
+    });
   }
 }

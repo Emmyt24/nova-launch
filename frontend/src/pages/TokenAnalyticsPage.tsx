@@ -2,10 +2,12 @@ import { useState, useMemo } from 'react';
 import { useTokenAnalytics } from '../hooks/useTokenAnalytics';
 import { TimeRangeSelector, type TimeRange, type TimeRangePreset } from '../components/TokenAnalytics/TimeRangeSelector';
 import { GranularityToggle, type Granularity } from '../components/TokenAnalytics/GranularityToggle';
-import { SupplyChart, BurnRateChart, ActivityFeed } from '../components/TokenAnalytics';
-import { Spinner } from '../components/UI/Spinner';
+import { ActivityFeed } from '../components/TokenAnalytics/ActivityFeed';
+import { LazySupplyChart, LazyBurnRateChart } from '../components/TokenAnalytics/LazyCharts';
+import { Skeleton, SkeletonCard } from '../components/UI/Skeleton';
 import { Button } from '../components/UI/Button';
-import { truncateAddress, formatTokenSupply } from '../utils/formatting';
+import { formatTokenSupply } from '../utils/formatting';
+import { AddressDisplay } from '../components/UI/AddressDisplay';
 
 interface Props {
   /** Token contract address from the route parameter */
@@ -76,11 +78,13 @@ export default function TokenAnalyticsPage({ address }: Props) {
   if (loading && !stats) {
     return (
       <div
-        className="flex items-center justify-center min-h-screen"
+        className="mx-auto max-w-7xl space-y-8 px-4 py-8"
         role="status"
         aria-label="Loading analytics"
       >
-        <Spinner size="lg" />
+        <div className="space-y-2"><Skeleton width="14rem" height="2rem" /><Skeleton width="20rem" /></div>
+        <div className="grid grid-cols-2 gap-4 sm:grid-cols-4">{Array.from({ length: 4 }, (_, index) => <SkeletonCard key={index} />)}</div>
+        <div className="grid grid-cols-1 gap-6 md:grid-cols-2"><Skeleton height="20rem" /><Skeleton height="20rem" /></div>
         <span className="sr-only">Loading analytics…</span>
       </div>
     );
@@ -108,8 +112,8 @@ export default function TokenAnalyticsPage({ address }: Props) {
           <h1 className="text-2xl font-bold text-gray-900">
             {stats?.name ?? 'Token'} Analytics
           </h1>
-          <p className="text-sm text-gray-500 font-mono mt-1">
-            {truncateAddress(address, 10, 8)}
+          <p className="text-sm text-gray-500 mt-1">
+            <AddressDisplay address={address} chars={8} />
           </p>
         </div>
         <Button variant="outline" size="sm" onClick={refresh} aria-label="Refresh analytics data">
@@ -158,8 +162,8 @@ export default function TokenAnalyticsPage({ address }: Props) {
 
       {/* Charts */}
       <section aria-label="Supply and burn charts" className="grid grid-cols-1 md:grid-cols-2 gap-6">
-        <SupplyChart data={supplyHistory} symbol={symbol} loading={loading} />
-        <BurnRateChart data={dailyBurns} symbol={symbol} loading={loading} />
+        <LazySupplyChart data={supplyHistory} symbol={symbol} loading={loading} />
+        <LazyBurnRateChart data={dailyBurns} symbol={symbol} loading={loading} />
       </section>
 
       {/* Activity feed */}

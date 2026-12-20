@@ -1,3 +1,5 @@
+use crate::storage;
+use crate::types::Error;
 /// invariants.rs
 ///
 /// Internal correctness assertions for the token-factory contract.
@@ -8,9 +10,7 @@
 ///   1. Supply conservation   — current_supply + total_burned == initial_supply
 ///   2. Monotonic counters    — token_count and stream_counts never decrease
 ///   3. Proposal terminal-state immutability  — (governance placeholder)
-
 use soroban_sdk::Env;
-use crate::storage;
 
 // ─────────────────────────────────────────────────────────────────────────────
 // 1. Supply Conservation
@@ -19,34 +19,39 @@ use crate::storage;
 /// Assert that `current_supply + total_burned == initial_supply` for the
 /// given token.
 ///
-/// Panics in debug/test builds when the invariant is violated.
-pub fn assert_supply_conservation(env: &Env, token_index: u32, initial_supply: i128) {
-    let info = storage::get_token_info(env, token_index)
-        .expect("invariant: token must exist");
+/// Returns `Error::TokenNotFound` when the token does not exist instead of
+/// panicking, so callers/SDKs can handle the failure. Panics in debug/test
+/// builds when the invariant is violated.
+pub fn assert_supply_conservation(
+    env: &Env,
+    token_index: u32,
+    initial_supply: i128,
+) -> Result<(), Error> {
+    let info = storage::get_token_info(env, token_index).ok_or(Error::TokenNotFound)?;
 
     let current_supply = info.total_supply;
-    let total_burned   = storage::get_total_burned(env, token_index);
+    let total_burned = storage::get_total_burned(env, token_index);
 
     let reconstructed = current_supply
         .checked_add(total_burned)
         .expect("invariant: supply + burned overflows i128");
 
     assert_eq!(
-        reconstructed,
-        initial_supply,
+        reconstructed, initial_supply,
         "INVARIANT VIOLATION [supply_conservation]: \
          current_supply({}) + total_burned({}) = {} != initial_supply({})",
-        current_supply,
-        total_burned,
-        reconstructed,
-        initial_supply,
+        current_supply, total_burned, reconstructed, initial_supply,
     );
+
+    Ok(())
 }
 
 /// Assert that `current_supply` is non-negative.
-pub fn assert_supply_non_negative(env: &Env, token_index: u32) {
-    let info = storage::get_token_info(env, token_index)
-        .expect("invariant: token must exist");
+///
+/// Returns `Error::TokenNotFound` when the token does not exist instead of
+/// panicking.
+pub fn assert_supply_non_negative(env: &Env, token_index: u32) -> Result<(), Error> {
+    let info = storage::get_token_info(env, token_index).ok_or(Error::TokenNotFound)?;
 
     assert!(
         info.total_supply >= 0,
@@ -54,6 +59,8 @@ pub fn assert_supply_non_negative(env: &Env, token_index: u32) {
          total_supply({}) must not be negative",
         info.total_supply,
     );
+
+    Ok(())
 }
 
 /// Assert that `total_burned` is non-negative and does not exceed
@@ -95,11 +102,7 @@ pub fn assert_token_count_monotonic(env: &Env, floor: u32) {
 
 /// Assert that the stream count for a beneficiary has not decreased below
 /// `floor`.
-pub fn assert_stream_count_monotonic(
-    env: &Env,
-    beneficiary: &soroban_sdk::Address,
-    floor: u32,
-) {
+pub fn assert_stream_count_monotonic(env: &Env, beneficiary: &soroban_sdk::Address, floor: u32) {
     let current = storage::get_beneficiary_stream_count(env, beneficiary);
     assert!(
         current >= floor,
@@ -152,12 +155,30 @@ impl ProposalStatus {
 pub fn assert_terminal_state_immutable(before: ProposalStatus, after: ProposalStatus) {
     if before.is_terminal() {
         assert_eq!(
-            before,
-            after,
+            before, after,
             "INVARIANT VIOLATION [terminal_state_immutable]: \
              proposal transitioned out of terminal state {:?} → {:?}",
-            before,
-            after,
+            before, after,
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use soroban_sdk::Env;
+
+    #[test]
+    fn supply_conservation_missing_token_returns_typed_error() {
+        let env = Env::default();
+        let result = assert_supply_conservation(&env, 0, 1_000);
+        assert_eq!(result, Err(Error::TokenNotFound));
+    }
+
+    #[test]
+    fn supply_non_negative_missing_token_returns_typed_error() {
+        let env = Env::default();
+        let result = assert_supply_non_negative(&env, 0);
+        assert_eq!(result, Err(Error::TokenNotFound));
     }
 }

@@ -188,9 +188,16 @@ router.get("/tokens", discoveryRateLimiter, async (req: Request, res: Response) 
   }
 
   const { q, category, network, hasMetadata, sortBy, sortOrder, limit: limitStr, offset: offsetStr } = parsed.data;
-  const limit  = Math.min(parseInt(limitStr), 100);
-  const offset = parseInt(offsetStr);
+  // Parse with an explicit radix and guard against non-finite results so a
+  // malformed value can never yield NaN (which would also poison the cache
+  // key). Fall back to the schema defaults, then clamp to sane bounds:
+  // offset >= 0, 1 <= limit <= 100.
+  const parsedLimit  = parseInt(limitStr, 10);
+  const parsedOffset = parseInt(offsetStr, 10);
+  const limit  = Number.isFinite(parsedLimit)  ? Math.min(Math.max(parsedLimit, 1), 100) : 20;
+  const offset = Number.isFinite(parsedOffset) ? Math.max(parsedOffset, 0) : 0;
 
+  // Cache key is built from the sanitized numbers, never the raw strings.
   const cacheKey = JSON.stringify({ q, category, network, hasMetadata, sortBy, sortOrder, limit, offset });
   const cached = cacheGet(cacheKey);
   if (cached) return res.json({ ...cached as object, cached: true });
@@ -226,16 +233,15 @@ router.get("/tokens", discoveryRateLimiter, async (req: Request, res: Response) 
       // visibility change or delete can't produce an inconsistent page/total.
       const { fetchedTokens, count, ids } = await withTimeoutBudget(
         prisma.$transaction(async (tx) => {
-          const idRows = await tx.$queryRawUnsafe<{ id: string }[]>(
-            `SELECT id FROM "Token"
-             WHERE "isPublic" = true
-               AND to_tsvector('english', name || ' ' || symbol) @@ plainto_tsquery('english', $1)
-               ${category  ? `AND category = '${category}'::"TokenCategory"` : ""}
-               ${network   ? `AND network  = '${network}'` : ""}
-               ${hasMetadata === "true"  ? `AND "metadataUri" IS NOT NULL` : ""}
-               ${hasMetadata === "false" ? `AND "metadataUri" IS NULL` : ""}`,
-            q
-          );
+          const hasMetadataBool = hasMetadata === "true" ? true : hasMetadata === "false" ? false : null;
+          const idRows = await tx.$queryRaw<{ id: string }[]>(Prisma.sql`
+            SELECT id FROM "Token"
+            WHERE "isPublic" = true
+              AND to_tsvector('english', name || ' ' || symbol) @@ plainto_tsquery('english', ${q})
+              AND (${category === undefined ? Prisma.sql`TRUE` : Prisma.sql`category = ${category}::"TokenCategory"`})
+              AND (${network === undefined ? Prisma.sql`TRUE` : Prisma.sql`network = ${network}`})
+              AND (${hasMetadataBool === null ? Prisma.sql`TRUE` : hasMetadataBool === true ? Prisma.sql`"metadataUri" IS NOT NULL` : Prisma.sql`"metadataUri" IS NULL`})
+          `);
           const ids = idRows.map((r) => r.id);
           if (ids.length === 0) {
             return { fetchedTokens: [] as any[], count: 0, ids };

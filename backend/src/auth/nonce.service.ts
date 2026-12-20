@@ -37,49 +37,78 @@ interface NonceEntry {
 export class NonceService implements OnModuleDestroy {
   private readonly logger = new Logger(NonceService.name);
   private readonly redis: Redis;
-  private cleanupInterval: NodeJS.Timeout;
+  private cleanupInterval?: NodeJS.Timeout;
 
   constructor(redisClient?: Redis) {
-    this.redis =
-      redisClient ??
-      new Redis({
-        host: process.env.REDIS_HOST ?? "localhost",
-        port: Number(process.env.REDIS_PORT ?? 6379),
-        password: process.env.REDIS_PASSWORD,
-        lazyConnect: true,
-      });
+    this.redis = redisClient ?? NonceService.createRedisClient(this.logger);
 
     // Safety-net cleanup: scan for any nonce keys whose TTL has already fired
     // but whose entries were somehow not evicted (e.g., Redis maxmemory policy
     // set to noeviction). In normal operation Redis TTL handles eviction.
-    this.cleanupInterval = setInterval(
-      () => this.cleanupUsedNonces(),
-      60_000
-    );
+    //
+    // The interval is unref'd so it never keeps the Node event loop alive on
+    // its own (graceful shutdown, tests with --detectOpenHandles). The timer is
+    // still cleared explicitly via stop()/onModuleDestroy().
+    this.cleanupInterval = setInterval(() => this.cleanupUsedNonces(), 60_000);
+    this.cleanupInterval?.unref?.();
+  }
+
+  /**
+   * Builds the implicit Redis client from environment configuration.
+   *
+   * The `localhost:6379` fallback is only safe for development/test. In
+   * production a missing REDIS_HOST/REDIS_URL is a misconfiguration that would
+   * silently break nonce issuance, so we throw instead of guessing an endpoint.
+   * No connection details or secrets are logged.
+   */
+  private static createRedisClient(logger: Logger): Redis {
+    const host = process.env.REDIS_HOST;
+    const url = process.env.REDIS_URL;
+
+    if (!host && !url) {
+      if (process.env.NODE_ENV === "production") {
+        throw new Error(
+          "Redis is not configured: set REDIS_URL or REDIS_HOST in production"
+        );
+      }
+      logger.warn(
+        "REDIS_URL/REDIS_HOST not set; falling back to localhost:6379 (non-production only)"
+      );
+    }
+
+    return new Redis({
+      host: host ?? "localhost",
+      port: Number(process.env.REDIS_PORT ?? 6379),
+      password: process.env.REDIS_PASSWORD,
+      lazyConnect: true,
+    });
   }
 
   /**
    * Generates a one-time nonce for the given public key and stores it in
    * Redis with a TTL equal to NONCE_EXPIRY_MS.  The key format is
    * `nonce:<uuid>` and the value is a JSON-encoded NonceEntry.
+   *
+   * Throws on Redis write failure to prevent dead-on-arrival nonces.
    */
-  generateNonce(publicKey: string): NonceResponseDto {
+  async generateNonce(publicKey: string): Promise<NonceResponseDto> {
     const nonce = uuidv4();
     const expiresAt = Date.now() + AUTH_CONSTANTS.NONCE_EXPIRY_MS;
     const entry: NonceEntry = { publicKey, expiresAt, used: false };
 
-    // Fire-and-forget; we return the dto synchronously.  The SET is atomic
-    // and the TTL ensures automatic expiry even if the process crashes.
-    this.redis
-      .set(
+    try {
+      await this.redis.set(
         `${NONCE_KEY_PREFIX}${nonce}`,
         JSON.stringify(entry),
         "EX",
         NONCE_TTL_SECONDS
-      )
-      .catch((err) =>
-        this.logger.error(`Failed to store nonce in Redis: ${err.message}`)
       );
+    } catch (err) {
+      this.logger.error(
+        `Failed to store nonce in Redis: ${(err as Error).message}`
+      );
+      throw new Error("Failed to generate nonce: Redis write failed");
+    }
 
     const message = `${AUTH_CONSTANTS.STELLAR_MESSAGE_PREFIX}${nonce}`;
     return { nonce, expiresAt, message };
@@ -153,7 +182,20 @@ export class NonceService implements OnModuleDestroy {
         for (const key of keys) {
           const raw = await this.redis.get(key);
           if (!raw) continue;
-          const entry: NonceEntry = JSON.parse(raw);
+
+          // Guard against poisoned/corrupt serialized state: a malformed value
+          // must not throw and crash the cleanup task. Skip the key instead.
+          // The raw payload is intentionally not logged to avoid leaking data.
+          let entry: NonceEntry;
+          try {
+            entry = JSON.parse(raw) as NonceEntry;
+          } catch {
+            this.logger.warn(
+              `Skipping nonce key with invalid JSON during cleanup: ${key}`
+            );
+            continue;
+          }
+
           if (entry.used) {
             await this.redis.del(key);
             cleaned++;
@@ -165,14 +207,22 @@ export class NonceService implements OnModuleDestroy {
         this.logger.debug(`Cleanup removed ${cleaned} used nonce key(s)`);
       }
     } catch (err) {
-      this.logger.error(
-        `Nonce cleanup error: ${(err as Error).message}`
-      );
+      this.logger.error(`Nonce cleanup error: ${(err as Error).message}`);
+    }
+  }
+
+  /**
+   * Stops the background cleanup interval. Safe to call multiple times.
+   */
+  stop(): void {
+    if (this.cleanupInterval) {
+      clearInterval(this.cleanupInterval);
+      this.cleanupInterval = undefined;
     }
   }
 
   onModuleDestroy(): void {
-    clearInterval(this.cleanupInterval);
+    this.stop();
     this.redis.disconnect();
   }
 }

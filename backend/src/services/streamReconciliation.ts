@@ -1,6 +1,36 @@
 import { PrismaClient, StreamStatus } from "@prisma/client";
+import axios from "axios";
 import { logger } from "../lib/logger";
+import { stellarConfig } from "../lib/stellar";
 import { eventBus } from "./eventBus";
+
+/**
+ * Stream reconciliation — the second half of the stream projection pipeline.
+ *
+ * `streamProjectionService.ts` builds the `Stream` projection (the `prisma.stream`
+ * rows) from on-chain events. This service is deliberately kept separate from
+ * that projection builder: it does not build or mutate the projection, it only
+ * *reads* it and checks it against a second source of truth.
+ *
+ * What "divergence" means here: for each stream in a non-terminal status
+ * (`CREATED` or `CLAIMED`), the projected balance is derived from the projection
+ * row (`calculateProjectedBalance`: `0` once `CLAIMED`, otherwise `amount`), and
+ * that value is compared against the balance read back from the chain
+ * (`fetchOnChainBalance`, via Horizon contract events). A divergence is recorded
+ * whenever the two disagree — i.e. the projection built by
+ * `streamProjectionService.ts` no longer matches on-chain state. Divergences are
+ * surfaced as `StreamDivergence` records and published on the eventBus as
+ * `"stream.divergence_detected"` (consumed by `streamDivergenceAlerting.ts`).
+ *
+ * Deliberate exceptions to the "compare projection against chain" convention:
+ * - Streams in terminal statuses (e.g. `CANCELLED`) are not queried at all, so
+ *   they are never reconciled.
+ * - When no on-chain balance can be resolved (`fetchOnChainBalance` returns
+ *   `null`, e.g. no `factoryContractId` configured or the event lookup fails),
+ *   the stream is skipped rather than reported as a divergence.
+ * - The projection is never repaired here; reconciliation only detects and
+ *   reports, leaving any correction to the projection builder.
+ */
 
 export interface StreamDivergence {
   streamId: number;
@@ -36,15 +66,26 @@ export class StreamReconciliationService {
   private prisma: PrismaClient;
   private reconciliationIntervalMs: number;
   private lastReconciliation?: Date;
+  private horizonUrl: string;
+  private factoryContractId: string;
 
   constructor(
     prisma: PrismaClient,
     reconciliationIntervalMs: number = parseInt(
       process.env.STREAM_RECONCILIATION_INTERVAL_MS || "300000"
-    ) // 5 minutes default
+    ), // 5 minutes default
+    config: { horizonUrl?: string; factoryContractId?: string } = {}
   ) {
     this.prisma = prisma;
     this.reconciliationIntervalMs = reconciliationIntervalMs;
+    this.horizonUrl =
+      config.horizonUrl ||
+      process.env.STELLAR_HORIZON_URL ||
+      stellarConfig.horizonUrl;
+    this.factoryContractId =
+      config.factoryContractId ||
+      process.env.FACTORY_CONTRACT_ID ||
+      stellarConfig.factoryContractId;
   }
 
   async reconcile(): Promise<StreamReconciliationResult> {
@@ -151,14 +192,82 @@ export class StreamReconciliationService {
 
   private async fetchOnChainBalance(streamId: number): Promise<bigint | null> {
     try {
-      // This would call the on-chain contract via Web3/blockchain API
-      // For now, this is a placeholder that would be implemented with actual chain integration
-      // In production, this would call a blockchain RPC or contract query
-      return BigInt(0);
+      if (!this.factoryContractId) {
+        return null;
+      }
+
+      const response = await axios.get(
+        `${this.horizonUrl}/contracts/${this.factoryContractId}/events`,
+        {
+          params: {
+            topic: `vlt_cr_v1,${streamId}`,
+            limit: 10,
+            order: "desc",
+          },
+          timeout: 10000,
+        }
+      );
+
+      const records = response.data?._embedded?.records || [];
+      if (records.length === 0) {
+        // Fallback query across recent contract events to locate this stream
+        const fallbackResponse = await axios.get(
+          `${this.horizonUrl}/contracts/${this.factoryContractId}/events`,
+          {
+            params: {
+              limit: 50,
+              order: "desc",
+            },
+            timeout: 10000,
+          }
+        );
+        const fallbackRecords = fallbackResponse.data?._embedded?.records || [];
+        const matching = fallbackRecords.find(
+          (r: any) =>
+            r.topic?.[1] === String(streamId) ||
+            r.value?.stream_id === streamId ||
+            r.value?.streamId === streamId
+        );
+        if (matching) {
+          return this.parseStreamBalanceFromEvent(matching);
+        }
+        return null;
+      }
+
+      return this.parseStreamBalanceFromEvent(records[0]);
     } catch (err) {
-      logger.warn(`Failed to fetch on-chain balance for stream ${streamId}`);
+      logger.warn(
+        `Failed to fetch on-chain balance for stream ${streamId}: ${
+          err instanceof Error ? err.message : String(err)
+        }`
+      );
       return null;
     }
+  }
+
+  private parseStreamBalanceFromEvent(event: any): bigint {
+    const topic = event?.topic?.[0];
+    if (
+      topic === "vlt_cl_v1" ||
+      topic === "vlt_cn_v1" ||
+      topic === "strm_cl_v1" ||
+      topic === "strm_cn_v1"
+    ) {
+      return BigInt(0);
+    }
+    const value = event?.value;
+    if (value === undefined || value === null) {
+      return BigInt(0);
+    }
+    if (typeof value === "object") {
+      if (value.amount !== undefined) {
+        return BigInt(value.amount);
+      }
+      if (Array.isArray(value) && value.length >= 3) {
+        return BigInt(value[2]);
+      }
+    }
+    return BigInt(value.toString());
   }
 
   getLastReconciliationTime(): Date | undefined {
@@ -182,34 +291,6 @@ export class StreamReconciliationService {
     lines.push(`  Duration:         ${result.reconciliationTime}ms`);
     lines.push(`  Total Streams:    ${result.totalStreams}`);
     lines.push(`  Checked:          ${result.streamsChecked}`);
-    lines.push(`  Divergences:      ${result.divergences.length}`);
-    lines.push(`  Errors:           ${result.errors.length}`);
-    lines.push("───────────────────────────────────────────────────────");
+    lines.push(`
 
-    if (result.errors.length > 0) {
-      lines.push("  ERRORS:");
-      result.errors.forEach((err) => {
-        lines.push(`    ⚠ ${err}`);
-      });
-      lines.push("");
-    }
-
-    if (result.divergences.length > 0) {
-      lines.push("  DIVERGENCES:");
-      result.divergences.forEach((div) => {
-        lines.push(`    ❌ Stream ${div.streamId} (${div.field})`);
-        lines.push(`       Projected: ${div.projectedValue}`);
-        lines.push(`       On-chain:  ${div.onChainValue}`);
-      });
-    } else {
-      lines.push("  ✅ All streams reconciled successfully");
-    }
-
-    lines.push("═══════════════════════════════════════════════════════");
-    return lines.join("\n");
-  }
-}
-
-export const streamReconciliationService = new StreamReconciliationService(
-  new PrismaClient()
-);
+/* … truncated 986 chars — edit only what you need near the top … */

@@ -33,6 +33,47 @@ describe("JobQueue", () => {
     q.stop();
   });
 
+  // ── Concurrency resolution ────────────────────────────────────────────────
+
+  describe("JOB_QUEUE_CONCURRENCY resolution", () => {
+    const originalEnv = process.env.JOB_QUEUE_CONCURRENCY;
+
+    afterEach(() => {
+      if (originalEnv === undefined) {
+        delete process.env.JOB_QUEUE_CONCURRENCY;
+      } else {
+        process.env.JOB_QUEUE_CONCURRENCY = originalEnv;
+      }
+      vi.resetModules();
+    });
+
+    /** Re-import jobQueue so the module-level concurrency is re-evaluated. */
+    async function resolveConcurrency(value: string): Promise<number> {
+      process.env.JOB_QUEUE_CONCURRENCY = value;
+      vi.resetModules();
+      const mod = await import("../services/jobQueue");
+      return mod.JOB_QUEUE_CONCURRENCY;
+    }
+
+    it("falls back to 2 when JOB_QUEUE_CONCURRENCY=0", async () => {
+      const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+      expect(await resolveConcurrency("0")).toBe(2);
+      expect(warn).toHaveBeenCalled();
+      warn.mockRestore();
+    });
+
+    it("falls back to 2 when JOB_QUEUE_CONCURRENCY=abc", async () => {
+      const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+      expect(await resolveConcurrency("abc")).toBe(2);
+      expect(warn).toHaveBeenCalled();
+      warn.mockRestore();
+    });
+
+    it("honours a valid JOB_QUEUE_CONCURRENCY value", async () => {
+      expect(await resolveConcurrency("4")).toBe(4);
+    });
+  });
+
   // ── Registration ──────────────────────────────────────────────────────────
 
   describe("register", () => {
@@ -139,6 +180,18 @@ describe("JobQueue", () => {
       sq.stop();
 
       expect(order).toEqual([3, 2, 1]);
+    });
+
+    it("eventually runs a lower-priority job under a sustained high-priority load", async () => {
+      const sq = new JobQueue(1);
+      sq.start();
+      const order: number[] = [];
+      sq.register("fair", async (job: Job<{ n: number }>) => { order.push(job.payload.n); });
+      sq.enqueue("fair", { n: 0 }, { priority: 0 });
+      for (let n = 1; n <= 7; n++) sq.enqueue("fair", { n }, { priority: 10 });
+      await flush(80);
+      sq.stop();
+      expect(order).toContain(0);
     });
   });
 
@@ -356,6 +409,36 @@ describe("JobQueue", () => {
       // ~63 KB string
       const payload = { data: "a".repeat(63 * 1024) };
       expect(() => q.enqueue("size.ok", payload)).not.toThrow();
+    });
+
+    it("handles BigInt payload fields without crashing (Issue #1975)", () => {
+      q.register("bigint.test", async () => {});
+      // Payload containing BigInt should not throw TypeError during serialization check
+      const payload = {
+        amount: BigInt("12345678901234567890"),
+        description: "large number",
+      };
+      expect(() => q.enqueue("bigint.test", payload)).not.toThrow();
+      expect(q.stats().pending).toBe(1);
+    });
+
+    it("accepts payloads with nested BigInt values", () => {
+      q.register("bigint.nested", async () => {});
+      const payload = {
+        transaction: {
+          tokenAmount: BigInt("999999999999999999"),
+          burnedAmount: BigInt("1000000000000"),
+        },
+        metadata: "test",
+      };
+      expect(() => q.enqueue("bigint.nested", payload)).not.toThrow();
+      expect(q.stats().pending).toBe(1);
+    });
+
+    it("still rejects payloads that are genuinely too large", () => {
+      q.register("size.fail", async () => {});
+      const hugePayload = { data: "x".repeat(65 * 1024) };
+      expect(() => q.enqueue("size.fail", hugePayload)).toThrow(/exceeds limit/i);
     });
   });
 

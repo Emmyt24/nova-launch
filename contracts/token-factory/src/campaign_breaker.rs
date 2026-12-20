@@ -3,8 +3,46 @@
 //! A high-severity safety control that can halt buyback execution during
 //! abnormal market or protocol conditions.
 //!
-//! Three automatic circuit-breaker triggers are evaluated from telemetry
-//! reported by the execution engine / oracles:
+//! ## Authorization model
+//!
+//! This module and `campaign.rs` together define a **three-tier authority
+//! split** over campaign controls:
+//!
+//! | Operation                               | Required authority          |
+//! |-----------------------------------------|-----------------------------|
+//! | `pause_campaign` (campaign.rs)          | Campaign owner **or** admin |
+//! | `resume_campaign` (campaign.rs)         | Campaign owner **or** admin |
+//! | `cancel_campaign` (campaign.rs)         | Campaign owner **or** admin |
+//! | `finalize_campaign` (campaign.rs)       | Campaign owner **or** admin |
+//! | `emergency_halt_campaign`               | Governance contract **only** |
+//! | `clear_emergency_halt`                  | Governance contract **only** |
+//! | `set_breaker_config`                    | Governance contract **only** |
+//!
+//! The three tiers in order of increasing authority:
+//! - **Owner/admin** — day-to-day lifecycle management (see `campaign.rs`).
+//! - **Governance-only (`assert_governance`)** — safety-critical emergency
+//!   controls that must only be invoked through the on-chain governance
+//!   process, not unilaterally by the platform admin or a campaign owner.
+//!   This separation prevents a single compromised key from lifting an
+//!   emergency halt.
+//!
+//! **Key consequence:** a campaign owner can pause their own campaign
+//! (via `campaign.rs`) but **cannot** clear an emergency halt placed on it
+//! — only the configured governance contract address can do that.
+//!
+//! ### Adding a new campaign-control entrypoint
+//!
+//! - Use `require_owner_or_admin` (from `campaign.rs`) for normal lifecycle
+//!   operations that campaign owners should be able to invoke.
+//! - Use `assert_governance` (this module) for anything safety-critical or
+//!   that changes global protocol parameters. Ask: "could lifting this
+//!   restriction allow an individual actor to cause systemic harm?" If yes,
+//!   it belongs behind governance.
+//!
+//! ## Automatic circuit-breaker triggers
+//!
+//! Three automatic triggers are evaluated from telemetry reported by the
+//! execution engine / oracles:
 //!
 //! 1. **Volatility spikes** — consecutive price observations for a campaign
 //!    moving further apart than `volatility_threshold_bps`.
@@ -348,4 +386,68 @@ fn change_bps(reference: i128, other: i128) -> Result<u32, Error> {
         .checked_div(denominator)
         .ok_or(Error::ArithmeticError)?;
     u32::try_from(bps).map_err(|_| Error::ArithmeticError)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::{BuybackCampaign, CampaignStatus};
+    use soroban_sdk::testutils::Address as _;
+
+    #[test]
+    fn clearing_emergency_halt_resets_the_failure_streak() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let contract_id = Address::generate(&env);
+        let governance = Address::generate(&env);
+        let owner = Address::generate(&env);
+        let campaign_id = 1;
+        let campaign = BuybackCampaign {
+            id: campaign_id,
+            token_index: 0,
+            budget: 1_000_000,
+            spent: 0,
+            tokens_bought: 0,
+            execution_count: 0,
+            start_time: 0,
+            end_time: u64::MAX,
+            min_interval: 0,
+            max_slippage_bps: 100,
+            source_token: Address::generate(&env),
+            target_token: Address::generate(&env),
+            owner: owner.clone(),
+            status: CampaignStatus::Active,
+            created_at: 0,
+            updated_at: 0,
+            trigger_price: 0,
+            last_executed_at: 0,
+        };
+
+        env.as_contract(&contract_id, || {
+            storage::set_governance(&env, &governance);
+            storage::set_campaign(&env, campaign_id, &campaign);
+
+            for _ in 0..(DEFAULT_MAX_CONSECUTIVE_FAILURES - 1) {
+                assert!(!record_settlement_outcome(&env, &owner, campaign_id, false).unwrap());
+            }
+            assert_eq!(
+                get_state(&env, campaign_id).unwrap().consecutive_failures,
+                DEFAULT_MAX_CONSECUTIVE_FAILURES - 1
+            );
+
+            emergency_halt_campaign(
+                &env,
+                &governance,
+                campaign_id,
+                CampaignHaltReason::GovernanceManual,
+            )
+            .unwrap();
+            clear_emergency_halt(&env, &governance, campaign_id).unwrap();
+
+            assert!(!record_settlement_outcome(&env, &owner, campaign_id, false).unwrap());
+            let state = get_state(&env, campaign_id).unwrap();
+            assert_eq!(state.consecutive_failures, 1);
+            assert!(!state.halted);
+        });
+    }
 }

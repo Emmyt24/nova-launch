@@ -195,7 +195,12 @@ fn execute_reveal_chunk(
     let mut indices = Vec::new(env);
     for (token, token_index) in chunk.iter().zip(staged_indices.iter()) {
         crate::token_creation::create_token_internal(env, creator, &token, token_index)
-            .unwrap_or_else(|e| panic!("schedule_batch_reveal: chunk commit failed after validation passed: {:?}", e));
+            .unwrap_or_else(|e| {
+                panic!(
+                    "schedule_batch_reveal: chunk commit failed after validation passed: {:?}",
+                    e
+                )
+            });
         indices.push_back(token_index);
     }
 
@@ -239,7 +244,13 @@ pub fn schedule_batch_reveal(
     }
 
     let ledger_seq = env.ledger().sequence();
-    let chunk_len = compute_allowed_items(env, &creator, ledger_seq, REVEAL_ITEM_GAS_ESTIMATE, batch_len);
+    let chunk_len = compute_allowed_items(
+        env,
+        &creator,
+        ledger_seq,
+        REVEAL_ITEM_GAS_ESTIMATE,
+        batch_len,
+    );
 
     let chunk: Vec<TokenCreationParams> = tokens.slice(0..chunk_len);
     let fee_used = if chunk_len > 0 {
@@ -285,7 +296,8 @@ pub fn resume_batch_reveal(env: &Env, creator: Address) -> Result<BatchScheduleR
     }
     creator.require_auth();
 
-    let continuation = storage::get_reveal_continuation(env, &creator).ok_or(Error::NoContinuationPending)?;
+    let continuation =
+        storage::get_reveal_continuation(env, &creator).ok_or(Error::NoContinuationPending)?;
 
     let ledger_seq = env.ledger().sequence();
     if ledger_seq <= continuation.last_activity_ledger {
@@ -294,11 +306,18 @@ pub fn resume_batch_reveal(env: &Env, creator: Address) -> Result<BatchScheduleR
 
     let remaining = continuation.remaining_tokens.clone();
     let batch_len = remaining.len();
-    let chunk_len = compute_allowed_items(env, &creator, ledger_seq, REVEAL_ITEM_GAS_ESTIMATE, batch_len);
+    let chunk_len = compute_allowed_items(
+        env,
+        &creator,
+        ledger_seq,
+        REVEAL_ITEM_GAS_ESTIMATE,
+        batch_len,
+    );
 
     let chunk: Vec<TokenCreationParams> = remaining.slice(0..chunk_len);
     let fee_used = if chunk_len > 0 {
-        let (_, fee_used) = execute_reveal_chunk(env, &creator, &chunk, continuation.remaining_fee_payment)?;
+        let (_, fee_used) =
+            execute_reveal_chunk(env, &creator, &chunk, continuation.remaining_fee_payment)?;
         storage::record_gas_used(
             env,
             &creator,
@@ -391,9 +410,9 @@ fn execute_settle_chunk(
     storage::set_token_info(env, token_index, &updated_info);
 
     for (recipient, _) in deltas.iter() {
-        let new_balance = staged_balances
-            .get(recipient.clone())
-            .unwrap_or_else(|| panic!("schedule_batch_settle: chunk commit missing staged balance"));
+        let new_balance = staged_balances.get(recipient.clone()).unwrap_or_else(|| {
+            panic!("schedule_batch_settle: chunk commit missing staged balance")
+        });
         storage::set_balance(env, token_index, &recipient, new_balance);
         let _ = crate::snapshot::record_balance_snapshot(env, token_index, &recipient, new_balance);
     }
@@ -444,7 +463,13 @@ pub fn schedule_batch_settle(
     }
 
     let ledger_seq = env.ledger().sequence();
-    let chunk_len = compute_allowed_items(env, &creator, ledger_seq, SETTLE_ITEM_GAS_ESTIMATE, batch_len);
+    let chunk_len = compute_allowed_items(
+        env,
+        &creator,
+        ledger_seq,
+        SETTLE_ITEM_GAS_ESTIMATE,
+        batch_len,
+    );
 
     let chunk: Vec<(Address, i128)> = recipients.slice(0..chunk_len);
     let minted_so_far = if chunk_len > 0 {
@@ -492,7 +517,8 @@ pub fn resume_batch_settle(env: &Env, creator: Address) -> Result<BatchScheduleR
     }
     creator.require_auth();
 
-    let continuation = storage::get_settle_continuation(env, &creator).ok_or(Error::NoContinuationPending)?;
+    let continuation =
+        storage::get_settle_continuation(env, &creator).ok_or(Error::NoContinuationPending)?;
 
     let ledger_seq = env.ledger().sequence();
     if ledger_seq <= continuation.last_activity_ledger {
@@ -505,7 +531,13 @@ pub fn resume_batch_settle(env: &Env, creator: Address) -> Result<BatchScheduleR
 
     let remaining = continuation.remaining_recipients.clone();
     let batch_len = remaining.len();
-    let chunk_len = compute_allowed_items(env, &creator, ledger_seq, SETTLE_ITEM_GAS_ESTIMATE, batch_len);
+    let chunk_len = compute_allowed_items(
+        env,
+        &creator,
+        ledger_seq,
+        SETTLE_ITEM_GAS_ESTIMATE,
+        batch_len,
+    );
 
     let chunk: Vec<(Address, i128)> = remaining.slice(0..chunk_len);
     let minted_this_chunk = if chunk_len > 0 {
@@ -546,4 +578,119 @@ pub fn resume_batch_settle(env: &Env, creator: Address) -> Result<BatchScheduleR
         remaining_count,
         continuation_pending: remaining_count > 0,
     })
+}
+
+// ── Gas-estimate consistency tests ───────────────────────────────────────────
+//
+// These tests assert that REVEAL_ITEM_GAS_ESTIMATE and SETTLE_ITEM_GAS_ESTIMATE
+// stay consistent with the measured-threshold constants in
+// `gas_compute_thresholds.rs`, so that a future threshold change (e.g., after
+// an optimization lowers THRESHOLD_CREATE_TOKEN) is caught here instead of
+// silently making the scheduler's estimates stale.
+//
+// Run:
+//   cargo test -p token-factory batch_scheduler gas_compute -- --nocapture
+#[cfg(test)]
+mod batch_scheduler_gas_consistency {
+    use super::{REVEAL_ITEM_GAS_ESTIMATE, SETTLE_ITEM_GAS_ESTIMATE};
+    use crate::gas_compute_thresholds::{
+        THRESHOLD_CREATE_TOKEN, THRESHOLD_GET_TOKEN_INFO, THRESHOLD_PAUSE_TOKEN,
+    };
+
+    #[test]
+    fn batch_scheduler_rejects_invalid_chunk_before_writing_any_item() {
+        use super::{execute_reveal_chunk, storage, Error, TokenCreationParams};
+        use soroban_sdk::{testutils::Address as _, vec, Address, Env, String};
+
+        let env = Env::default();
+        let contract_id = env.register_contract(None, crate::TokenFactory);
+        let creator = Address::generate(&env);
+        let valid = TokenCreationParams {
+            name: String::from_str(&env, "Token"),
+            symbol: String::from_str(&env, "TOK"),
+            decimals: 7,
+            initial_supply: 100,
+            max_supply: None,
+            metadata_uri: None,
+            clawback_enabled: false,
+            freeze_enabled: false,
+        };
+        let invalid = TokenCreationParams {
+            decimals: 19,
+            ..valid.clone()
+        };
+
+        env.as_contract(&contract_id, || {
+            storage::set_base_fee(&env, 1);
+            storage::set_metadata_fee(&env, 1);
+            let start = storage::get_token_count(&env);
+            let chunk = vec![&env, valid, invalid];
+            assert!(matches!(
+                execute_reveal_chunk(&env, &creator, &chunk, 2),
+                Err(Error::InvalidTokenParams)
+            ));
+            assert_eq!(storage::get_token_count(&env), start);
+            assert!(storage::get_token_info(&env, start).is_none());
+            assert_eq!(storage::get_balance(&env, start, &creator), 0);
+        });
+    }
+
+    /// REVEAL_ITEM_GAS_ESTIMATE must equal THRESHOLD_CREATE_TOKEN.
+    ///
+    /// A batch-reveal item performs exactly one `create_token_internal` call,
+    /// so its gas estimate must not fall below the measured threshold for that
+    /// operation — otherwise the scheduler could allow a chunk whose real cost
+    /// exceeds the ledger's gas budget.
+    #[test]
+    fn batch_scheduler_reveal_estimate_matches_create_token_threshold() {
+        assert_eq!(
+            REVEAL_ITEM_GAS_ESTIMATE,
+            THRESHOLD_CREATE_TOKEN,
+            "REVEAL_ITEM_GAS_ESTIMATE ({}) must equal THRESHOLD_CREATE_TOKEN ({}).  \
+             If THRESHOLD_CREATE_TOKEN was lowered after an optimization, update \
+             REVEAL_ITEM_GAS_ESTIMATE in batch_scheduler.rs to match.",
+            REVEAL_ITEM_GAS_ESTIMATE,
+            THRESHOLD_CREATE_TOKEN,
+        );
+    }
+
+    /// SETTLE_ITEM_GAS_ESTIMATE must be at least as large as both
+    /// THRESHOLD_PAUSE_TOKEN and THRESHOLD_GET_TOKEN_INFO (the bracket
+    /// described in the module doc comment), so the estimate always covers
+    /// the storage read-modify-write cost of a settle item.
+    #[test]
+    fn batch_scheduler_settle_estimate_above_threshold_bracket() {
+        let bracket_max = THRESHOLD_PAUSE_TOKEN.max(THRESHOLD_GET_TOKEN_INFO);
+        assert!(
+            SETTLE_ITEM_GAS_ESTIMATE >= bracket_max,
+            "SETTLE_ITEM_GAS_ESTIMATE ({}) must be >= max(THRESHOLD_PAUSE_TOKEN, \
+             THRESHOLD_GET_TOKEN_INFO) = {}.  \
+             If the thresholds were lowered, review SETTLE_ITEM_GAS_ESTIMATE in \
+             batch_scheduler.rs and update accordingly.",
+            SETTLE_ITEM_GAS_ESTIMATE,
+            bracket_max,
+        );
+    }
+
+    /// Sanity-check: the DEFAULT_LEDGER_GAS_BUDGET must be large enough to
+    /// execute at least one reveal item and one settle item per ledger so the
+    /// scheduler is never permanently stalled.
+    #[test]
+    fn batch_scheduler_default_budget_fits_at_least_one_item_each() {
+        use super::DEFAULT_LEDGER_GAS_BUDGET;
+        assert!(
+            DEFAULT_LEDGER_GAS_BUDGET >= REVEAL_ITEM_GAS_ESTIMATE,
+            "DEFAULT_LEDGER_GAS_BUDGET ({}) is smaller than REVEAL_ITEM_GAS_ESTIMATE ({}). \
+             The scheduler would never be able to execute a single reveal item.",
+            DEFAULT_LEDGER_GAS_BUDGET,
+            REVEAL_ITEM_GAS_ESTIMATE,
+        );
+        assert!(
+            DEFAULT_LEDGER_GAS_BUDGET >= SETTLE_ITEM_GAS_ESTIMATE,
+            "DEFAULT_LEDGER_GAS_BUDGET ({}) is smaller than SETTLE_ITEM_GAS_ESTIMATE ({}). \
+             The scheduler would never be able to execute a single settle item.",
+            DEFAULT_LEDGER_GAS_BUDGET,
+            SETTLE_ITEM_GAS_ESTIMATE,
+        );
+    }
 }

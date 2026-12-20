@@ -5,9 +5,11 @@
  */
 
 import { useState, useEffect } from 'react';
+import { useTranslation } from 'react-i18next';
 import { ProposalList } from '../components/Governance/ProposalList';
 import { ProposalDetail } from '../components/Governance/ProposalDetail';
 import { CreateProposalForm } from '../components/Governance/CreateProposalForm';
+import { VotingPowerBreakdown } from '../components/Governance/VotingPowerBreakdown';
 import { Button } from '../components/UI/Button';
 import { useGovernance } from '../hooks/useGovernance';
 import type { GovernanceProposal, WalletState } from '../types';
@@ -17,13 +19,14 @@ interface GovernancePageProps {
 }
 
 export function GovernancePage({ wallet }: GovernancePageProps) {
+  const { t } = useTranslation();
   const [selectedProposal, setSelectedProposal] = useState<GovernanceProposal | null>(null);
   const [showCreateForm, setShowCreateForm] = useState(false);
   const [hasGovernancePower, setHasGovernancePower] = useState(false);
   const [listKey, setListKey] = useState(0);
 
   // Use an empty string as placeholder; in production pass the real token address
-  const { checkGovernancePower } = useGovernance('');
+  const { checkGovernancePower, voterInfo, isLoadingVoterInfo } = useGovernance('');
 
   useEffect(() => {
     if (!wallet.connected) {
@@ -33,7 +36,7 @@ export function GovernancePage({ wallet }: GovernancePageProps) {
     checkGovernancePower(wallet).then(setHasGovernancePower).catch(() => {
       setHasGovernancePower(false);
     });
-  }, [wallet.connected, wallet.address]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [wallet, wallet.connected, wallet.address, checkGovernancePower]);
 
   if (showCreateForm) {
     return (
@@ -65,14 +68,22 @@ export function GovernancePage({ wallet }: GovernancePageProps) {
 
   return (
     <div className="max-w-3xl mx-auto py-8 px-4">
-      <div className="flex items-center justify-between mb-6">
-        <h1 className="text-2xl font-bold text-gray-900">Governance</h1>
+      <div className="flex items-center justify-between mb-4">
+        <h1 data-testid="governance-heading" className="text-2xl font-bold text-gray-900">
+          {t('governance.title')}
+        </h1>
         {wallet.connected && hasGovernancePower && (
           <Button variant="primary" onClick={() => setShowCreateForm(true)}>
             Create Proposal
           </Button>
         )}
       </div>
+
+      {wallet.connected && (
+        <div className="mb-4">
+          <VotingPowerBreakdown voterInfo={voterInfo} loading={isLoadingVoterInfo} />
+        </div>
+      )}
 
       <ProposalList
         key={listKey}

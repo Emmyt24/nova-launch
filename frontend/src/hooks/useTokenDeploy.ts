@@ -15,7 +15,7 @@ import { analytics, AnalyticsEvent } from '../services/analytics';
 import { useAnalytics } from './useAnalytics';
 import { getConfirmationStep, getDeploymentStatus } from '../services/deploymentStatusApi';
 import { useTransactionMonitor } from './useTransactionMonitor';
-import { DeploymentRecoveryStorage } from '../services/DeploymentRecoveryStorage';
+import { DeploymentRecoveryStorage, type DeploymentCheckpoint } from '../services/DeploymentRecoveryStorage';
 
 const STATUS_MESSAGES: Record<DeploymentStatus, string> = {
     idle: '',
@@ -34,6 +34,63 @@ interface UseTokenDeployOptions {
     retryDelay?: number;
     baseFee?: number;
     metadataFee?: number;
+}
+
+function toRecoveryFormData(params: TokenDeployParams): DeploymentCheckpoint['formData'] {
+    return {
+        name: params.name,
+        symbol: params.symbol,
+        decimals: params.decimals,
+        initialSupply: params.initialSupply,
+        adminWallet: params.adminWallet,
+    };
+}
+
+function ipfsCidFromUri(uri?: string): string | undefined {
+    if (!uri || !uri.startsWith('ipfs://')) {
+        return undefined;
+    }
+    const cid = uri.slice('ipfs://'.length).split('/')[0];
+    return cid || undefined;
+}
+
+function sameRecoveryFormData(
+    checkpoint: DeploymentCheckpoint,
+    params: TokenDeployParams,
+    network: 'testnet' | 'mainnet'
+): boolean {
+    return (
+        checkpoint.network === network &&
+        checkpoint.walletAddress === params.adminWallet &&
+        checkpoint.formData.name === params.name &&
+        checkpoint.formData.symbol === params.symbol &&
+        checkpoint.formData.decimals === params.decimals &&
+        checkpoint.formData.initialSupply === params.initialSupply &&
+        checkpoint.formData.adminWallet === params.adminWallet
+    );
+}
+
+function saveContractSubmittedCheckpoint(
+    params: TokenDeployParams,
+    network: 'testnet' | 'mainnet',
+    metadataUri: string | undefined,
+    transactionHash: string,
+    feePaidXlm: string
+): void {
+    const existing = DeploymentRecoveryStorage.loadCheckpoint();
+    const matchesExisting = existing ? sameRecoveryFormData(existing, params, network) : false;
+    const ipfsCid = ipfsCidFromUri(metadataUri) ?? (matchesExisting ? existing?.ipfsCid : undefined);
+
+    DeploymentRecoveryStorage.saveCheckpoint({
+        step: 'contract_submitted',
+        createdAt: matchesExisting && existing ? existing.createdAt : new Date().toISOString(),
+        formData: toRecoveryFormData(params),
+        ...(ipfsCid ? { ipfsCid } : {}),
+        transactionHash,
+        network,
+        walletAddress: params.adminWallet,
+        feePaidXlm,
+    });
 }
 
 export function useTokenDeploy(wallet: WalletState, options: UseTokenDeployOptions = {}) {
@@ -58,6 +115,7 @@ export function useTokenDeploy(wallet: WalletState, options: UseTokenDeployOptio
     const [txHash, setTxHash] = useState<string | null>(null);
     // Mirrors deployStep synchronously so a catch block knows which step failed.
     const deployStepRef = useRef<DeployStepId | null>(null);
+    const recoveryPendingRef = useRef(false);
     const indexPollRef = useRef<ReturnType<typeof setTimeout> | null>(null);
     const indexTxHashRef = useRef<string | null>(null);
     const txMonitor = useTransactionMonitor();
@@ -220,8 +278,35 @@ export function useTokenDeploy(wallet: WalletState, options: UseTokenDeployOptio
         }
     }, [wallet.connected, address, network, status, lastParams]);
 
+    // A resumed transaction is confirmed/failed by the transaction monitor rather
+    // than by an in-flight deployToken() call.
+    useEffect(() => {
+        if (!recoveryPendingRef.current || !txHash) return;
+
+        if (txMonitor.status === 'success') {
+            recoveryPendingRef.current = false;
+            stopPolling();
+            DeploymentRecoveryStorage.clearCheckpoint();
+            enterStep('index');
+            startIndexPolling(txHash, network);
+            setStatus('idle');
+        } else if (txMonitor.status === 'failed' || txMonitor.status === 'timeout') {
+            recoveryPendingRef.current = false;
+            stopPolling();
+            const message =
+                txMonitor.error ||
+                (txMonitor.status === 'timeout'
+                    ? 'Timed out waiting for transaction confirmation'
+                    : 'Transaction failed on-chain');
+            setError({ code: ErrorCode.TRANSACTION_FAILED, message, details: message });
+            setFailedStep('confirm');
+            setStatus('error');
+        }
+    }, [txMonitor.status, txMonitor.error, txHash, network]);
+
     const deploy = async (params: TokenDeployParams): Promise<DeploymentResult> => {
         setError(null);
+        recoveryPendingRef.current = false;
         resetProgress();
         // Only reset status if not already in a process or if it's a fresh start
         if (status !== 'uploading' && status !== 'deploying') {
@@ -302,6 +387,14 @@ export function useTokenDeploy(wallet: WalletState, options: UseTokenDeployOptio
                     throw new Error('IPFS upload returned an invalid URI');
                 }
                 setUploadedMetadataUri(metadataUri);
+                DeploymentRecoveryStorage.saveCheckpoint({
+                    step: 'ipfs_uploaded',
+                    createdAt: new Date().toISOString(),
+                    formData: toRecoveryFormData(params),
+                    ipfsCid: ipfsCidFromUri(metadataUri),
+                    network,
+                    walletAddress: params.adminWallet,
+                });
             } catch (uploadError) {
                 ErrorHandler.handle(uploadError instanceof Error ? uploadError : new Error(getErrorMessage(uploadError)), {
                     action: 'upload-metadata',
@@ -371,7 +464,18 @@ export function useTokenDeploy(wallet: WalletState, options: UseTokenDeployOptio
                     creatorAddress: params.adminWallet,
                     feePayment,
                 },
-                handleDeployProgress
+                (event) => {
+                    handleDeployProgress(event);
+                    if (event.step === 'confirm' && event.txHash) {
+                        saveContractSubmittedCheckpoint(
+                            params,
+                            network,
+                            metadataUri,
+                            event.txHash,
+                            String(feeBreakdown.totalFee)
+                        );
+                    }
+                }
             );
             const result: DeploymentResult = {
                 tokenAddress: serviceResult.tokenAddress,
@@ -382,13 +486,13 @@ export function useTokenDeploy(wallet: WalletState, options: UseTokenDeployOptio
             };
             
             // Checkpoint: Contract call submitted (tx hash obtained)
-            const checkpoint = DeploymentRecoveryStorage.loadCheckpoint();
-            if (checkpoint) {
-              checkpoint.step = 'contract_submitted';
-              checkpoint.transactionHash = serviceResult.transactionHash;
-              checkpoint.feePaidXlm = String(feeBreakdown.totalFee);
-              DeploymentRecoveryStorage.saveCheckpoint(checkpoint);
-            }
+            saveContractSubmittedCheckpoint(
+                params,
+                network,
+                metadataUri,
+                serviceResult.transactionHash,
+                String(feeBreakdown.totalFee)
+            );
 
             // Start progressive confirmation polling
             startPolling(serviceResult.transactionHash, network);
@@ -444,6 +548,7 @@ export function useTokenDeploy(wallet: WalletState, options: UseTokenDeployOptio
     };
 
     const reset = () => {
+        recoveryPendingRef.current = false;
         stopPolling();
         resetProgress();
         setStatus('idle');
@@ -452,6 +557,49 @@ export function useTokenDeploy(wallet: WalletState, options: UseTokenDeployOptio
         setLastParams(null);
         setConfirmationStep(null);
         setConfirmations(null);
+    };
+
+    const resume = (checkpoint: DeploymentCheckpoint): void => {
+        recoveryPendingRef.current = false;
+        stopPolling();
+        resetProgress();
+        setError(null);
+        setRetryCount(0);
+        setConfirmationStep(null);
+        setConfirmations(null);
+        setUploadedMetadataUri(null);
+
+        const metadataUri = checkpoint.ipfsCid ? `ipfs://${checkpoint.ipfsCid}` : undefined;
+        const params: TokenDeployParams = {
+            ...checkpoint.formData,
+            ...(metadataUri ? { metadataUri } : {}),
+        };
+        setLastParams(params);
+
+        if (!checkpoint.transactionHash) {
+            setStatus('idle');
+            return;
+        }
+
+        setTxHash(checkpoint.transactionHash);
+
+        // For a CONFIRMED transaction the banner clears the checkpoint before
+        // calling onResume; in that case only indexing remains.
+        const persisted = DeploymentRecoveryStorage.loadCheckpoint();
+        const alreadyConfirmed = !persisted;
+
+        if (checkpoint.step === 'backend_indexed' || alreadyConfirmed) {
+            enterStep('index');
+            startIndexPolling(checkpoint.transactionHash, checkpoint.network);
+            setStatus('idle');
+            return;
+        }
+
+        recoveryPendingRef.current = true;
+        enterStep('confirm');
+        setStatus('deploying');
+        startPolling(checkpoint.transactionHash, checkpoint.network);
+        txMonitor.startMonitoring(checkpoint.transactionHash);
     };
 
     const retry = async (): Promise<DeploymentResult | null> => {
@@ -484,6 +632,7 @@ export function useTokenDeploy(wallet: WalletState, options: UseTokenDeployOptio
         deploy,
         retry,
         reset,
+        resume,
         status,
         statusMessage: STATUS_MESSAGES[status],
         isDeploying: status === 'uploading' || status === 'deploying',

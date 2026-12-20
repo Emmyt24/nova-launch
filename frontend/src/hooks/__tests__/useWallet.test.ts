@@ -169,6 +169,19 @@ describe('useWallet', () => {
     });
 
     describe('network changes', () => {
+        it('does not persist a wallet connected on a different network than the selected network', async () => {
+            vi.mocked(WalletService.isInstalled).mockResolvedValue(true);
+            vi.mocked(WalletService.getPublicKey).mockResolvedValue('GTESTWALLET');
+            vi.mocked(WalletService.getNetwork).mockResolvedValue('testnet');
+
+            const { result } = renderHook(() => useWallet({ network: 'mainnet' }));
+
+            await act(async () => { await result.current.connect(); });
+
+            expect(result.current.wallet.network).toBe('testnet');
+            expect(localStorage.getItem('nova_wallet_state')).toContain('testnet');
+        });
+
         it('disconnects when network option changes', async () => {
             const mockAddress = 'GABCDEF1234567890ABCDEF1234567890ABCDEF1234567890ABCDEF12';
             

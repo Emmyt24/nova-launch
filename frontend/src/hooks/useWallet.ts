@@ -67,13 +67,59 @@ export const useWallet = (options: UseWalletOptions = {}) => {
     // Capture the network at mount time so the init effect can run exactly once
     // without depending on (and re-running for) later `externalNetwork` changes.
     const initialNetworkRef = useRef(externalNetwork);
+    // Track the currently active provider so stale accounts cannot survive a provider change (#2500).
+    const activeProviderRef = useRef<string | null>(null);
+    // Track registered wallet change listeners so they can be cleaned up across reconnect cycles (#2502).
+    const listenerCleanupsRef = useRef<Array<() => void>>([]);
+    const listenersRegisteredRef = useRef(false);
 
     // Initialise the kit once on mount
     useEffect(() => {
         initWalletKit(initialNetworkRef.current);
     }, []);
 
+    const cleanupListeners = useCallback(() => {
+        const cleanups = listenerCleanupsRef.current;
+        listenerCleanupsRef.current = [];
+        listenersRegisteredRef.current = false;
+        for (const cleanup of cleanups) {
+            try {
+                cleanup();
+            } catch {}
+        }
+    }, []);
+
+    const registerListeners = useCallback(() => {
+        if (listenersRegisteredRef.current) return;
+        listenersRegisteredRef.current = true;
+
+        const kit = StellarWalletsKit as unknown as {
+            watchChanges?: (cb: (changes: unknown) => void) => (() => void) | void;
+        };
+        if (typeof kit.watchChanges !== 'function') return;
+
+        try {
+            const unsubscribe = kit.watchChanges(() => {
+                // Re-read the active account when the wallet reports a change.
+                void updateWalletStateRef.current?.(activeProviderRef.current ?? undefined);
+            });
+            if (typeof unsubscribe === 'function') {
+                listenerCleanupsRef.current.push(unsubscribe);
+            }
+        } catch {}
+    }, []);
+
+    // Clean up listeners on unmount (#2502)
+    useEffect(() => {
+        return () => {
+            cleanupListeners();
+        };
+    }, [cleanupListeners]);
+
     const disconnect = useCallback(async () => {
+        cleanupListeners();
+        activeProviderRef.current = null;
+
         try {
             await StellarWalletsKit.disconnect();
         } catch {}
@@ -85,6 +131,7 @@ export const useWallet = (options: UseWalletOptions = {}) => {
             walletType: undefined,
         }));
         setError(null);
+        setNetworkMismatchWarning(null);
         clearWalletState();
 
         // Invalidate server-side JWT session (#1371)
@@ -93,7 +140,7 @@ export const useWallet = (options: UseWalletOptions = {}) => {
         try {
             analytics.track(AnalyticsEvent.WALLET_DISCONNECTED);
         } catch {}
-    }, []);
+    }, [cleanupListeners]);
 
     // Sync network changes
     useEffect(() => {
@@ -109,6 +156,17 @@ export const useWallet = (options: UseWalletOptions = {}) => {
 
     const resolveNetworkFromPassphrase = (passphrase: string): 'testnet' | 'mainnet' => {
         return passphrase.toLowerCase().includes('test') ? 'testnet' : 'mainnet';
+    };
+
+    const isPermissionRejection = (err: unknown): boolean => {
+        const message = (err as { message?: string } | null)?.message?.toLowerCase() ?? '';
+        return (
+            message.includes('reject') ||
+            message.includes('denied') ||
+            message.includes('declined') ||
+            message.includes('cancel') ||
+            message.includes('permission')
+        );
     };
 
     const updateWalletState = useCallback(
@@ -129,6 +187,7 @@ export const useWallet = (options: UseWalletOptions = {}) => {
                 const type = walletType ?? (loadPersistedWalletState()?.walletType);
                 setWallet({ connected: true, address, network, walletType: type });
                 saveWalletState(address, network, type);
+                registerListeners();
 
                 const { mismatch, message } = checkNetworkContractMismatch(
                     STELLAR_CONFIG.factoryContractId,
@@ -142,13 +201,22 @@ export const useWallet = (options: UseWalletOptions = {}) => {
                 } catch {}
 
                 return true;
-            } catch {
+            } catch (err) {
+                if (isPermissionRejection(err)) {
+                    setError('Connection request rejected by user');
+                }
                 await disconnect();
                 return false;
             }
         },
-        [disconnect, externalNetwork]
+        [disconnect, externalNetwork, registerListeners]
     );
+
+    // Keep a ref to the latest updateWalletState for listener callbacks (#2502)
+    const updateWalletStateRef = useRef<typeof updateWalletState | null>(null);
+    useEffect(() => {
+        updateWalletStateRef.current = updateWalletState;
+    }, [updateWalletState]);
 
     /** Open the wallet selector modal */
     const openSelector = useCallback(() => {
@@ -169,6 +237,20 @@ export const useWallet = (options: UseWalletOptions = {}) => {
             setIsConnecting(true);
             setError(null);
 
+            // Provider change: clear the previous provider's account so a stale
+            // account cannot survive the switch (#2500).
+            if (activeProviderRef.current && activeProviderRef.current !== walletId) {
+                cleanupListeners();
+                setWallet((prev) => ({
+                    connected: false,
+                    address: null,
+                    network: prev.network,
+                    walletType: undefined,
+                }));
+                setNetworkMismatchWarning(null);
+                clearWalletState();
+            }
+
             try {
                 StellarWalletsKit.setWallet(walletId);
                 const { address } = await StellarWalletsKit.fetchAddress();
@@ -180,8 +262,10 @@ export const useWallet = (options: UseWalletOptions = {}) => {
                     network = resolveNetworkFromPassphrase(networkPassphrase);
                 } catch {}
 
+                activeProviderRef.current = walletId;
                 setWallet({ connected: true, address, network, walletType });
                 saveWalletState(address, network, walletType);
+                registerListeners();
 
                 const { mismatch, message } = checkNetworkContractMismatch(
                     STELLAR_CONFIG.factoryContractId,
@@ -196,12 +280,27 @@ export const useWallet = (options: UseWalletOptions = {}) => {
 
                 setIsSelectorOpen(false);
             } catch (err: any) {
-                setError(err?.message ?? 'Failed to connect wallet');
+                // Reset state explicitly when the new provider fails (#2500, #2501)
+                activeProviderRef.current = null;
+                cleanupListeners();
+                setWallet((prev) => ({
+                    connected: false,
+                    address: null,
+                    network: prev.network,
+                    walletType: undefined,
+                }));
+                setNetworkMismatchWarning(null);
+                clearWalletState();
+                setError(
+                    isPermissionRejection(err)
+                        ? 'Connection request rejected by user'
+                        : err?.message ?? 'Failed to connect wallet'
+                );
             } finally {
                 setIsConnecting(false);
             }
         },
-        [externalNetwork]
+        [externalNetwork, cleanupListeners, registerListeners]
     );
 
     /** Legacy direct-connect (falls back to Freighter for backwards compat) */
@@ -220,20 +319,31 @@ export const useWallet = (options: UseWalletOptions = {}) => {
             }
 
             const { address } = await StellarWalletsKit.fetchAddress();
-            if (!address) throw new Error('User rejected connection or account not found');
+            if (!address) throw new Error('Connection request rejected by user');
 
             const success = await updateWalletState('freighter');
-            if (!success) throw new Error('User rejected connection or account not found');
+            if (!success) {
+                if (!isPermissionRejection(new Error(error ?? ''))) {
+                    // updateWalletState already surfaced a specific error when relevant
+                }
+                throw new Error('Connection request rejected by user');
+            }
+
+            activeProviderRef.current = freighterId;
 
             try {
                 analytics.track('wallet_connect_initiated', { method: 'freighter' });
             } catch {}
         } catch (err: any) {
-            setError(err.message || 'Failed to connect wallet');
+            setError(
+                isPermissionRejection(err)
+                    ? 'Connection request rejected by user'
+                    : err?.message || 'Failed to connect wallet'
+            );
         } finally {
             setIsConnecting(false);
         }
-    }, [updateWalletState]);
+    }, [updateWalletState, error]);
 
     // Auto-reconnect on mount from persisted state
     useEffect(() => {
@@ -247,6 +357,17 @@ export const useWallet = (options: UseWalletOptions = {}) => {
         }
 
         const persisted = loadPersistedWalletState();
+
+        // Never restore a remembered wallet on the wrong Stellar network (#2504).
+        if (persisted && persisted.network !== externalNetwork) {
+            clearWalletState();
+            setError(
+                `Remembered wallet was connected on ${persisted.network}; reconnect on ${externalNetwork} to continue.`
+            );
+            setIsRestoring(false);
+            return;
+        }
+
         if (persisted) {
             setWallet({
                 connected: true,
@@ -259,15 +380,22 @@ export const useWallet = (options: UseWalletOptions = {}) => {
         (async () => {
             if (persisted?.walletType) {
                 const id = WALLET_ID_MAP[persisted.walletType];
-                if (id) StellarWalletsKit.setWallet(id);
+                if (id) {
+                    StellarWalletsKit.setWallet(id);
+                    activeProviderRef.current = id;
+                }
             }
 
             const success = await updateWalletState(persisted?.walletType);
             if (!success) {
                 clearWalletState();
             }
-        })().finally(() => setIsRestoring(false));
-    }, [updateWalletState]);
+        })()
+            .catch(() => {
+                clearWalletState();
+            })
+            .finally(() => setIsRestoring(false));
+    }, [updateWalletState, externalNetwork]);
 
     return {
         wallet,

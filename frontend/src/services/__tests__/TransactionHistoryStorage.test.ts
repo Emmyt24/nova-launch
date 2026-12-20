@@ -88,6 +88,34 @@ describe("TransactionHistoryStorage", () => {
       expect(tokens).toHaveLength(2);
       expect(tokens[0].address).toBe("GTOKEN1");
     });
+
+    it("should preserve large token supply values as exact strings", () => {
+      const largeSupply = "900719925474099312345678901234567890";
+      const token = createMockToken({ address: "GTOKEN-LARGE", totalSupply: largeSupply });
+
+      storage.addToken("GWALLET", token);
+
+      expect(storage.getTokens("GWALLET")[0].totalSupply).toBe(largeSupply);
+    });
+  });
+
+  describe("network isolation (#2516)", () => {
+    it("keeps tokens with the same wallet address separate across Stellar networks", () => {
+      const testnetToken = createMockToken({ address: "CTESTNET" });
+      const mainnetToken = createMockToken({ address: "CMAINNET" });
+
+      storage.addToken("testnet:GWALLET", testnetToken);
+      storage.addToken("mainnet:GWALLET", mainnetToken);
+
+      expect(storage.getTokens("testnet:GWALLET").map(({ address }) => address)).toEqual(["CTESTNET"]);
+      expect(storage.getTokens("mainnet:GWALLET").map(({ address }) => address)).toEqual(["CMAINNET"]);
+    });
+
+    it("does not expose an entry stored for another network when that network has no history", () => {
+      storage.addToken("testnet:GWALLET", createMockToken({ address: "CTESTNET" }));
+
+      expect(storage.getTokens("mainnet:GWALLET")).toEqual([]);
+    });
   });
 
   describe("addToken", () => {
@@ -135,6 +163,21 @@ describe("TransactionHistoryStorage", () => {
       storage.addToken("GWALLET", token);
 
       expect(localStorageMock.setItem).toHaveBeenCalled();
+    });
+
+    it("should preserve existing history when saving hits the storage quota", () => {
+      const original = createMockToken({ address: "G-EXISTING" });
+      localStorageMock.setItem("transaction_history", JSON.stringify({ v1: { GWALLET: [original] } }));
+      const setItemMock = vi.fn(() => {
+        throw new DOMException("Quota exceeded", "QuotaExceededError");
+      });
+      vi.stubGlobal("localStorage", { ...localStorageMock, setItem: setItemMock });
+      const freshStorage = TransactionHistoryStorage.createInstance();
+
+      expect(() => freshStorage.addToken("GWALLET", createMockToken({ address: "G-NEW" })))
+        .toThrow(StorageQuotaExceededError);
+      expect(JSON.parse(localStorageMock.getItem("transaction_history")!).v1.GWALLET)
+        .toEqual([original]);
     });
   });
 
@@ -202,6 +245,16 @@ describe("TransactionHistoryStorage", () => {
       // Other wallet should be unaffected
       const otherTokens = storage.getTokens("GOTHER");
       expect(otherTokens).toHaveLength(1);
+    });
+
+    it("clears only the selected wallet history when the active account changes", () => {
+      storage.addToken("GOLDWALLET", createMockToken({ address: "GOLDTOKEN" }));
+      storage.addToken("GNEWWALLET", createMockToken({ address: "GNEWTOKEN" }));
+
+      storage.clearWalletHistory("GOLDWALLET");
+
+      expect(storage.getTokens("GOLDWALLET")).toEqual([]);
+      expect(storage.getTokens("GNEWWALLET").map(token => token.address)).toEqual(["GNEWTOKEN"]);
     });
   });
 
@@ -319,7 +372,7 @@ describe("TransactionHistoryStorage", () => {
     });
 
     it("should handle legacy quota error format", () => {
-      // Error message contains 'quota' but is not a DOMException
+      // Error message contains 'quota' but is not a DOMException.
       const setItemMock = vi.fn(() => {
         const error = new Error("Quota exceeded: could not write to storage");
         throw error;
@@ -332,14 +385,10 @@ describe("TransactionHistoryStorage", () => {
 
       const freshStorage = TransactionHistoryStorage.createInstance();
 
-      // This error should not be caught as quota exceeded since it's not a DOMException
-      // The test validates that we handle errors gracefully
-      try {
-        freshStorage.addToken("GWALLET", createMockToken());
-      } catch {
-        // Should re-throw the original error
-        expect(e).not.toBeInstanceOf(StorageQuotaExceededError);
-      }
+      const failure = new Error("Quota exceeded: could not write to storage");
+      setItemMock.mockImplementation(() => { throw failure; });
+
+      expect(() => freshStorage.addToken("GWALLET", createMockToken())).toThrow(failure);
     });
   });
 
@@ -364,6 +413,21 @@ describe("TransactionHistoryStorage", () => {
       const tokens = freshStorage.getTokens("GWALLET");
 
       expect(tokens).toEqual([]);
+    });
+
+    it("should recover by saving new history after the stored JSON is malformed", () => {
+      localStorageMock.setItem("transaction_history", "{broken json");
+      const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+
+      try {
+        const freshStorage = TransactionHistoryStorage.createInstance();
+        const recoveredToken = createMockToken({ address: "G-RECOVERED" });
+        freshStorage.addToken("GWALLET", recoveredToken);
+
+        expect(freshStorage.getTokens("GWALLET")).toEqual([recoveredToken]);
+      } finally {
+        errorSpy.mockRestore();
+      }
     });
   });
 

@@ -36,6 +36,32 @@ import { withRetry, DEFAULT_RETRY_CONFIG } from '../utils/retry';
 // The helpers below make these assumptions testable and explicit.
 // ---------------------------------------------------------------------------
 
+// ---------------------------------------------------------------------------
+// Observable wallet lifecycle behavior (consumed by useWallet)
+// ---------------------------------------------------------------------------
+// The hook built on top of this service guarantees the following observable
+// behavior; keep these invariants in mind when changing adapters or the
+// service API:
+//
+//   - Provider changes reset stale account state: switching to a different
+//     wallet provider clears the previously connected address (and any
+//     pending connection state) so an account from the old provider can never
+//     survive the switch. Callers must re-connect explicitly.
+//   - Permission rejection clears loading and reports an accessible error:
+//     when a user declines a connection/access request, the hook leaves its
+//     loading state, surfaces a user-facing error message through an
+//     accessible status region, and keeps the wallet in a recoverable state
+//     so the user can retry.
+//   - Wallet change listeners are cleaned up across reconnect cycles: every
+//     watchChanges() subscription is unsubscribed before a new one is created
+//     and on unmount/disconnect, so reconnect cycles never accumulate
+//     duplicate listeners. Adapters must return a working unsubscribe fn.
+//   - Remembered wallets are only restored when the stored network matches
+//     the selected Stellar network: a persisted wallet selection is ignored
+//     (and not auto-connected) when its recorded network differs from the
+//     currently selected network, preventing cross-network account use.
+// ---------------------------------------------------------------------------
+
 /** Returns true when running in a browser context (not SSR/Node). */
 export function isBrowserEnvironment(): boolean {
     return typeof window !== 'undefined' && typeof window.document !== 'undefined';
@@ -85,7 +111,11 @@ export interface WalletAdapter {
     getPublicKey(): Promise<string | null>;
     /** Signs a transaction XDR and returns the signed XDR, or null on failure. */
     signTransaction(xdr: string, networkPassphrase?: string): Promise<string | null>;
-    /** Watches for wallet address/network changes; returns an unsubscribe fn. */
+    /**
+     * Watches for wallet address/network changes; returns an unsubscribe fn.
+     * The returned unsubscribe fn must be idempotent and must be called by
+     * consumers before re-subscribing (reconnect cycles) and on unmount.
+     */
     watchChanges(callback: (params: { address: string; network: string }) => void): () => void;
 }
 
@@ -293,7 +323,12 @@ export async function getAvailableWallets(): Promise<WalletAdapter[]> {
 export class WalletService {
     private static selectedAdapter: WalletAdapter = freighterAdapter;
 
-    /** Selects the adapter used by the static WalletService API. */
+    /**
+     * Selects the adapter used by the static WalletService API.
+     * Switching providers is a state boundary: callers (useWallet) must reset
+     * any previously connected account so a stale address from the old
+     * provider cannot survive the switch.
+     */
     static selectWallet(id: WalletId): void {
         const adapter = getWalletAdapter(id);
         if (!adapter) {
@@ -311,6 +346,12 @@ export class WalletService {
         return WalletService.selectedAdapter.isAvailable();
     }
 
+    /**
+     * Requests access and returns the connected public key.
+     * Rejections (e.g. the user declining the permission prompt) surface as
+     * thrown errors; callers must clear their loading state and report the
+     * failure through an accessible status message.
+     */
     static async connect(): Promise<string> {
         return WalletService.selectedAdapter.connect();
     }
@@ -370,6 +411,11 @@ export class WalletService {
         return WalletService.selectedAdapter.signTransaction(xdr, networkPassphrase);
     }
 
+    /**
+     * Subscribes to wallet address/network changes for the selected adapter.
+     * Returns an unsubscribe fn; callers must invoke it before re-subscribing
+     * (reconnect cycles) and on unmount so listeners never accumulate.
+     */
     static watchChanges(callback: (params: { address: string; network: string }) => void): () => void {
         return WalletService.selectedAdapter.watchChanges(callback);
     }

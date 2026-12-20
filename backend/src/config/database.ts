@@ -230,6 +230,7 @@ export class Database {
   static async getAuditLogs(filters?: {
     adminId?: string;
     action?: string;
+    actionType?: string;
     resource?: string;
     startDate?: Date;
     endDate?: Date;
@@ -237,8 +238,13 @@ export class Database {
     const rows = await prisma.adminAuditLog.findMany({
       where: {
         ...(filters?.adminId ? { adminId: filters.adminId } : {}),
-        ...(filters?.action
-          ? { action: { contains: filters.action } }
+        ...(filters?.action || filters?.actionType
+          ? {
+              action: {
+                ...(filters.action ? { contains: filters.action } : {}),
+                ...(filters.actionType ? { equals: filters.actionType } : {}),
+              },
+            }
           : {}),
         ...(filters?.resource ? { resource: filters.resource } : {}),
         ...(filters?.startDate || filters?.endDate
@@ -262,6 +268,7 @@ export class Database {
   static async queryAuditLogs(query: {
     adminId?: string;
     action?: string;
+    actionType?: string;
     resource?: string;
     startDate?: Date;
     endDate?: Date;
@@ -270,7 +277,14 @@ export class Database {
   }): Promise<{ logs: AuditLog[]; total: number }> {
     const where = {
       ...(query.adminId ? { adminId: query.adminId } : {}),
-      ...(query.action ? { action: { contains: query.action } } : {}),
+      ...(query.action || query.actionType
+        ? {
+            action: {
+              ...(query.action ? { contains: query.action } : {}),
+              ...(query.actionType ? { equals: query.actionType } : {}),
+            },
+          }
+        : {}),
       ...(query.resource ? { resource: query.resource } : {}),
       ...(query.startDate || query.endDate
         ? {

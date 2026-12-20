@@ -63,6 +63,10 @@ Lag between ledger close time and the moment the backend finishes processing the
 | `success` | Event fully processed and projected |
 | `failure` | Processing threw an exception |
 
+A `failure` does not advance the event cursor: the cursor is committed only after an
+event's projection writes succeed, so the failed event is retried on the next poll
+rather than skipped.
+
 **Alert suggestion:** `rate(events_processed_total{status="failure"}[5m]) > 0` — any processing errors.
 
 ---

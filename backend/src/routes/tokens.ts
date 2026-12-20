@@ -23,7 +23,7 @@ import {
 } from "../services/tokenCreationFeeService";
 import { STELLAR_HORIZON_URL } from "../config/env";
 import { getTxUrl, type ExplorerProvider } from "../config/explorer";
-import { createIdempotencyMiddleware } from "../middleware/idempotency";
+import { createIdempotencyMiddleware, fingerprintJsonBody } from "../middleware/idempotency";
 import { logger } from "../lib/logger";
 
 const router = Router();
@@ -41,7 +41,13 @@ router.use((req: Request, res: Response, next) => {
   if (validator) {
     const result = validator.safeParse(req.query);
     if (!result.success) {
-      return errorResponse(res, ErrorCode.INVALID_INPUT, result.error);
+      return sendError(
+        res,
+        400,
+        ErrorCode.VALIDATION_ERROR,
+        "Invalid parameters",
+        result.error.issues
+      );
     }
     // Overwrite query with parsed (typed) values
     req.query = result.data as any;
@@ -50,19 +56,36 @@ router.use((req: Request, res: Response, next) => {
 });
 
 // Replays of an `Idempotency-Key` return the original deployment response instead
-// of creating duplicate records. Keys are namespaced per tenant.
+// of creating duplicate records. Keys are namespaced per tenant. A key reused with a
+// different request payload is rejected with 409 CONFLICT rather than replayed.
 export const tokenCreationIdempotency = createIdempotencyMiddleware(undefined, {
   keyScope: (req) => (req as TenantRequest).tenant?.id,
+  requestFingerprint: (req) => fingerprintJsonBody(req.body),
 });
+
+/** Maximum length of the free-text `q` filter (token names are capped at 100). */
+const MAX_SEARCH_QUERY_LENGTH = 100;
+/** Upper bound for supply filters: Postgres BIGINT max, the column type of `totalSupply`. */
+const MAX_SUPPLY_FILTER = BigInt("9223372036854775807");
+
+// Digits-only supply filter, bounded so it always fits the BIGINT column.
+// Out-of-range values are rejected with 400 rather than failing in the DB.
+const supplyFilterSchema = z
+  .string()
+  .regex(/^\d{1,19}$/, "must be a non-negative integer string of at most 19 digits")
+  .refine(
+    (value) => !/^\d{1,19}$/.test(value) || BigInt(value) <= MAX_SUPPLY_FILTER,
+    "must not exceed the maximum token supply"
+  );
 
 // Validation schema for search parameters
 // `creator` is intentionally omitted — the tenant scope always sets it.
 const searchParamsSchema = z.object({
-  q: z.string().optional(),
+  q: z.string().max(MAX_SEARCH_QUERY_LENGTH, `q must be ${MAX_SEARCH_QUERY_LENGTH} characters or fewer`).optional(),
   startDate: z.string().datetime().optional(),
   endDate: z.string().datetime().optional(),
-  minSupply: z.string().regex(/^\d+$/).optional(),
-  maxSupply: z.string().regex(/^\d+$/).optional(),
+  minSupply: supplyFilterSchema.optional(),
+  maxSupply: supplyFilterSchema.optional(),
   hasBurns: z.enum(["true", "false"]).optional(),
   sortBy: z.enum(["created", "burned", "supply", "name"]).default("created"),
   sortOrder: z.enum(["asc", "desc"]).default("desc"),
@@ -492,6 +515,11 @@ const batchDeploySchema = z.object({
  *
  * Rate-limiting is inherited from the router-level tenantMiddleware.  Callers
  * sending more than BATCH_MAX_SIZE tokens receive an immediate 400.
+ *
+ * Idempotency: a completed `Idempotency-Key` replayed with the same body returns
+ * the original response. The same key with a different body returns 409 CONFLICT
+ * (no deployment is executed). A key whose original request is still in flight
+ * returns 409 PROCESSING, as for any other key.
  */
 router.post(
   "/batch",

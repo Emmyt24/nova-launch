@@ -3,8 +3,8 @@ import { WebhookEventData, WebhookEventType, TruncatedEventData } from "../types
 /** Default maximum size of a delivered webhook body (256 KiB). */
 export const DEFAULT_MAX_PAYLOAD_BYTES = 256 * 1024;
 
-/** String fields longer than this are dropped when a payload is truncated. */
-const MAX_RETAINED_STRING_LENGTH = 256;
+/** String fields whose UTF-8 encoded size exceeds this are dropped when a payload is truncated. */
+const MAX_RETAINED_STRING_BYTES = 256;
 
 /** Fields that identify the event and are always kept when possible. */
 const IDENTIFYING_FIELDS = ["tokenAddress", "transactionHash", "ledger"] as const;
@@ -30,6 +30,11 @@ export interface PayloadLimitResult {
   finalSizeBytes: number;
   maxSizeBytes: number;
   droppedFields: string[];
+  /**
+   * False when the delivered body would still exceed `maxSizeBytes` after
+   * truncation. Callers must not deliver such a payload.
+   */
+  withinLimit: boolean;
 }
 
 export function getMaxPayloadBytes(
@@ -77,7 +82,10 @@ export function buildFullDataUrl(
 
 function isSmallScalar(value: unknown): boolean {
   if (typeof value === "number" || typeof value === "boolean") return true;
-  return typeof value === "string" && value.length <= MAX_RETAINED_STRING_LENGTH;
+  return (
+    typeof value === "string" &&
+    Buffer.byteLength(value, "utf8") <= MAX_RETAINED_STRING_BYTES
+  );
 }
 
 /**
@@ -104,6 +112,7 @@ export function applyPayloadSizeLimit(
       finalSizeBytes: originalSizeBytes,
       maxSizeBytes,
       droppedFields: [],
+      withinLimit: true,
     };
   }
 
@@ -141,12 +150,14 @@ export function applyPayloadSizeLimit(
     truncatedData = build(minimal);
   }
 
+  const finalSizeBytes = measurePayloadBytes(event, truncatedData);
   return {
     data: truncatedData,
     truncated: true,
     originalSizeBytes,
-    finalSizeBytes: measurePayloadBytes(event, truncatedData),
+    finalSizeBytes,
     maxSizeBytes,
     droppedFields: truncatedData.droppedFields,
+    withinLimit: finalSizeBytes <= maxSizeBytes,
   };
 }

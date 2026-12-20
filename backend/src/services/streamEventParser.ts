@@ -41,25 +41,52 @@ export function parseStreamAmount(value: unknown, field: string): bigint {
   return BigInt(value);
 }
 
+/**
+ * Maximum number of events accepted by `processEventsInChronologicalOrder` in
+ * a single call. Larger batches are rejected before sorting or persisting, so
+ * an oversized input cannot force unbounded memory use or a long write burst.
+ */
+export const MAX_CHRONOLOGICAL_BATCH_SIZE = 1000;
+
+/**
+ * Prisma error code for a unique-constraint violation.
+ */
+const UNIQUE_CONSTRAINT_CODE = 'P2002';
+
+/**
+ * `upsert` is not atomic: when two parsers race on the same event, both can
+ * find no row and both attempt the insert, and the loser fails with P2002. The
+ * unique key guarantees the row exists, so that conflict means the event was
+ * already applied by a concurrent parser and must not be applied again.
+ */
+function isAlreadyAppliedConflict(err: unknown): boolean {
+  return typeof err === 'object' && err !== null && (err as { code?: unknown }).code === UNIQUE_CONSTRAINT_CODE;
+}
+
 export class StreamEventParser {
   constructor(private prisma: PrismaClient) {}
 
   async parseCreatedEvent(event: StreamCreatedEvent): Promise<void> {
     const amount = parseStreamAmount(event.amount, 'amount');
-    await this.prisma.stream.upsert({
-      where: { streamId: event.streamId },
-      create: {
-        streamId: event.streamId,
-        creator: event.creator,
-        recipient: event.recipient,
-        amount,
-        metadata: event.metadata,
-        status: StreamStatus.CREATED,
-        txHash: event.txHash,
-        createdAt: event.timestamp,
-      },
-      update: {}, // no-op on replay — creation fields are immutable
-    });
+    try {
+      await this.prisma.stream.upsert({
+        where: { streamId: event.streamId },
+        create: {
+          streamId: event.streamId,
+          creator: event.creator,
+          recipient: event.recipient,
+          amount,
+          metadata: event.metadata,
+          status: StreamStatus.CREATED,
+          txHash: event.txHash,
+          createdAt: event.timestamp,
+        },
+        update: {}, // no-op on replay — creation fields are immutable
+      });
+    } catch (err) {
+      // A concurrent parser created the same stream first; nothing left to apply.
+      if (!isAlreadyAppliedConflict(err)) throw err;
+    }
   }
 
   async parseClaimedEvent(event: StreamClaimedEvent): Promise<void> {
@@ -109,8 +136,10 @@ export class StreamEventParser {
   }
 
   /**
-   * Persist a single withdrawal transaction. Idempotent on replay: the same
-   * (streamId, txHash, transactionType) is never stored twice.
+   * Persist a single withdrawal transaction. Idempotent on replay and under
+   * concurrency: the same (streamId, txHash, transactionType) is never stored
+   * twice, and a racing insert that loses to another parser is treated as a
+   * no-op rather than an error.
    *
    * Takes the transaction client so the write commits or rolls back together
    * with the caller's stream status update.
@@ -126,24 +155,29 @@ export class StreamEventParser {
       timestamp: Date;
     }
   ): Promise<void> {
-    await db.streamWithdrawal.upsert({
-      where: {
-        streamId_txHash_transactionType: {
-          streamId: withdrawal.streamId,
-          txHash: withdrawal.txHash,
-          transactionType: withdrawal.transactionType,
+    try {
+      await db.streamWithdrawal.upsert({
+        where: {
+          streamId_txHash_transactionType: {
+            streamId: withdrawal.streamId,
+            txHash: withdrawal.txHash,
+            transactionType: withdrawal.transactionType,
+          },
         },
-      },
-      create: {
-        streamId: withdrawal.streamId,
-        transactionType: withdrawal.transactionType,
-        amount: withdrawal.amount,
-        recipient: withdrawal.recipient,
-        txHash: withdrawal.txHash,
-        timestamp: withdrawal.timestamp,
-      },
-      update: {}, // no-op on replay — withdrawal records are immutable
-    });
+        create: {
+          streamId: withdrawal.streamId,
+          transactionType: withdrawal.transactionType,
+          amount: withdrawal.amount,
+          recipient: withdrawal.recipient,
+          txHash: withdrawal.txHash,
+          timestamp: withdrawal.timestamp,
+        },
+        update: {}, // no-op on replay — withdrawal records are immutable
+      });
+    } catch (err) {
+      // A concurrent parser recorded the same withdrawal first; do not apply twice.
+      if (!isAlreadyAppliedConflict(err)) throw err;
+    }
   }
 
   async parseMetadataUpdatedEvent(event: StreamMetadataUpdatedEvent): Promise<void> {
@@ -178,12 +212,22 @@ export class StreamEventParser {
 
   /**
    * Process events in timestamp order for chronological correctness.
+   *
+   * Throws a `RangeError` without persisting anything when the batch holds more
+   * than `MAX_CHRONOLOGICAL_BATCH_SIZE` events. Callers should split larger
+   * inputs into multiple calls.
    */
   async processEventsInChronologicalOrder(
     events: Array<
       StreamCreatedEvent | StreamClaimedEvent | StreamCancelledEvent | StreamMetadataUpdatedEvent
     >
   ): Promise<void> {
+    if (events.length > MAX_CHRONOLOGICAL_BATCH_SIZE) {
+      throw new RangeError(
+        `Chronological batch size ${events.length} exceeds maximum of ${MAX_CHRONOLOGICAL_BATCH_SIZE}`
+      );
+    }
+
     const sorted = [...events].sort(
       (a, b) => a.timestamp.getTime() - b.timestamp.getTime()
     );

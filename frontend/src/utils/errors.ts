@@ -70,6 +70,102 @@ export const ERROR_RECOVERY_SUGGESTIONS: Record<ErrorCode, string> = {
 
 export type ErrorSeverity = 'low' | 'medium' | 'high';
 
+/**
+ * Sanitized IPFS failure categories.
+ * These are intentionally coarse so that raw provider responses (which may
+ * contain request bodies, tokens, or internal diagnostics) never reach the UI
+ * or logs.
+ */
+export type IpfsErrorCategory =
+    | 'auth'
+    | 'rate_limit'
+    | 'payload_too_large'
+    | 'timeout'
+    | 'provider_unavailable'
+    | 'invalid_response'
+    | 'unknown';
+
+export interface IpfsErrorMessages {
+    message: string;
+    recoverySuggestion: string;
+}
+
+const IPFS_ERROR_MESSAGES: Record<IpfsErrorCategory, IpfsErrorMessages> = {
+    auth: {
+        message: 'IPFS upload was rejected by the storage provider. Please try again later',
+        recoverySuggestion: 'The upload service is temporarily unavailable. Retry in a few moments or contact support',
+    },
+    rate_limit: {
+        message: 'Too many IPFS uploads right now. Please wait a moment and try again',
+        recoverySuggestion: 'Wait a few seconds before retrying the upload',
+    },
+    payload_too_large: {
+        message: 'The file is too large to upload to IPFS',
+        recoverySuggestion: 'Use a smaller image or reduce metadata size, then try again',
+    },
+    timeout: {
+        message: 'The IPFS upload timed out. Please try again',
+        recoverySuggestion: 'Check your internet connection and retry the upload',
+    },
+    provider_unavailable: {
+        message: 'The IPFS storage provider is currently unavailable. Please try again',
+        recoverySuggestion: 'Retry in a few moments. If the problem persists, contact support',
+    },
+    invalid_response: {
+        message: 'The IPFS upload returned an unexpected response. Please try again',
+        recoverySuggestion: 'Retry the upload. If the problem persists, contact support',
+    },
+    unknown: {
+        message: ERROR_MESSAGES[ErrorCode.IPFS_UPLOAD_FAILED],
+        recoverySuggestion: ERROR_RECOVERY_SUGGESTIONS[ErrorCode.IPFS_UPLOAD_FAILED],
+    },
+};
+
+/**
+ * Error raised for IPFS failures. Only carries a sanitized category and a
+ * stable user-facing message — never raw provider response bodies or secrets.
+ */
+export class IpfsError extends Error {
+    readonly category: IpfsErrorCategory;
+    readonly code: ErrorCode;
+    readonly recoverySuggestion: string;
+
+    constructor(category: IpfsErrorCategory) {
+        const resolved = IPFS_ERROR_MESSAGES[category] ?? IPFS_ERROR_MESSAGES.unknown;
+        super(resolved.message);
+        this.name = 'IpfsError';
+        this.category = category;
+        this.code = ErrorCode.IPFS_UPLOAD_FAILED;
+        this.recoverySuggestion = resolved.recoverySuggestion;
+    }
+}
+
+/**
+ * Create a sanitized IPFS error for a known failure category.
+ * The returned error never embeds provider response details.
+ */
+export function createIpfsError(category: IpfsErrorCategory): IpfsError {
+    return new IpfsError(category);
+}
+
+export function isIpfsError(error: unknown): error is IpfsError {
+    return error instanceof IpfsError;
+}
+
+/**
+ * Map an HTTP status code from the IPFS provider to a sanitized category.
+ */
+export function ipfsCategoryFromStatus(status: number): IpfsErrorCategory {
+    if (status === 401 || status === 403) return 'auth';
+    if (status === 413) return 'payload_too_large';
+    if (status === 429) return 'rate_limit';
+    if (status === 408 || status === 504) return 'timeout';
+    if (status >= 500) return 'provider_unavailable';
+    if (status >= 400) return 'invalid_response';
+    return 'unknown';
+}
+=======
+
 export interface HandledError extends AppError {
     severity: ErrorSeverity;
     recoverySuggestion: string;
@@ -98,6 +194,9 @@ export class ErrorHandler {
     }
 
     static getRecoverySuggestion(error: Error): string {
+        if (error instanceof IpfsError) {
+            return error.recoverySuggestion;
+        }
         const appError = this.toAppError(error);
         return (ERROR_RECOVERY_SUGGESTIONS as Record<string, string>)[appError.code] || 'Please try again.';
     }
@@ -114,6 +213,10 @@ export class ErrorHandler {
     }
 
     private static toAppError(error: Error): AppError {
+        if (error instanceof IpfsError) {
+            return createError(error.code, error.message);
+        }
+
         const loweredMessage = error.message.toLowerCase();
 
         if (loweredMessage.includes('wallet') && loweredMessage.includes('connect')) {
@@ -218,6 +321,9 @@ export function getErrorMessage(error: unknown): string {
 }
 
 function toNativeError(error: unknown): Error {
+    if (error instanceof IpfsError) {
+        return error;
+    }
     if (isAppError(error)) {
         return new Error(error.details ? `${error.message}: ${error.details}` : error.message);
     }

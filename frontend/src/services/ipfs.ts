@@ -7,6 +7,102 @@ export interface PinataResponse {
 }
 
 /**
+ * Stable, actionable error codes surfaced by the IPFS service.
+ * Provider response bodies, headers and credentials are never forwarded.
+ */
+export type IpfsErrorCode =
+  | 'IPFS_AUTH_FAILED'
+  | 'IPFS_RATE_LIMITED'
+  | 'IPFS_PAYLOAD_TOO_LARGE'
+  | 'IPFS_TIMEOUT'
+  | 'IPFS_UNAVAILABLE'
+  | 'IPFS_INVALID_RESPONSE'
+  | 'IPFS_UPLOAD_FAILED';
+
+/** Typed error thrown by IPFSService upload operations. */
+export class IpfsServiceError extends Error {
+  readonly code: IpfsErrorCode;
+  readonly status?: number;
+
+  constructor(code: IpfsErrorCode, message: string, status?: number) {
+    super(message);
+    this.name = 'IpfsServiceError';
+    this.code = code;
+    this.status = status;
+  }
+}
+
+/** Default backend proxy endpoint used for uploads (no credentials in the browser). */
+export const DEFAULT_IPFS_UPLOAD_ENDPOINT = '/api/ipfs/upload';
+
+/**
+ * Resolves the upload proxy endpoint from config, falling back to the default.
+ */
+export function resolveUploadEndpoint(raw?: string | null): string {
+  const trimmed = raw?.trim();
+  return trimmed ? trimmed : DEFAULT_IPFS_UPLOAD_ENDPOINT;
+}
+
+const CID_V0_PATTERN = /^Qm[1-9A-HJ-NP-Za-km-z]{44}$/;
+const CID_V1_PATTERN = /^b(?:afy|afk)[1-9A-HJ-NP-Za-km-z]{20,}$/;
+
+/**
+ * Validates that a value is a well-formed IPFS CID (v0 or v1).
+ */
+export function isValidCid(value: unknown): value is string {
+  if (typeof value !== 'string') return false;
+  const cid = value.trim();
+  if (!cid) return false;
+  return CID_V0_PATTERN.test(cid) || CID_V1_PATTERN.test(cid);
+}
+
+/**
+ * Maps an HTTP status code to a stable, actionable IPFS error.
+ */
+export function mapIpfsStatusToError(status?: number): IpfsServiceError {
+  if (status === 401 || status === 403) {
+    return new IpfsServiceError(
+      'IPFS_AUTH_FAILED',
+      'IPFS upload was rejected by the service. Please try again later or contact support.',
+      status,
+    );
+  }
+  if (status === 429) {
+    return new IpfsServiceError(
+      'IPFS_RATE_LIMITED',
+      'IPFS upload is temporarily rate limited. Please wait a moment and retry.',
+      status,
+    );
+  }
+  if (status === 413) {
+    return new IpfsServiceError(
+      'IPFS_PAYLOAD_TOO_LARGE',
+      'The content is too large to upload to IPFS. Reduce its size and try again.',
+      status,
+    );
+  }
+  if (status === 408 || status === 504) {
+    return new IpfsServiceError(
+      'IPFS_TIMEOUT',
+      'The IPFS upload timed out. Please check your connection and retry.',
+      status,
+    );
+  }
+  if (status !== undefined && status >= 500) {
+    return new IpfsServiceError(
+      'IPFS_UNAVAILABLE',
+      'The IPFS service is currently unavailable. Please try again later.',
+      status,
+    );
+  }
+  return new IpfsServiceError(
+    'IPFS_UPLOAD_FAILED',
+    'IPFS upload failed. Please verify your content and try again.',
+    status,
+  );
+}
+
+/**
  * Default ordered list of IPFS gateways used for fetching metadata and logos.
  * Overridable via the REACT_APP_IPFS_GATEWAYS env var (comma-separated).
  */
@@ -293,25 +389,27 @@ export class GatewayManager {
 class IPFSService {
   private client: AxiosInstance;
   private gatewayManager: GatewayManager;
+  private uploadEndpoint: string;
 
   constructor() {
-    // 1. Requirement: Configure Pinata API client & Auth
-    const apiKey = process.env.REACT_APP_PINATA_API_KEY;
-    const apiSecret = process.env.REACT_APP_PINATA_API_SECRET;
-
-    if (!apiKey || !apiSecret) {
-      console.warn('IPFSService: Pinata credentials missing from environment.');
-    }
+    // Uploads are proxied through the backend so Pinata credentials never
+    // reach the browser bundle. No credential headers are attached here.
+    this.uploadEndpoint = resolveUploadEndpoint(
+      typeof process !== 'undefined' ? process.env.REACT_APP_IPFS_UPLOAD_ENDPOINT : undefined,
+    );
 
     this.client = axios.create({
-      baseURL: 'https://api.pinata.cloud',
       headers: {
-        pinata_api_key: apiKey,
-        pinata_secret_api_key: apiSecret,
+        'Content-Type': 'application/json',
       },
     });
 
     this.gatewayManager = new GatewayManager();
+  }
+
+  /** Returns the configured upload proxy endpoint. */
+  getUploadEndpoint(): string {
+    return this.uploadEndpoint;
   }
 
   /** Returns the gateway manager used for metadata/logo fetching. */
@@ -334,29 +432,89 @@ class IPFSService {
   }
 
   /**
-   * Uploads JSON metadata to IPFS
+   * Uploads JSON metadata to IPFS via the backend proxy.
+   * Validates the response and returns a well-formed CID.
    * @param metadata The object to pin (e.g., Token metadata)
    */
   async uploadJSON(metadata: object): Promise<string> {
+    let response;
     try {
-      const response = await this.client.post<PinataResponse>('/pinning/pinJSONToIPFS', {
+      response = await this.client.post(this.uploadEndpoint, {
         pinataContent: metadata,
       });
-      return response.data.IpfsHash;
     } catch (error) {
-      this.handleError(error);
-      throw error;
+      throw this.handleError(error);
     }
+
+    const status = response?.status;
+    if (typeof status !== 'number' || status < 200 || status >= 300) {
+      throw this.handleError({ response: { status } });
+    }
+
+    let data: unknown = response.data;
+    if (typeof data === 'string') {
+      try {
+        data = JSON.parse(data);
+      } catch {
+        throw new IpfsServiceError(
+          'IPFS_INVALID_RESPONSE',
+          'The IPFS service returned an unreadable response. Please try again.',
+          status,
+        );
+      }
+    }
+
+    const cid =
+      data && typeof data === 'object'
+        ? (data as { IpfsHash?: unknown; cid?: unknown }).IpfsHash ??
+          (data as { cid?: unknown }).cid
+        : undefined;
+
+    if (!isValidCid(cid)) {
+      throw new IpfsServiceError(
+        'IPFS_INVALID_RESPONSE',
+        'The IPFS service returned an invalid content identifier. Please try again.',
+        status,
+      );
+    }
+
+    return cid.trim();
   }
 
-  // 2. Requirement: Handle API errors
-  private handleError(error: any) {
-    if (axios.isAxiosError(error)) {
-      const message = error.response?.data?.error || error.message;
-      console.error(`IPFS Service Error: ${message}`);
-    } else {
-      console.error('An unexpected error occurred in IPFSService');
+  /**
+   * Maps any upload failure to a stable, actionable error without leaking
+   * provider response bodies, headers or credentials.
+   */
+  private handleError(error: unknown): IpfsServiceError {
+    if (error instanceof IpfsServiceError) {
+      console.error(`IPFS Service Error [${error.code}]`);
+      return error;
     }
+
+    if (axios.isAxiosError(error)) {
+      const status = error.response?.status;
+      const mapped =
+        status !== undefined
+          ? mapIpfsStatusToError(status)
+          : error.code === 'ECONNABORTED' || error.code === 'ETIMEDOUT'
+            ? new IpfsServiceError(
+                'IPFS_TIMEOUT',
+                'The IPFS upload timed out. Please check your connection and retry.',
+              )
+            : new IpfsServiceError(
+                'IPFS_UNAVAILABLE',
+                'Unable to reach the IPFS service. Please check your connection and retry.',
+              );
+      console.error(`IPFS Service Error [${mapped.code}]`);
+      return mapped;
+    }
+
+    const mapped = new IpfsServiceError(
+      'IPFS_UPLOAD_FAILED',
+      'IPFS upload failed. Please try again.',
+    );
+    console.error(`IPFS Service Error [${mapped.code}]`);
+    return mapped;
   }
 }
 

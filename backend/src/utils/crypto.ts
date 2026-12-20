@@ -59,11 +59,16 @@ export function verifyWebhookSignature(
   // Verify signature
   const expectedHeader = generateWebhookSignature(payload, secret, timestamp);
   const expectedSignature = expectedHeader.split(".")[2];
+  const signatureBuffer = Buffer.from(signature, "utf8");
+  const expectedBuffer = Buffer.from(expectedSignature, "utf8");
 
-  return crypto.timingSafeEqual(
-    Buffer.from(signature),
-    Buffer.from(expectedSignature)
-  );
+  // timingSafeEqual throws on length mismatch; reject malformed signatures as
+  // invalid rather than letting them surface as a 500.
+  if (signatureBuffer.length !== expectedBuffer.length) {
+    return false;
+  }
+
+  return crypto.timingSafeEqual(signatureBuffer, expectedBuffer);
 }
 
 /**

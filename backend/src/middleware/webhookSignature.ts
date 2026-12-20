@@ -11,7 +11,12 @@
  *
  * Signing scheme (identical to outbound):
  *   header = "v1.<timestamp>.<hmac-sha256-hex>"
- *   signed_message = "<timestamp>.<raw_body_string>"
+ *   signed_message = "<timestamp>.<signed_payload>"
+ *
+ * Nova deliveries carry a top-level `signature` field inside the JSON body,
+ * which is excluded from the signed payload. For payloads shaped like
+ * `{ event, timestamp, data }` the middleware rebuilds that canonical payload
+ * before verifying; other payloads are verified against the raw body string.
  *
  * Security hardening (#1583):
  * - Constant-time signature comparison via crypto.timingSafeEqual
@@ -29,6 +34,29 @@ export const WEBHOOK_SIGNATURE_HEADER = "x-webhook-signature";
 /** Tolerance window for replay protection (5 minutes in seconds) */
 const REPLAY_TOLERANCE_SECONDS = 300;
 
+function extractSignedPayload(rawBody: string): string {
+  try {
+    const parsed = JSON.parse(rawBody);
+    if (
+      parsed &&
+      typeof parsed === "object" &&
+      !Array.isArray(parsed) &&
+      typeof parsed.event === "string" &&
+      typeof parsed.timestamp === "string" &&
+      Object.prototype.hasOwnProperty.call(parsed, "data")
+    ) {
+      return JSON.stringify({
+        event: parsed.event,
+        timestamp: parsed.timestamp,
+        data: parsed.data,
+      });
+    }
+  } catch {
+    // Non-JSON bodies fall back to raw-body verification.
+  }
+  return rawBody;
+}
+
 /**
  * Returns an Express middleware that verifies the inbound HMAC signature.
  *
@@ -42,19 +70,23 @@ export function verifyInboundWebhookSignature(
   getSecret: (req: Request) => Promise<string | null | undefined>,
   replayToleranceSeconds: number = REPLAY_TOLERANCE_SECONDS
 ): (req: Request, res: Response, next: NextFunction) => Promise<void> {
-  return async (req: Request, res: Response, next: NextFunction): Promise<void> => {
+  return async (
+    req: Request,
+    res: Response,
+    next: NextFunction
+  ): Promise<void> => {
     try {
-      const signatureHeader =
-        req.headers[WEBHOOK_SIGNATURE_HEADER] as string | undefined;
+      const signatureHeader = req.headers[WEBHOOK_SIGNATURE_HEADER] as
+        string | undefined;
 
       // Raw body must be available (set by express.raw() or similar)
       const rawBody: string =
         (req as any).rawBody ??
         (Buffer.isBuffer(req.body)
-          ? req.body.toString('utf-8')
+          ? req.body.toString("utf-8")
           : typeof req.body === "string"
-          ? req.body
-          : JSON.stringify(req.body));
+            ? req.body
+            : JSON.stringify(req.body));
 
       const secret = await getSecret(req);
 
@@ -66,20 +98,30 @@ export function verifyInboundWebhookSignature(
       //    timing consistency, preventing attackers from learning whether the failure is due
       //    to a missing secret vs. an invalid signature.
       const valid = verifyWebhookSignature(
-        rawBody,
+        extractSignedPayload(rawBody),
         signatureHeader ?? "",
         secret ?? "",
         replayToleranceSeconds
       );
 
       if (!valid) {
-        sendError(res, 401, ErrorCode.UNAUTHORIZED, "Invalid webhook signature");
+        sendError(
+          res,
+          401,
+          ErrorCode.UNAUTHORIZED,
+          "Invalid webhook signature"
+        );
         return;
       }
 
       next();
     } catch (err) {
-      sendError(res, 500, ErrorCode.INTERNAL_SERVER_ERROR, "Internal server error");
+      sendError(
+        res,
+        500,
+        ErrorCode.INTERNAL_SERVER_ERROR,
+        "Internal server error"
+      );
     }
   };
 }

@@ -271,3 +271,74 @@ describe("StellarEventListener duplicate-processing guard across instances", () 
     expect((listener as any).cursorStore.save).not.toHaveBeenCalled();
   });
 });
+
+describe("StellarEventListener leader start-up ordering (concurrent leadership callbacks)", () => {
+  let listener: StellarEventListener;
+
+  beforeEach(() => {
+    listener = new StellarEventListener(new FakeHorizonTransport());
+    vi.spyOn(listener as any, "applyCatchupPolicyIfNeeded").mockResolvedValue(undefined);
+    // Keep the poll loop from running; we only assert whether it was started.
+    vi.spyOn(listener as any, "pollEvents").mockResolvedValue(undefined);
+    vi.spyOn((listener as any).cursorStore, "save").mockResolvedValue(undefined);
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it("starts exactly one poll loop when leadership callbacks overlap during cursor load", async () => {
+    let resolveLoad!: (cursor: string | null) => void;
+    vi.spyOn((listener as any).cursorStore, "load").mockReturnValue(
+      new Promise((resolve) => { resolveLoad = resolve; }),
+    );
+
+    const first = (listener as any).onBecameLeader(1);
+    const second = (listener as any).onBecameLeader(2);
+    resolveLoad("origin-cursor");
+    await Promise.all([first, second]);
+
+    expect((listener as any).pollEvents).toHaveBeenCalledTimes(1);
+    expect((listener as any).isRunning).toBe(true);
+    expect((listener as any).fencingToken).toBe(2);
+  });
+
+  it("does not start ingestion when leadership is lost during start-up", async () => {
+    let resolveLoad!: (cursor: string | null) => void;
+    vi.spyOn((listener as any).cursorStore, "load").mockReturnValue(
+      new Promise((resolve) => { resolveLoad = resolve; }),
+    );
+
+    const starting = (listener as any).onBecameLeader(1);
+    (listener as any).onLostLeadership("lease expired");
+    resolveLoad("origin-cursor");
+    await starting;
+
+    expect((listener as any).pollEvents).not.toHaveBeenCalled();
+    expect((listener as any).isRunning).toBe(false);
+  });
+
+  it("starts polling once on a normal leadership acquisition and ignores a repeat callback", async () => {
+    vi.spyOn((listener as any).cursorStore, "load").mockResolvedValue("origin-cursor");
+
+    await (listener as any).onBecameLeader(1);
+    await (listener as any).onBecameLeader(1);
+
+    expect((listener as any).pollEvents).toHaveBeenCalledTimes(1);
+    expect((listener as any).isRunning).toBe(true);
+  });
+
+  it("allows a fresh start after a failed cursor load so the listener is not wedged", async () => {
+    const load = vi.spyOn((listener as any).cursorStore, "load")
+      .mockRejectedValueOnce(new Error("db unavailable"))
+      .mockResolvedValueOnce("origin-cursor");
+
+    await expect((listener as any).onBecameLeader(1)).rejects.toThrow("db unavailable");
+    expect((listener as any).isRunning).toBe(false);
+
+    await (listener as any).onBecameLeader(1);
+    expect(load).toHaveBeenCalledTimes(2);
+    expect((listener as any).pollEvents).toHaveBeenCalledTimes(1);
+    expect((listener as any).isRunning).toBe(true);
+  });
+});

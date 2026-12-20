@@ -109,6 +109,43 @@ interface DeliveryTask {
   requestId?: string;
 }
 
+/**
+ * Header names the delivery pipeline owns (signature metadata, correlation
+ * and tracing IDs, and the body/encoding headers). Custom headers may never
+ * set these, whatever casing they were stored with.
+ */
+const PIPELINE_OWNED_HEADERS = new Set([
+  "x-webhook-signature",
+  "x-webhook-event",
+  "x-webhook-truncated",
+  "x-correlation-id",
+  "x-request-id",
+  "x-tx-hash",
+  "content-type",
+  "content-encoding",
+  "user-agent",
+]);
+
+/**
+ * Remove any custom header that would collide with a pipeline-owned header
+ * (case-insensitively). Defense in depth: stored rows are validated on write
+ * and filtered by `resolveCustomHeaders`, but the delivery path must not
+ * depend on that alone for signature integrity.
+ */
+export function stripPipelineOwnedHeaders(
+  customHeaders: Record<string, string>
+): Record<string, string> {
+  const safe: Record<string, string> = {};
+  for (const [name, value] of Object.entries(customHeaders)) {
+    const lower = name.toLowerCase();
+    if (PIPELINE_OWNED_HEADERS.has(lower) || lower.startsWith("x-webhook-")) {
+      continue;
+    }
+    safe[name] = value;
+  }
+  return safe;
+}
+
 export interface WebhookDeliveryResult {
   success: boolean;
   statusCode: number | null;
@@ -187,11 +224,25 @@ export class WebhookDeliveryService {
     // enqueue() calls wait their turn rather than starting immediately —
     // this is the back-pressure mechanism for high subscription counts.
     this.reportPoolMetrics();
-    await Promise.allSettled(
+    const results = await Promise.allSettled(
       subscriptions.map((subscription) =>
         this.pool.enqueue({ subscription, event, data, correlationId: cid, requestId })
       )
     );
+    // A rejected task means its terminal failure could not be recorded
+    // (e.g. dead-letter write failed). Surface it to operators; the job is
+    // never silently acknowledged.
+    results.forEach((result, index) => {
+      if (result.status === "rejected") {
+        const reason = result.reason;
+        logger.error('webhook.dispatch.unrecorded_failure', {
+          correlationId: cid,
+          subscriptionId: subscriptions[index].id,
+          webhookEvent: event,
+          error: reason instanceof Error ? reason.message : String(reason),
+        });
+      }
+    });
     this.reportPoolMetrics();
   }
 
@@ -341,6 +392,20 @@ export class WebhookDeliveryService {
     const limited = applyPayloadSizeLimit(event, data, {
       maxBytes: this.maxPayloadBytes,
     });
+    // Even the minimal truncated form can exceed the limit (e.g. a very small
+    // WEBHOOK_MAX_PAYLOAD_BYTES). Refuse to send rather than deliver an
+    // oversized body. Logs sizes only, never payload contents.
+    if (!limited.withinLimit) {
+      logger.error('webhook.payload_too_large', {
+        correlationId: cid,
+        subscriptionId: subscription.id,
+        webhookEvent: event,
+        originalSizeBytes: limited.originalSizeBytes,
+        finalSizeBytes: limited.finalSizeBytes,
+        maxSizeBytes: limited.maxSizeBytes,
+      });
+      return { success: false, statusCode: null, attempts: 0, error: "Payload exceeds size limit" };
+    }
     if (limited.truncated) {
       logger.warn('webhook.payload_truncated', {
         correlationId: cid,
@@ -372,7 +437,9 @@ export class WebhookDeliveryService {
 
     // Per-subscription custom headers (e.g. gateway auth). Spread first so
     // pipeline headers always take precedence.
-    const customHeaders = resolveCustomHeaders(subscription.customHeaders);
+    const customHeaders = stripPipelineOwnedHeaders(
+      resolveCustomHeaders(subscription.customHeaders)
+    );
 
     // Per-tenant token-bucket rate limiting gate — applied BEFORE any
     // outbound HTTP call. If the tenant is within budget this resolves
@@ -503,7 +570,10 @@ export class WebhookDeliveryService {
         lastError
       );
 
-      // Route exhausted deliveries to dead-letter store
+      // Route exhausted deliveries to dead-letter store. The record must be
+      // persisted before this delivery is considered finished: if the write
+      // fails, the error propagates so the queue job is not acknowledged and
+      // the terminal failure is not silently lost.
       if (!success && attempts >= MAX_RETRIES) {
         try {
           const deadLetterId = await webhookDeadLetterService.storeDeadLetter(
@@ -528,6 +598,7 @@ export class WebhookDeliveryService {
             subscriptionId: subscription.id,
             error: dlError instanceof Error ? dlError.message : String(dlError),
           });
+          throw dlError;
         }
       } else if (!success) {
         logger.warn('webhook.failed', {
@@ -574,7 +645,7 @@ export class WebhookDeliveryService {
         // Same redirect policy as deliverWebhook: redirect targets are never contacted.
         maxRedirects: 0,
         headers: {
-          ...resolveCustomHeaders(subscription.customHeaders),
+          ...stripPipelineOwnedHeaders(resolveCustomHeaders(subscription.customHeaders)),
           "Content-Type": "application/json",
           "X-Webhook-Signature": testPayload.signature,
           "X-Webhook-Event": "test",

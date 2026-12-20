@@ -1,11 +1,12 @@
 /**
  * GET /api/admin/operational
  * Aggregated operational state for the admin dashboard.
- * Returns campaign counts, token counts, and event listener cursor status.
+ * Returns token counts and event listener cursor status.
  * All fields are read-only — no mutations here.
  */
 import { Router } from 'express';
 import { prisma } from '../../lib/prisma';
+import { logger } from '../../lib/logger';
 import { authenticateAdmin } from '../../middleware/auth';
 import { successResponse, errorResponse } from '../../utils/response';
 import {
@@ -18,28 +19,14 @@ const router = Router();
 
 router.get('/', authenticateAdmin, async (_req, res) => {
   try {
-    const [
-      totalTokens,
-      totalCampaigns,
-      activeCampaigns,
-      completedCampaigns,
-      cursorState,
-    ] = await Promise.all([
+    const [totalTokens, cursorState] = await Promise.all([
       prisma.token.count(),
-      prisma.campaign.count(),
-      prisma.campaign.count({ where: { status: 'ACTIVE' } }),
-      prisma.campaign.count({ where: { status: 'COMPLETED' } }),
       prisma.integrationState.findUnique({ where: { key: 'event_cursor' } }),
     ]);
 
     res.json(
       successResponse({
         tokens: { total: totalTokens },
-        campaigns: {
-          total: totalCampaigns,
-          active: activeCampaigns,
-          completed: completedCampaigns,
-        },
         eventListener: {
           cursor: cursorState?.value ?? null,
           updatedAt: cursorState?.updatedAt ?? null,
@@ -48,7 +35,10 @@ router.get('/', authenticateAdmin, async (_req, res) => {
       }),
     );
   } catch (error) {
-    console.error('Error fetching operational state:', error);
+    logger.error('Error fetching operational state', {
+      operation: 'getOperationalState',
+      error: error instanceof Error ? error.message : String(error),
+    });
     res.status(500).json(
       errorResponse({
         code: 'INTERNAL_SERVER_ERROR',
@@ -73,7 +63,10 @@ router.get('/circuit-breaker/ipfs', authenticateAdmin, (_req, res) => {
       }),
     );
   } catch (error) {
-    console.error('Error fetching circuit breaker metrics:', error);
+    logger.error('Error fetching circuit breaker metrics', {
+      operation: 'getIPFSCircuitBreakerMetrics',
+      error: error instanceof Error ? error.message : String(error),
+    });
     res.status(500).json(
       errorResponse({
         code: 'INTERNAL_SERVER_ERROR',
@@ -97,7 +90,10 @@ router.post('/circuit-breaker/ipfs/reset', authenticateAdmin, (_req, res) => {
       }),
     );
   } catch (error) {
-    console.error('Error resetting circuit breaker:', error);
+    logger.error('Error resetting circuit breaker', {
+      operation: 'resetIPFSCircuitBreaker',
+      error: error instanceof Error ? error.message : String(error),
+    });
     res.status(500).json(
       errorResponse({
         code: 'INTERNAL_SERVER_ERROR',
@@ -133,7 +129,10 @@ router.post('/pinata/credentials', authenticateAdmin, async (req, res) => {
       }),
     );
   } catch (error) {
-    console.error('Error rotating Pinata credentials:', error);
+    logger.error('Error rotating Pinata credentials', {
+      operation: 'rotatePinataCredentials',
+      error: error instanceof Error ? error.message : String(error),
+    });
     res.status(500).json(
       errorResponse({
         code: 'INTERNAL_SERVER_ERROR',

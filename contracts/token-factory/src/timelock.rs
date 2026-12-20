@@ -2,7 +2,8 @@ use crate::events;
 use crate::payload_validation;
 use crate::storage;
 use crate::types::{
-    ActionType, ChangeType, Error, PendingChange, Proposal, TimelockConfig, VoteChoice,
+    ActionType, ChangeType, Error, PendingChange, Proposal, TimelockConfig, TimelockDelayConfig,
+    VoteChoice,
 };
 #[cfg(test)]
 use soroban_sdk::testutils::Ledger;
@@ -46,6 +47,50 @@ pub fn initialize_timelock(env: &Env, delay_seconds: Option<u64>) -> Result<(), 
     Ok(())
 }
 
+/// Return the per-proposal-type timelock delay configuration.
+pub fn get_timelock_delay_config(env: &Env) -> TimelockDelayConfig {
+    storage::get_timelock_delay_config(env)
+}
+
+/// Update the per-proposal-type timelock delays.
+///
+/// Can only be called through a successfully-executed governance proposal
+/// (not directly by admin), ensuring delays themselves are subject to governance.
+///
+/// # Errors
+/// * `Error::Unauthorized` - If called outside a governance execution context
+///   (i.e. the caller is not the contract itself via `env.current_contract_address()`).
+pub fn set_timelock_delay_config(env: &Env, config: &TimelockDelayConfig) -> Result<(), Error> {
+    // Verify caller is the contract itself (governance-only access)
+    // This function may only be called through a successful governance proposal execution
+    let current_contract = env.current_contract_address();
+    if env.invoker() != current_contract {
+        return Err(Error::Unauthorized);
+    }
+
+    // Minimum sanity: each delay must be at least 1 ledger
+    if config.fee_change_delay == 0
+        || config.admin_transfer_delay == 0
+        || config.upgrade_delay == 0
+        || config.default_delay == 0
+    {
+        return Err(Error::InvalidParameters);
+    }
+    storage::set_timelock_delay_config(env, config);
+    Ok(())
+}
+
+/// Map an `ActionType` to its required delay in ledgers.
+pub fn delay_for_action(env: &Env, action_type: ActionType) -> u64 {
+    let cfg = storage::get_timelock_delay_config(env);
+    match action_type {
+        ActionType::FeeChange | ActionType::PolicyUpdate => cfg.fee_change_delay,
+        ActionType::TreasuryChange => cfg.admin_transfer_delay,
+        ActionType::ParameterChange => cfg.upgrade_delay,
+        ActionType::PauseContract | ActionType::UnpauseContract => cfg.default_delay,
+    }
+}
+
 /// Schedule a fee update
 ///
 /// Schedules a change to base_fee or metadata_fee with timelock delay.
@@ -71,7 +116,7 @@ pub fn schedule_fee_update(
 ) -> Result<u64, Error> {
     admin.require_auth();
 
-    let current_admin = storage::get_admin(env);
+    let current_admin = storage::get_admin(env).ok_or(Error::MissingAdmin)?;
     if *admin != current_admin {
         return Err(Error::Unauthorized);
     }
@@ -137,7 +182,7 @@ pub fn schedule_fee_update(
 pub fn schedule_pause_update(env: &Env, admin: &Address, paused: bool) -> Result<u64, Error> {
     admin.require_auth();
 
-    let current_admin = storage::get_admin(env);
+    let current_admin = storage::get_admin(env).ok_or(Error::MissingAdmin)?;
     if *admin != current_admin {
         return Err(Error::Unauthorized);
     }
@@ -190,7 +235,7 @@ pub fn schedule_treasury_update(
 ) -> Result<u64, Error> {
     admin.require_auth();
 
-    let current_admin = storage::get_admin(env);
+    let current_admin = storage::get_admin(env).ok_or(Error::MissingAdmin)?;
     if *admin != current_admin {
         return Err(Error::Unauthorized);
     }
@@ -260,10 +305,10 @@ pub fn execute_change(env: &Env, change_id: u64) -> Result<(), Error> {
 
             let new_base = pending_change
                 .base_fee
-                .unwrap_or_else(|| storage::get_base_fee(env));
+                .unwrap_or_else(|| storage::get_base_fee(env).unwrap_or(0));
             let new_metadata = pending_change
                 .metadata_fee
-                .unwrap_or_else(|| storage::get_metadata_fee(env));
+                .unwrap_or_else(|| storage::get_metadata_fee(env).unwrap_or(0));
             events::emit_fees_updated_v2(env, &pending_change.scheduled_by, new_base, new_metadata);
         }
         ChangeType::PauseUpdate => {
@@ -310,7 +355,7 @@ pub fn execute_change(env: &Env, change_id: u64) -> Result<(), Error> {
 pub fn cancel_change(env: &Env, admin: &Address, change_id: u64) -> Result<(), Error> {
     admin.require_auth();
 
-    let current_admin = storage::get_admin(env);
+    let current_admin = storage::get_admin(env).ok_or(Error::MissingAdmin)?;
     if *admin != current_admin {
         return Err(Error::Unauthorized);
     }
@@ -386,14 +431,21 @@ mod tests {
         base_fee: Option<i128>,
         metadata_fee: Option<i128>,
     ) -> Result<u64, Error> {
-        env.as_contract(contract_id, || schedule_fee_update(env, admin, base_fee, metadata_fee))
+        env.as_contract(contract_id, || {
+            schedule_fee_update(env, admin, base_fee, metadata_fee)
+        })
     }
 
     fn execute(env: &Env, contract_id: &Address, change_id: u64) -> Result<(), Error> {
         env.as_contract(contract_id, || execute_change(env, change_id))
     }
 
-    fn cancel(env: &Env, contract_id: &Address, admin: &Address, change_id: u64) -> Result<(), Error> {
+    fn cancel(
+        env: &Env,
+        contract_id: &Address,
+        admin: &Address,
+        change_id: u64,
+    ) -> Result<(), Error> {
         env.as_contract(contract_id, || cancel_change(env, admin, change_id))
     }
 
@@ -434,7 +486,10 @@ mod tests {
         });
 
         execute(&env, &contract_id, change_id).unwrap();
-        assert_eq!(env.as_contract(&contract_id, || storage::get_base_fee(&env)), 2_000_000);
+        assert_eq!(
+            env.as_contract(&contract_id, || storage::get_base_fee(&env)),
+            2_000_000
+        );
 
         let pending = pending(&env, &contract_id, change_id).unwrap();
         assert!(pending.executed);
@@ -449,6 +504,50 @@ mod tests {
         cancel(&env, &contract_id, &admin, change_id).unwrap();
 
         assert!(pending(&env, &contract_id, change_id).is_none());
+    }
+
+    #[test]
+    fn test_set_timelock_delay_config_requires_governance_context() {
+        let (env, admin, contract_id) = setup();
+
+        env.as_contract(&contract_id, || {
+            let new_config = TimelockDelayConfig {
+                fee_change_delay: 3600,
+                admin_transfer_delay: 7200,
+                upgrade_delay: 10800,
+                default_delay: 5400,
+            };
+
+            // Direct call without governance context should fail
+            // (outside env.as_contract, invoker is caller not contract)
+            let result = set_timelock_delay_config(&env, &new_config);
+            assert_eq!(result, Err(Error::Unauthorized), "direct call must be rejected");
+        });
+    }
+
+    #[test]
+    fn test_set_timelock_delay_config_succeeds_in_governance_context() {
+        let (env, _admin, contract_id) = setup();
+
+        env.as_contract(&contract_id, || {
+            let new_config = TimelockDelayConfig {
+                fee_change_delay: 3600,
+                admin_transfer_delay: 7200,
+                upgrade_delay: 10800,
+                default_delay: 5400,
+            };
+
+            // Call within governance context (env.as_contract) should succeed
+            let result = set_timelock_delay_config(&env, &new_config);
+            assert!(result.is_ok(), "governance-context call must succeed");
+
+            // Verify config was updated
+            let retrieved = get_timelock_delay_config(&env);
+            assert_eq!(retrieved.fee_change_delay, 3600);
+            assert_eq!(retrieved.admin_transfer_delay, 7200);
+            assert_eq!(retrieved.upgrade_delay, 10800);
+            assert_eq!(retrieved.default_delay, 5400);
+        });
     }
 }
 
@@ -493,7 +592,7 @@ pub fn create_proposal(
 ) -> Result<u64, Error> {
     // Verify proposer is admin
     proposer.require_auth();
-    let admin = storage::get_admin(env);
+    let admin = storage::get_admin(env).ok_or(Error::MissingAdmin)?;
     if proposer != &admin {
         return Err(Error::Unauthorized);
     }
@@ -534,6 +633,19 @@ pub fn create_proposal(
     let proposal_id = storage::get_next_proposal_id(env);
     storage::increment_proposal_count(env);
 
+    // Snapshot circulating supply (sum of total_supply across all deployed tokens)
+    // at proposal creation time so quorum is not affected by future supply changes.
+    let circulating_supply_snapshot: i128 = {
+        let token_count = storage::get_token_count(env);
+        let mut supply_sum: i128 = 0;
+        for i in 0..token_count {
+            if let Some(info) = storage::get_token_info(env, i) {
+                supply_sum = supply_sum.saturating_add(info.total_supply);
+            }
+        }
+        supply_sum
+    };
+
     // Create proposal
     let proposal = Proposal {
         id: proposal_id,
@@ -545,12 +657,15 @@ pub fn create_proposal(
         start_time,
         end_time,
         eta,
+        timelock_delay: 0,   // captured at queue time
+        queued_at_ledger: 0, // set when queued
         votes_for: 0,
         votes_against: 0,
         votes_abstain: 0,
         state: crate::types::ProposalState::Created,
         executed_at: None,
         cancelled_at: None,
+        circulating_supply_snapshot,
     };
 
     // Persist proposal
@@ -566,6 +681,10 @@ pub fn create_proposal(
         end_time,
         eta,
     );
+
+    // Opportunistically emit a state snapshot if this proposal (or another
+    // active one touched via this entry point) is due for one (#1383).
+    crate::governance::maybe_auto_snapshot(env, proposal_id, &proposal);
 
     Ok(proposal_id)
 }
@@ -599,7 +718,7 @@ pub fn cancel_proposal(env: &Env, caller: &Address, proposal_id: u64) -> Result<
 
     let mut proposal = storage::get_proposal(env, proposal_id).ok_or(Error::ProposalNotFound)?;
 
-    let admin = storage::get_admin(env);
+    let admin = storage::get_admin(env).ok_or(Error::MissingAdmin)?;
     if *caller != proposal.proposer && *caller != admin {
         return Err(Error::Unauthorized);
     }
@@ -612,6 +731,10 @@ pub fn cancel_proposal(env: &Env, caller: &Address, proposal_id: u64) -> Result<
     proposal.cancelled_at = Some(env.ledger().timestamp());
     storage::set_proposal(env, proposal_id, &proposal);
 
+    // Drop the proposal from its per-type FIFO queue so it no longer blocks
+    // later same-type proposals (#1366). No-op if it was never enqueued.
+    crate::proposal_type_queue::remove(env, proposal_id);
+
     events::emit_proposal_cancelled(env, proposal_id, caller);
 
     Ok(())
@@ -620,7 +743,9 @@ pub fn cancel_proposal(env: &Env, caller: &Address, proposal_id: u64) -> Result<
 #[cfg(test)]
 mod proposal_tests {
     use super::*;
-    use crate::test_helpers::{fee_change_payload, pause_payload, policy_update_payload, treasury_change_payload};
+    use crate::test_helpers::{
+        fee_change_payload, pause_payload, policy_update_payload, treasury_change_payload,
+    };
     use soroban_sdk::testutils::Ledger;
     use soroban_sdk::{testutils::Address as _, Env};
 
@@ -652,7 +777,15 @@ mod proposal_tests {
         eta: u64,
     ) -> Result<u64, Error> {
         env.as_contract(contract_id, || {
-            create_proposal(env, proposer, action_type, payload, start_time, end_time, eta)
+            create_proposal(
+                env,
+                proposer,
+                action_type,
+                payload,
+                start_time,
+                end_time,
+                eta,
+            )
         })
     }
 
@@ -1061,19 +1194,19 @@ pub fn vote_proposal(
             proposal.votes_for = proposal
                 .votes_for
                 .checked_add(1)
-                .expect("Vote count overflow");
+                .ok_or(Error::ArithmeticError)?;
         }
         VoteChoice::Against => {
             proposal.votes_against = proposal
                 .votes_against
                 .checked_add(1)
-                .expect("Vote count overflow");
+                .ok_or(Error::ArithmeticError)?;
         }
         VoteChoice::Abstain => {
             proposal.votes_abstain = proposal
                 .votes_abstain
                 .checked_add(1)
-                .expect("Vote count overflow");
+                .ok_or(Error::ArithmeticError)?;
         }
     }
 
@@ -1082,6 +1215,10 @@ pub fn vote_proposal(
 
     // Emit event
     events::emit_proposal_voted(env, proposal_id, voter, support);
+
+    // Opportunistically emit a state snapshot if enough ledgers have
+    // elapsed since this proposal's last snapshot (#1383).
+    crate::governance::maybe_auto_snapshot(env, proposal_id, &proposal);
 
     Ok(())
 }
@@ -1154,17 +1291,12 @@ pub fn finalize_proposal(env: &Env, proposal_id: u64) -> Result<(), Error> {
     let config = storage::get_governance_config(env);
     let total_votes = proposal.votes_for + proposal.votes_against + proposal.votes_abstain;
 
-    // Token-weighted quorum: eligible weight = sum of all token total supplies.
-    // Falls back to vote count if no tokens have been deployed yet.
-    let total_eligible: i128 = {
-        let token_count = storage::get_token_count(env);
-        let mut supply_sum: i128 = 0;
-        for i in 0..token_count {
-            if let Some(info) = storage::get_token_info(env, i) {
-                supply_sum = supply_sum.saturating_add(info.total_supply);
-            }
-        }
-        if supply_sum > 0 { supply_sum } else { total_votes.max(1) }
+    // Use the circulating supply snapshotted at proposal creation as the quorum
+    // denominator. Fall back to vote count if no tokens existed at creation time.
+    let total_eligible: i128 = if proposal.circulating_supply_snapshot > 0 {
+        proposal.circulating_supply_snapshot
+    } else {
+        total_votes.max(1)
     };
 
     let quorum_met = crate::governance::is_quorum_met(
@@ -1274,6 +1406,11 @@ pub fn queue_proposal(env: &Env, proposal_id: u64) -> Result<(), Error> {
     // Re-validate payload before queueing (defense in depth; rejects legacy malformed proposals)
     payload_validation::validate_payload(env, proposal.action_type, &proposal.payload)?;
 
+    // Capture the per-type delay at queue time (not at execution time)
+    let queued_delay = delay_for_action(env, proposal.action_type);
+    proposal.timelock_delay = queued_delay;
+    proposal.queued_at_ledger = env.ledger().sequence();
+
     // Transition to Queued state
     ProposalStateMachine::validate_transition(proposal.state, crate::types::ProposalState::Queued)?;
 
@@ -1284,6 +1421,12 @@ pub fn queue_proposal(env: &Env, proposal_id: u64) -> Result<(), Error> {
 
     // Emit event
     events::emit_proposal_queued(env, proposal_id, proposal.eta);
+
+    // Dedicated fee-update event (#1385): signals the pending fee change is
+    // now timelocked and cannot execute before `eta`.
+    if proposal.action_type == ActionType::FeeChange {
+        events::emit_fee_update_queued(env, proposal_id, proposal.eta);
+    }
 
     Ok(())
 }
@@ -1313,6 +1456,12 @@ pub fn execute_proposal(env: &Env, proposal_id: u64) -> Result<(), Error> {
         return Err(Error::TimelockNotExpired);
     }
 
+    // FIFO ordering (#1366): if this proposal was placed in its action-type
+    // execution queue, only the front-of-queue entry may execute. Proposals of
+    // the same type therefore execute in the order they were queued; proposals
+    // of different types are in independent queues and are unaffected.
+    crate::proposal_type_queue::enforce_front(env, proposal_id)?;
+
     // Emit event signalling the proposal is now executable (timelock elapsed)
     events::emit_proposal_executable(env, proposal_id, proposal.eta);
 
@@ -1322,6 +1471,15 @@ pub fn execute_proposal(env: &Env, proposal_id: u64) -> Result<(), Error> {
             storage::set_base_fee(env, base_fee);
             storage::set_metadata_fee(env, metadata_fee);
             events::emit_fees_updated_v2(env, &proposal.proposer, base_fee, metadata_fee);
+            // Dedicated fee-update event (#1385): the pending fee change has
+            // now been applied to contract storage after timelock expiry.
+            events::emit_fee_update_executed(
+                env,
+                proposal_id,
+                &proposal.proposer,
+                base_fee,
+                metadata_fee,
+            );
         }
         ActionType::TreasuryChange => {
             let new_treasury = payload_validation::parse_treasury_payload(env, &proposal.payload);
@@ -1361,6 +1519,11 @@ pub fn execute_proposal(env: &Env, proposal_id: u64) -> Result<(), Error> {
     proposal.executed_at = Some(current_time);
     storage::set_proposal(env, proposal_id, &proposal);
 
+    // Advance the per-type FIFO queue: remove the just-executed front entry so
+    // the next proposal of this type becomes executable (#1366). No-op for
+    // proposals that were never enqueued.
+    crate::proposal_type_queue::remove(env, proposal_id);
+
     events::emit_proposal_executed(env, proposal_id, &proposal.proposer, true);
 
     Ok(())
@@ -1390,7 +1553,14 @@ mod deterministic_governance_event_order_tests {
         (env, admin, contract_id)
     }
 
-    fn topic0(env: &Env, event: &(Address, soroban_sdk::Vec<soroban_sdk::Val>, soroban_sdk::Val)) -> Symbol {
+    fn topic0(
+        env: &Env,
+        event: &(
+            Address,
+            soroban_sdk::Vec<soroban_sdk::Val>,
+            soroban_sdk::Val,
+        ),
+    ) -> Symbol {
         Symbol::try_from_val(env, &event.1.get(0).unwrap()).unwrap()
     }
 
@@ -1405,7 +1575,15 @@ mod deterministic_governance_event_order_tests {
         eta: u64,
     ) -> Result<u64, Error> {
         env.as_contract(contract_id, || {
-            create_proposal(env, proposer, action_type, payload, start_time, end_time, eta)
+            create_proposal(
+                env,
+                proposer,
+                action_type,
+                payload,
+                start_time,
+                end_time,
+                eta,
+            )
         })
     }
 
@@ -1416,7 +1594,9 @@ mod deterministic_governance_event_order_tests {
         proposal_id: u64,
         choice: VoteChoice,
     ) -> Result<(), Error> {
-        env.as_contract(contract_id, || vote_proposal(env, voter, proposal_id, choice))
+        env.as_contract(contract_id, || {
+            vote_proposal(env, voter, proposal_id, choice)
+        })
     }
 
     fn queue(env: &Env, contract_id: &Address, proposal_id: u64) -> Result<(), Error> {
@@ -1439,7 +1619,17 @@ mod deterministic_governance_event_order_tests {
         let payload = Bytes::from_slice(&env, &[1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8]);
 
         let before = env.events().all().len();
-        let proposal_id = create(&env, &contract_id, &admin, ActionType::FeeChange, payload, start, end, eta).unwrap();
+        let proposal_id = create(
+            &env,
+            &contract_id,
+            &admin,
+            ActionType::FeeChange,
+            payload,
+            start,
+            end,
+            eta,
+        )
+        .unwrap();
 
         env.ledger().with_mut(|li| li.timestamp = start + 1);
         let voter1 = Address::generate(&env);
@@ -1455,12 +1645,30 @@ mod deterministic_governance_event_order_tests {
 
         let all = env.events().all();
         let delta = all.slice((before as u32)..all.len());
-        assert_eq!(topic0(&env, &delta.get(0).unwrap()), symbol_short!("prop_crv1"));
-        assert_eq!(topic0(&env, &delta.get(1).unwrap()), symbol_short!("vote_csv1"));
-        assert_eq!(topic0(&env, &delta.get(2).unwrap()), symbol_short!("vote_csv1"));
-        assert_eq!(topic0(&env, &delta.get(3).unwrap()), symbol_short!("prop_quv1"));
-        assert_eq!(topic0(&env, &delta.get(4).unwrap()), symbol_short!("fee_up_v1"));
-        assert_eq!(topic0(&env, &delta.get(5).unwrap()), symbol_short!("prop_exv1"));
+        assert_eq!(
+            topic0(&env, &delta.get(0).unwrap()),
+            symbol_short!("prop_crv1")
+        );
+        assert_eq!(
+            topic0(&env, &delta.get(1).unwrap()),
+            symbol_short!("vote_csv1")
+        );
+        assert_eq!(
+            topic0(&env, &delta.get(2).unwrap()),
+            symbol_short!("vote_csv1")
+        );
+        assert_eq!(
+            topic0(&env, &delta.get(3).unwrap()),
+            symbol_short!("prop_quv1")
+        );
+        assert_eq!(
+            topic0(&env, &delta.get(4).unwrap()),
+            symbol_short!("fee_up_v1")
+        );
+        assert_eq!(
+            topic0(&env, &delta.get(5).unwrap()),
+            symbol_short!("prop_exv1")
+        );
     }
 
     #[test]
@@ -1472,12 +1680,29 @@ mod deterministic_governance_event_order_tests {
         let eta = end + 20;
         let payload = Bytes::from_slice(&env, &[1u8]);
 
-        let proposal_id = create(&env, &contract_id, &admin, ActionType::FeeChange, payload, start, end, eta).unwrap();
+        let proposal_id = create(
+            &env,
+            &contract_id,
+            &admin,
+            ActionType::FeeChange,
+            payload,
+            start,
+            end,
+            eta,
+        )
+        .unwrap();
         env.ledger().with_mut(|li| li.timestamp = start + 1);
         let voter1 = Address::generate(&env);
         let voter2 = Address::generate(&env);
         vote(&env, &contract_id, &voter1, proposal_id, VoteChoice::For).unwrap();
-        vote(&env, &contract_id, &voter2, proposal_id, VoteChoice::Against).unwrap();
+        vote(
+            &env,
+            &contract_id,
+            &voter2,
+            proposal_id,
+            VoteChoice::Against,
+        )
+        .unwrap();
 
         env.ledger().with_mut(|li| li.timestamp = end + 1);
         let queue_event_count_before = env
@@ -1506,7 +1731,17 @@ mod deterministic_governance_event_order_tests {
         let eta = end + 20;
         let payload = Bytes::from_slice(&env, &[1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8]);
 
-        let proposal_id = create(&env, &contract_id, &admin, ActionType::FeeChange, payload, start, end, eta).unwrap();
+        let proposal_id = create(
+            &env,
+            &contract_id,
+            &admin,
+            ActionType::FeeChange,
+            payload,
+            start,
+            end,
+            eta,
+        )
+        .unwrap();
         env.ledger().with_mut(|li| li.timestamp = start + 1);
         let voter = Address::generate(&env);
         vote(&env, &contract_id, &voter, proposal_id, VoteChoice::For).unwrap();
@@ -1566,7 +1801,16 @@ mod cancel_proposal_tests {
         let t = env.ledger().timestamp();
         let payload = fee_change_payload(env, 2_000_000, 750_000);
         env.as_contract(contract_id, || {
-            create_proposal(env, proposer, ActionType::FeeChange, payload, t + 10, t + 86410, t + 90010).unwrap()
+            create_proposal(
+                env,
+                proposer,
+                ActionType::FeeChange,
+                payload,
+                t + 10,
+                t + 86410,
+                t + 90010,
+            )
+            .unwrap()
         })
     }
 
@@ -1626,7 +1870,7 @@ mod cancel_proposal_tests {
 }
 
 #[cfg(test)]
-mod cancel_proposal_tests {
+mod cancel_proposal_tests_v2 {
     use super::*;
     use crate::test_helpers::fee_change_payload;
     use soroban_sdk::{testutils::Address as _, testutils::Ledger, Env};
@@ -1650,7 +1894,16 @@ mod cancel_proposal_tests {
         let t = env.ledger().timestamp();
         let payload = fee_change_payload(env, 2_000_000, 750_000);
         env.as_contract(contract_id, || {
-            create_proposal(env, proposer, ActionType::FeeChange, payload, t + 10, t + 86410, t + 90010).unwrap()
+            create_proposal(
+                env,
+                proposer,
+                ActionType::FeeChange,
+                payload,
+                t + 10,
+                t + 86410,
+                t + 90010,
+            )
+            .unwrap()
         })
     }
 

@@ -4,11 +4,31 @@
  * All resolvers are read-only (Query only). BigInt values from Prisma are
  * converted to strings before returning so JSON serialisation is lossless.
  *
- * Pagination: `limit` is capped at 100; `offset` defaults to 0.
+ * Pagination: `limit` is capped at 100; `offset` defaults to 0. The Relay
+ * `*Connection` resolvers use `first` / `after` instead — see ./connection.ts.
+ *
+ * Error-sanitization convention
+ * -----------------------------
+ * Every resolver in this file that touches `prisma` wraps its body in
+ * `try { ... } catch (err) { handleDbError(<name>, err) }`. `handleDbError`
+ * logs the real error server-side and re-throws a generic
+ * `GraphQLError("Internal server error")`, so raw Prisma / driver errors
+ * (which can disclose schema, table and connection details) never reach a
+ * GraphQL client. New Query / field resolvers that read from the database are
+ * expected to follow the same pattern — see `handleDbError` below for the
+ * rationale and the one deliberate exception (Subscription resolvers).
  */
 
+import { GraphQLError } from "graphql";
+import { ProposalType } from "@prisma/client";
 import { prisma } from "../lib/prisma";
+import { logger } from "../lib/logger";
 import { eventBus, EventBus } from "../services/eventBus";
+import {
+  ConnectionArgs,
+  buildConnection,
+  connectionQueryArgs,
+} from "./connection";
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -21,6 +41,42 @@ function paginate(args: { limit?: number | null; offset?: number | null }) {
     take: Math.min(args.limit ?? 20, MAX_LIMIT),
     skip: args.offset ?? 0,
   };
+}
+
+/**
+ * Log the real error server-side and throw a sanitized client-facing error.
+ *
+ * Convention (enforced by review, covered by resolvers.test.ts):
+ *   EVERY resolver that calls `prisma` MUST catch and route through this helper:
+ *
+ *       async myResolver(_, args) {
+ *         try {
+ *           return await prisma.thing.findMany(...);
+ *         } catch (err) {
+ *           handleDbError("myResolver", err);
+ *         }
+ *       }
+ *
+ * Why: Prisma / pg errors embed internal detail — table and column names,
+ * constraint names, connection strings, and full stack traces. Throwing them
+ * straight out of a resolver leaks that detail to every GraphQL client. This
+ * helper records the real error (message + stack) via the server logger and
+ * replaces it with an opaque `GraphQLError("Internal server error")` that
+ * carries no internal information. Never `throw err` (or a `new GraphQLError`
+ * built from `err.message`) directly from a resolver.
+ *
+ * Deliberate exception: the `Subscription` resolvers below do NOT wrap through
+ * here — their `subscribe`/`resolve` functions only bridge the in-process
+ * `eventBus` and map payload shapes; they never touch `prisma`, so there is no
+ * database error to sanitize. Any subscription resolver that starts querying
+ * the database must adopt the same try/catch + `handleDbError` pattern.
+ */
+function handleDbError(resolver: string, err: unknown): never {
+  logger.error(`GraphQL resolver error in ${resolver}`, {
+    error: err instanceof Error ? err.message : String(err),
+    stack: err instanceof Error ? err.stack : undefined,
+  });
+  throw new GraphQLError("Internal server error");
 }
 
 /** Recursively convert BigInt values to strings for JSON safety. */
@@ -39,6 +95,50 @@ export function bigintToString<T>(obj: T): T {
   return obj;
 }
 
+/**
+ * Shared implementation for Relay connection resolvers. Argument validation
+ * errors (bad `first` / `after`) are surfaced to the client as-is; only
+ * database errors are sanitized through `handleDbError`.
+ */
+/**
+ * Minimal structural view of a Prisma model delegate used by
+ * `resolveConnection`. Declared with `unknown`-typed query arguments so the
+ * concrete Prisma delegates (whose argument types are far richer) are
+ * assignable without an `as any` cast, while still type-checking the call
+ * sites below.
+ */
+interface ConnectionDelegate<T extends { id: string }> {
+  findMany: (q: unknown) => Promise<T[]>;
+  count: (q: unknown) => Promise<number>;
+}
+
+async function resolveConnection<T extends { id: string }>(
+  resolver: string,
+  args: ConnectionArgs,
+  where: Record<string, unknown>,
+  delegate: ConnectionDelegate<T>
+) {
+  const { first, ...query } = connectionQueryArgs(args);
+  try {
+    const [rows, totalCount] = await Promise.all([
+      delegate.findMany({
+        where,
+        orderBy: [{ createdAt: "desc" }, { id: "desc" }],
+        ...query,
+      }),
+      delegate.count({ where }),
+    ]);
+    return buildConnection(
+      bigintToString(rows),
+      first,
+      args.after != null,
+      totalCount
+    );
+  } catch (err) {
+    handleDbError(resolver, err);
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Subscription infrastructure
 // ---------------------------------------------------------------------------
@@ -53,6 +153,7 @@ export const SUBSCRIPTION_TOPICS = {
   tokenDeployed: "token.deployed",
   burnExecuted: "burn.executed",
   proposalStatusChanged: "governance.proposal.statusChanged",
+  proposalVoteCast: "governance.proposal.voteCast",
   vaultMatured: "vault.matured",
 } as const;
 
@@ -61,6 +162,15 @@ export const SUBSCRIPTION_TOPICS = {
  * connection JWT during the graphql-ws `connection_init` handshake (see
  * graphql/index.ts). It is undefined only for unauthenticated connections,
  * which never receive any events.
+ *
+ * The full handshake contract — where the JWT is read from in the
+ * `connection_init` payload, that `tenantId` / `tenant_id` populates
+ * `tenant.id`, how a missing/invalid/expired token is rejected (4403 close,
+ * zero events), and the requirement that this path stay compatible with
+ * `TokenService.generateTokenPair` — is documented on
+ * `resolveTenantFromConnectionParams` in graphql/index.ts. Keep the two in
+ * sync; the executable spec is
+ * src/graphql/__tests__/subscriptions.integration.test.ts.
  */
 export interface SubscriptionContext {
   tenant?: { id: string; name?: string };
@@ -96,6 +206,19 @@ export interface ProposalStatusChangedPayload extends TenantScopedPayload {
   tokenAddress: string;
   status: string;
   previousStatus?: string | null;
+  txHash: string;
+  timestamp: string;
+}
+
+export interface ProposalVoteCastPayload extends TenantScopedPayload {
+  proposalId: number;
+  tokenAddress: string;
+  voter: string;
+  support: boolean;
+  weight: string | bigint;
+  votesFor: string | bigint;
+  votesAgainst: string | bigint;
+  reason?: string | null;
   txHash: string;
   timestamp: string;
 }
@@ -195,10 +318,14 @@ export const resolvers = {
 
     /** Fetch a single token by its on-chain address. */
     async token(_: unknown, args: { address: string }) {
-      const row = await prisma.token.findUnique({
-        where: { address: args.address },
-      });
-      return row ? bigintToString(row) : null;
+      try {
+        const row = await prisma.token.findUnique({
+          where: { address: args.address },
+        });
+        return row ? bigintToString(row) : null;
+      } catch (err) {
+        handleDbError("token", err);
+      }
     },
 
     /** List tokens, optionally filtered by creator. */
@@ -206,22 +333,43 @@ export const resolvers = {
       _: unknown,
       args: { creator?: string; limit?: number; offset?: number }
     ) {
-      const rows = await prisma.token.findMany({
-        where: args.creator ? { creator: args.creator } : undefined,
-        orderBy: { createdAt: "desc" },
-        ...paginate(args),
-      });
-      return bigintToString(rows);
+      try {
+        const rows = await prisma.token.findMany({
+          where: args.creator ? { creator: args.creator } : undefined,
+          orderBy: { createdAt: "desc" },
+          ...paginate(args),
+        });
+        return bigintToString(rows);
+      } catch (err) {
+        handleDbError("tokens", err);
+      }
+    },
+
+    /** Relay connection over tokens, optionally filtered by creator. */
+    async tokensConnection(
+      _: unknown,
+      args: ConnectionArgs & { creator?: string }
+    ) {
+      return resolveConnection(
+        "tokensConnection",
+        args,
+        args.creator ? { creator: args.creator } : {},
+        prisma.token
+      );
     },
 
     // ── Stream ──────────────────────────────────────────────────────────────
 
     /** Fetch a single stream by its on-chain streamId. */
     async stream(_: unknown, args: { streamId: number }) {
-      const row = await prisma.stream.findUnique({
-        where: { streamId: args.streamId },
-      });
-      return row ? bigintToString(row) : null;
+      try {
+        const row = await prisma.stream.findUnique({
+          where: { streamId: args.streamId },
+        });
+        return row ? bigintToString(row) : null;
+      } catch (err) {
+        handleDbError("stream", err);
+      }
     },
 
     /** List streams with optional creator / recipient / status filters. */
@@ -235,27 +383,56 @@ export const resolvers = {
         offset?: number;
       }
     ) {
+      try {
+        const where: Record<string, unknown> = {};
+        if (args.creator) where.creator = args.creator;
+        if (args.recipient) where.recipient = args.recipient;
+        if (args.status) where.status = args.status;
+
+        const rows = await prisma.stream.findMany({
+          where,
+          orderBy: { createdAt: "desc" },
+          ...paginate(args),
+        });
+        return bigintToString(rows);
+      } catch (err) {
+        handleDbError("streams", err);
+      }
+    },
+
+    /** Relay connection over streams with optional filters. */
+    async streamsConnection(
+      _: unknown,
+      args: ConnectionArgs & {
+        creator?: string;
+        recipient?: string;
+        status?: string;
+      }
+    ) {
       const where: Record<string, unknown> = {};
       if (args.creator) where.creator = args.creator;
       if (args.recipient) where.recipient = args.recipient;
       if (args.status) where.status = args.status;
-
-      const rows = await prisma.stream.findMany({
+      return resolveConnection(
+        "streamsConnection",
+        args,
         where,
-        orderBy: { createdAt: "desc" },
-        ...paginate(args),
-      });
-      return bigintToString(rows);
+        prisma.stream
+      );
     },
 
     // ── Governance ──────────────────────────────────────────────────────────
 
     /** Fetch a single proposal by its on-chain proposalId. */
     async proposal(_: unknown, args: { proposalId: number }) {
-      const row = await prisma.proposal.findUnique({
-        where: { proposalId: args.proposalId },
-      });
-      return row ? bigintToString(row) : null;
+      try {
+        const row = await prisma.proposal.findUnique({
+          where: { proposalId: args.proposalId },
+        });
+        return row ? bigintToString(row) : null;
+      } catch (err) {
+        handleDbError("proposal", err);
+      }
     },
 
     /** List proposals with optional filters. */
@@ -270,54 +447,45 @@ export const resolvers = {
         offset?: number;
       }
     ) {
-      const where: Record<string, unknown> = {};
-      if (args.tokenId) where.tokenId = args.tokenId;
-      if (args.proposer) where.proposer = args.proposer;
-      if (args.status) where.status = args.status;
-      if (args.proposalType) where.proposalType = args.proposalType;
+      try {
+        const where: Record<string, unknown> = {};
+        if (args.tokenId) where.tokenId = args.tokenId;
+        if (args.proposer) where.proposer = args.proposer;
+        if (args.status) where.status = args.status;
+        if (args.proposalType) where.proposalType = args.proposalType;
 
-      const rows = await prisma.proposal.findMany({
-        where,
-        orderBy: { createdAt: "desc" },
-        ...paginate(args),
-      });
-      return bigintToString(rows);
-    },
-
-    // ── Campaign ─────────────────────────────────────────────────────────────
-
-    /** Fetch a single campaign by its on-chain campaignId. */
-    async campaign(_: unknown, args: { campaignId: number }) {
-      const row = await prisma.campaign.findUnique({
-        where: { campaignId: args.campaignId },
-      });
-      return row ? bigintToString(row) : null;
-    },
-
-    /** List campaigns with optional filters. */
-    async campaigns(
-      _: unknown,
-      args: {
-        tokenId?: string;
-        creator?: string;
-        status?: string;
-        type?: string;
-        limit?: number;
-        offset?: number;
+        const rows = await prisma.proposal.findMany({
+          where,
+          orderBy: { createdAt: "desc" },
+          ...paginate(args),
+        });
+        return bigintToString(rows);
+      } catch (err) {
+        handleDbError("proposals", err);
       }
-    ) {
-      const where: Record<string, unknown> = {};
-      if (args.tokenId) where.tokenId = args.tokenId;
-      if (args.creator) where.creator = args.creator;
-      if (args.status) where.status = args.status;
-      if (args.type) where.type = args.type;
+    },
 
-      const rows = await prisma.campaign.findMany({
-        where,
-        orderBy: { createdAt: "desc" },
-        ...paginate(args),
-      });
-      return bigintToString(rows);
+    /**
+     * Current FIFO execution queue: queued proposals ordered by queue time.
+     *
+     * Proposals of the same `proposalType` execute in the order they were
+     * queued (FIFO); different types are independent. The returned list is
+     * ordered by `createdAt` ascending so the array index is the execution
+     * position within each type. Optionally narrowed to one `proposalType`.
+     */
+    async governanceQueue(_: unknown, args: { proposalType?: string }) {
+      try {
+        const where: Record<string, unknown> = { status: "QUEUED" };
+        if (args.proposalType) where.proposalType = args.proposalType;
+
+        const rows = await prisma.proposal.findMany({
+          where,
+          orderBy: { createdAt: "asc" },
+        });
+        return bigintToString(rows);
+      } catch (err) {
+        handleDbError("governanceQueue", err);
+      }
     },
   },
 
@@ -375,6 +543,21 @@ export const resolvers = {
         bigintToString(payload),
     },
 
+    proposalVoteCast: {
+      subscribe: (
+        _root: unknown,
+        args: { proposalId?: number | null },
+        ctx: SubscriptionContext
+      ) =>
+        eventBusAsyncIterator<ProposalVoteCastPayload>(
+          SUBSCRIPTION_TOPICS.proposalVoteCast,
+          (p) =>
+            tenantOwnsEvent(ctx, p) &&
+            (args.proposalId == null || p.proposalId === args.proposalId)
+        ),
+      resolve: (payload: ProposalVoteCastPayload) => bigintToString(payload),
+    },
+
     vaultMatured: {
       subscribe: (
         _root: unknown,
@@ -400,12 +583,16 @@ export const resolvers = {
       parent: { id: string },
       args: { limit?: number; offset?: number }
     ) {
-      const rows = await prisma.burnRecord.findMany({
-        where: { tokenId: parent.id },
-        orderBy: { timestamp: "desc" },
-        ...paginate(args),
-      });
-      return bigintToString(rows);
+      try {
+        const rows = await prisma.burnRecord.findMany({
+          where: { tokenId: parent.id },
+          orderBy: { timestamp: "desc" },
+          ...paginate(args),
+        });
+        return bigintToString(rows);
+      } catch (err) {
+        handleDbError("burnRecords", err);
+      }
     },
   },
 
@@ -415,12 +602,42 @@ export const resolvers = {
       parent: { id: string },
       args: { limit?: number; offset?: number }
     ) {
-      const rows = await prisma.vote.findMany({
-        where: { proposalId: parent.id },
-        orderBy: { timestamp: "desc" },
-        ...paginate(args),
-      });
-      return bigintToString(rows);
+      try {
+        const rows = await prisma.vote.findMany({
+          where: { proposalId: parent.id },
+          orderBy: { timestamp: "desc" },
+          ...paginate(args),
+        });
+        return bigintToString(rows);
+      } catch (err) {
+        handleDbError("votes", err);
+      }
+    },
+
+    /**
+     * 0-based position of this proposal in the FIFO execution queue for its
+     * type. Computed as the number of QUEUED proposals of the same
+     * `proposalType` queued before it. Returns null unless the proposal is
+     * itself QUEUED.
+     */
+    async queuePosition(parent: {
+      status: string;
+      proposalType: string;
+      createdAt: Date | string;
+    }) {
+      try {
+        if (parent.status !== "QUEUED") return null;
+        const ahead = await prisma.proposal.count({
+          where: {
+            status: "QUEUED",
+            proposalType: parent.proposalType as ProposalType,
+            createdAt: { lt: new Date(parent.createdAt) },
+          },
+        });
+        return ahead;
+      } catch (err) {
+        handleDbError("queuePosition", err);
+      }
     },
   },
 };

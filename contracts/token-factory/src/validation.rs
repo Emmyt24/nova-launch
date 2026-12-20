@@ -17,11 +17,75 @@
 //!
 //! All validation functions return `Result<(), Error>`. On validation failure,
 //! they return the first error encountered using fail-fast semantics.
+//!
+//! ## Module boundary
+//!
+//! Keep reusable contract-state and general token-parameter invariants here. Buyback campaign
+//! configuration belongs in `campaign_validation`, while encoded governance action schemas belong
+//! in `payload_validation`. A future feature gets its own `*_validation.rs` only when its rules are
+//! feature-specific; broadly reusable invariants should be added here.
 
-use soroban_sdk::Env;
+use soroban_sdk::{Address, Env};
 
 use crate::storage;
 use crate::types::Error;
+
+/// Validates that an address parameter is not the zero/degenerate address.
+///
+/// Soroban `Address` values cannot be constructed from an all-zero byte
+/// sequence in normal operation, but callers can still pass the contract's own
+/// address or a placeholder that resolves to a degenerate value. This helper
+/// centralizes the rejection of such values so every public entry point can
+/// fail fast before mutating state.
+///
+/// # Errors
+///
+/// * `Error::InvalidAddress` - The supplied address is degenerate (zero address)
+pub fn validate_non_zero_address(address: &Address) -> Result<(), Error> {
+    // A zero address is represented by an all-zero 32-byte payload. Soroban does
+    // not expose raw bytes for `Address`, so we compare against the canonical
+    // zero address derived from the environment.
+    let zero = Address::from_string(&soroban_sdk::String::from_str(
+        &address.env(),
+        "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF",
+    ));
+    if *address == zero {
+        return Err(Error::InvalidAddress);
+    }
+    Ok(())
+}
+
+/// Validates that two addresses are not the same (self-referential parameter).
+///
+/// Several entry points accept a "from"/"to" or "owner"/"recipient" pair. When
+/// both refer to the same address the operation is a no-op at best and can
+/// corrupt accounting at worst, so it is rejected explicitly.
+///
+/// # Errors
+///
+/// * `Error::SelfReferentialAddress` - Both addresses are identical
+pub fn validate_distinct_addresses(a: &Address, b: &Address) -> Result<(), Error> {
+    if a == b {
+        return Err(Error::SelfReferentialAddress);
+    }
+    Ok(())
+}
+
+/// Validates that an address parameter is neither zero nor equal to `other`.
+///
+/// Convenience wrapper combining [`validate_non_zero_address`] and
+/// [`validate_distinct_addresses`] for entry points that take a single address
+/// plus a reference address (e.g. the contract itself or the caller).
+///
+/// # Errors
+///
+/// * `Error::InvalidAddress` - `address` is the zero address
+/// * `Error::SelfReferentialAddress` - `address` equals `other`
+pub fn validate_address_parameter(address: &Address, other: &Address) -> Result<(), Error> {
+    validate_non_zero_address(address)?;
+    validate_distinct_addresses(address, other)?;
+    Ok(())
+}
 
 /// Validates that the admin address is set and valid.
 ///
@@ -57,11 +121,8 @@ pub fn validate_admin(env: &Env) -> Result<(), Error> {
         return Err(Error::MissingAdmin);
     }
 
-    // Get admin address and verify it's valid
-    // In Soroban, if the address exists in storage, it's already validated by the SDK
-    // The get_admin() call will panic if the address is corrupted, which is appropriate
-    // for storage corruption scenarios
-    let _admin = storage::get_admin(env);
+    // get_admin now returns Option; since we just confirmed has_admin, the unwrap is safe.
+    let _admin = storage::get_admin(env).ok_or(Error::MissingAdmin)?;
 
     Ok(())
 }
@@ -95,21 +156,8 @@ pub fn validate_admin(env: &Env) -> Result<(), Error> {
 /// ```
 #[allow(dead_code)]
 pub fn validate_treasury(env: &Env) -> Result<(), Error> {
-    // Get treasury address - will panic if not set, which we catch as MissingTreasury
-    // In Soroban, storage::get_treasury() will panic if the key doesn't exist
-    // We need to check existence first
-
-    // Note: storage module doesn't have has_treasury(), so we attempt to get it
-    // and handle the panic by checking if admin is set (as a proxy for initialization)
-    if !storage::has_admin(env) {
-        // If admin isn't set, treasury won't be either (initialization incomplete)
-        return Err(Error::MissingTreasury);
-    }
-
-    // Get treasury address - if this succeeds, the address is valid
-    // Soroban SDK validates addresses when storing/retrieving them
-    let _treasury = storage::get_treasury(env);
-
+    // get_treasury now returns Option, which cleanly handles the pre-init case.
+    storage::get_treasury(env).ok_or(Error::MissingTreasury)?;
     Ok(())
 }
 
@@ -147,14 +195,14 @@ pub fn validate_treasury(env: &Env) -> Result<(), Error> {
 /// validate_fees(&env)?; // Returns Err(Error::InvalidBaseFee)
 /// ```
 pub fn validate_fees(env: &Env) -> Result<(), Error> {
-    // Check base_fee first (fail-fast optimization)
-    let base_fee = storage::get_base_fee(env);
+    // Check base_fee first (fail-fast optimization). Returns None before init.
+    let base_fee = storage::get_base_fee(env).ok_or(Error::InvalidBaseFee)?;
     if base_fee < 0 {
         return Err(Error::InvalidBaseFee);
     }
 
     // Check metadata_fee
-    let metadata_fee = storage::get_metadata_fee(env);
+    let metadata_fee = storage::get_metadata_fee(env).ok_or(Error::InvalidMetadataFee)?;
     if metadata_fee < 0 {
         return Err(Error::InvalidMetadataFee);
     }

@@ -1,3 +1,32 @@
+/**
+ * General-purpose fault-injection engine for campaign-consistency chaos tests.
+ *
+ * ## Relationship to NetworkPartitionChaosEngine
+ *
+ * `ChaosEngine` is the **base class** for all chaos testing in this codebase.
+ * It provides seeded-random fault generation (indexer lag, duplicate events,
+ * backend outages, retry storms) that are applicable to any integration
+ * scenario.
+ *
+ * `NetworkPartitionChaosEngine` (in `./networkPartitionChaosEngine.ts`) is a
+ * **specialization** of this class: it `extends ChaosEngine` and adds
+ * network-partition primitives (a `PartitionProxy`, an `EventReplayBuffer`,
+ * and a `ProjectionVerifier`) on top of the base fault types.
+ *
+ * A partition-specific engine was built as a subclass rather than as a fault
+ * type registered with this class because partitions require injectable
+ * infrastructure dependencies (proxy, buffer, verifier, clock) that are
+ * fundamentally different in kind from the statistical fault types here, and
+ * because partition scenarios need their own async `runPartitionScenario`
+ * lifecycle that would not fit naturally into the synchronous fault-injection
+ * API below.
+ *
+ * ## Usage
+ *
+ * Instantiate with a deterministic seed for reproducible test runs. All
+ * pseudo-random choices derive from the same LCG state so a failing scenario
+ * can always be reproduced by replaying the same seed.
+ */
 export interface ChaosScenario {
   seed: number;
   campaigns: number;
@@ -17,6 +46,19 @@ export interface ChaosResult {
   faultsInjected: number;
   finalConsistency: boolean;
   recoveryTime: number;
+}
+
+export interface ChaosEvent {
+  type: "create" | "execute";
+  campaignId: number;
+  timestamp: number;
+  executionId?: string;
+  amount?: bigint;
+  delayed?: boolean;
+  delayMs?: number;
+  duplicate?: boolean;
+  outage?: boolean;
+  retry?: number;
 }
 
 export class ChaosEngine {
@@ -40,8 +82,8 @@ export class ChaosEngine {
     return this.random() < fault.probability;
   }
 
-  generateInterleavedEvents(scenario: ChaosScenario) {
-    const events: any[] = [];
+  generateInterleavedEvents(scenario: ChaosScenario): ChaosEvent[] {
+    const events: ChaosEvent[] = [];
 
     // Create campaigns
     for (let i = 1; i <= scenario.campaigns; i++) {
@@ -74,7 +116,7 @@ export class ChaosEngine {
     return events;
   }
 
-  injectIndexerLag(events: any[], lagMs: number) {
+  injectIndexerLag(events: ChaosEvent[], lagMs: number): ChaosEvent[] {
     const laggedEvents = [...events];
     const lagCount = Math.floor(events.length * 0.2);
 
@@ -90,7 +132,7 @@ export class ChaosEngine {
     return laggedEvents;
   }
 
-  injectDuplicateEvents(events: any[], duplicateRate: number) {
+  injectDuplicateEvents(events: ChaosEvent[], duplicateRate: number): ChaosEvent[] {
     const withDuplicates = [...events];
     const duplicateCount = Math.floor(events.length * duplicateRate);
 
@@ -102,7 +144,7 @@ export class ChaosEngine {
     return withDuplicates;
   }
 
-  injectBackendOutage(events: any[], outageDuration: number) {
+  injectBackendOutage(events: ChaosEvent[], outageDuration: number): ChaosEvent[] {
     const outageStart = Math.floor(this.random() * events.length * 0.5);
     const outageEnd = outageStart + Math.floor(events.length * 0.1);
 
@@ -112,7 +154,7 @@ export class ChaosEngine {
     }));
   }
 
-  injectRetryStorm(events: any[], retryRate: number) {
+  injectRetryStorm(events: ChaosEvent[], retryRate: number): ChaosEvent[] {
     const withRetries = [...events];
     const retryCount = Math.floor(events.length * retryRate);
 

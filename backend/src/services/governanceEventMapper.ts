@@ -5,6 +5,7 @@ import {
   ProposalExecutedEvent,
   ProposalCancelledEvent,
   ProposalStatusChangedEvent,
+  ProposalStateSnapshotEvent,
   ProposalType,
   ProposalStatus,
 } from '../types/governance';
@@ -26,6 +27,51 @@ interface StellarEvent {
 }
 
 /**
+ * Single source of truth for all recognized governance event-topic strings.
+ *
+ * These are the raw Stellar contract event topic names that identify a
+ * governance event.  Every consumer that needs to filter or subscribe to
+ * governance events MUST reference this constant rather than maintaining its
+ * own inline list — this is the only way to guarantee that adding a new name
+ * here is automatically reflected everywhere, and that drift between the
+ * mapper and the listener is caught by the drift-detection test in
+ * `governanceEventMapper.test.ts`.
+ *
+ * The contract-side source of truth is
+ * `contracts/token-factory/src/events.rs` — keep this list in sync with the
+ * `emit_*` functions defined there.
+ *
+ * Compatibility policy: abbreviated and legacy aliases may be removed only after every supported
+ * deployment emits versioned topics, all historical ledgers containing old topics are beyond the
+ * configured replay/backfill horizon, persisted projections have been rebuilt or verified, and a
+ * release deprecation window has elapsed. The backend/indexing owners must approve that cleanup;
+ * until then these aliases are part of the replay contract, not dead code.
+ */
+export const GOVERNANCE_EVENT_NAMES: readonly string[] = [
+  // v1 versioned events (full suffix form)
+  'prop_cr_v1',
+  'vote_cs_v1',
+  'prop_qu_v1',
+  'prop_ex_v1',
+  'prop_ca_v1',
+  'prop_st_v1',
+  // v1 abbreviated (no suffix)
+  'prop_cr',
+  'vote_cs',
+  'prop_qu',
+  'prop_ex',
+  'prop_ca',
+  // Proposal state snapshot (#1383) — periodic/on-demand checkpoint
+  'prop_snap',
+  // Legacy events (for backward compatibility)
+  'prop_create',
+  'vote_cast',
+  'prop_exec',
+  'prop_cancel',
+  'prop_status',
+] as const;
+
+/**
  * Governance Event Mapper
  * 
  * Maps Stellar blockchain events to governance event types
@@ -33,7 +79,10 @@ interface StellarEvent {
  */
 export class GovernanceEventMapper {
   /**
-   * Check if a Stellar event is a governance event
+   * Check if a Stellar event is a governance event.
+   *
+   * Uses {@link GOVERNANCE_EVENT_NAMES} as the single source of truth so that
+   * any new governance topic name only needs to be added in one place.
    */
   isGovernanceEvent(event: StellarEvent): boolean {
     if (event.topic.length < 1) {
@@ -41,29 +90,7 @@ export class GovernanceEventMapper {
     }
 
     const eventName = event.topic[0];
-    const governanceEvents = [
-      // v1 versioned events (full suffix form)
-      'prop_cr_v1',
-      'vote_cs_v1',
-      'prop_qu_v1',
-      'prop_ex_v1',
-      'prop_ca_v1',
-      'prop_st_v1',
-      // v1 abbreviated (no suffix)
-      'prop_cr',
-      'vote_cs',
-      'prop_qu',
-      'prop_ex',
-      'prop_ca',
-      // Legacy events (for backward compatibility)
-      'prop_create',
-      'vote_cast',
-      'prop_exec',
-      'prop_cancel',
-      'prop_status',
-    ];
-
-    return governanceEvents.includes(eventName);
+    return (GOVERNANCE_EVENT_NAMES as readonly string[]).includes(eventName);
   }
 
   /**
@@ -102,6 +129,8 @@ export class GovernanceEventMapper {
       case 'prop_st_v1':
       case 'prop_status':
         return this.mapProposalStatusChangedEvent(event);
+      case 'prop_snap':
+        return this.mapProposalStateSnapshotEvent(event);
       default:
         return null;
     }
@@ -230,16 +259,55 @@ export class GovernanceEventMapper {
   }
 
   /**
+   * Map a `ProposalStateSnapshot` event (#1383).
+   *
+   * Topics: ("prop_snap", proposal_id). Payload: (status, yes_votes,
+   * no_votes, quorum_required, ledger) — see
+   * `contracts/token-factory/src/events.rs::emit_proposal_state_snapshot`.
+   *
+   * The proposal_id is carried both as the second topic and (defensively)
+   * inside `value.proposal_id`, mirroring how other indexed-by-id governance
+   * events are mapped elsewhere in this file.
+   */
+  private mapProposalStateSnapshotEvent(event: StellarEvent): ProposalStateSnapshotEvent {
+    const value = event.value || {};
+    const proposalId =
+      value.proposal_id ?? (event.topic[1] ? parseInt(event.topic[1], 10) : 0);
+
+    return {
+      type: 'proposal_state_snapshot',
+      txHash: event.transaction_hash,
+      ledger: event.ledger,
+      timestamp: new Date(event.ledger_close_time),
+      contractId: event.contract_id,
+      proposalId,
+      status: this.mapProposalStatus(value.status),
+      yesVotes: value.yes_votes?.toString() || '0',
+      noVotes: value.no_votes?.toString() || '0',
+      quorumRequired: value.quorum_required?.toString() || '0',
+      snapshotLedger: value.ledger ?? event.ledger,
+    };
+  }
+
+  /**
    * Map proposal type from contract value
    */
   private mapProposalType(type: string | number): ProposalType {
     if (typeof type === 'number') {
+      // ⚠️  SYNC GUARD — This array MUST stay in the same ordinal order as the
+      //     `ProposalType` enum in `contracts/token-factory/src/types.rs` (or
+      //     the governance contract's equivalent).  If a new variant is ever
+      //     added to the Rust enum, it MUST be appended HERE in the same
+      //     position.  Adding a variant anywhere other than the end will silently
+      //     mis-map every subsequent ordinal.  The pinned-ordinal test in
+      //     `backend/src/services/__tests__/governanceEventMapper.spec.ts`
+      //     exists specifically to catch such drift — update that file too.
       const types = [
-        ProposalType.PARAMETER_CHANGE,
-        ProposalType.ADMIN_TRANSFER,
-        ProposalType.TREASURY_SPEND,
-        ProposalType.CONTRACT_UPGRADE,
-        ProposalType.CUSTOM,
+        ProposalType.PARAMETER_CHANGE,  // 0
+        ProposalType.ADMIN_TRANSFER,    // 1
+        ProposalType.TREASURY_SPEND,    // 2
+        ProposalType.CONTRACT_UPGRADE,  // 3
+        ProposalType.CUSTOM,            // 4
       ];
       return types[type] || ProposalType.CUSTOM;
     }
@@ -260,14 +328,20 @@ export class GovernanceEventMapper {
    */
   private mapProposalStatus(status: string | number): ProposalStatus {
     if (typeof status === 'number') {
+      // ⚠️  SYNC GUARD — This array MUST stay in the same ordinal order as the
+      //     `ProposalStatus` (or `ProposalState`) enum in the governance
+      //     contract source (`contracts/governance/src/...`).  If a variant is
+      //     ever inserted or reordered in the Rust enum, update this array AND
+      //     the pinned-ordinal test in
+      //     `backend/src/services/__tests__/governanceEventMapper.spec.ts`.
       const statuses = [
-        ProposalStatus.ACTIVE,
-        ProposalStatus.PASSED,
-        ProposalStatus.REJECTED,
-        ProposalStatus.QUEUED,
-        ProposalStatus.EXECUTED,
-        ProposalStatus.CANCELLED,
-        ProposalStatus.EXPIRED,
+        ProposalStatus.ACTIVE,      // 0
+        ProposalStatus.PASSED,      // 1
+        ProposalStatus.REJECTED,    // 2
+        ProposalStatus.QUEUED,      // 3
+        ProposalStatus.EXECUTED,    // 4
+        ProposalStatus.CANCELLED,   // 5
+        ProposalStatus.EXPIRED,     // 6
       ];
       return statuses[status] || ProposalStatus.ACTIVE;
     }
@@ -280,6 +354,12 @@ export class GovernanceEventMapper {
       'executed': ProposalStatus.EXECUTED,
       'cancelled': ProposalStatus.CANCELLED,
       'expired': ProposalStatus.EXPIRED,
+      // Raw contract `ProposalState` variant names (snapshot/status events
+      // may carry these directly instead of the backend's collapsed set).
+      'created': ProposalStatus.ACTIVE,
+      'succeeded': ProposalStatus.PASSED,
+      'defeated': ProposalStatus.REJECTED,
+      'failed': ProposalStatus.REJECTED,
     };
 
     return statusMap[status?.toLowerCase()] || ProposalStatus.ACTIVE;

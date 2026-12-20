@@ -19,6 +19,8 @@
 
 import { WebSocketServer, WebSocket, RawData } from "ws";
 import { IncomingMessage, Server } from "http";
+import jwt from "jsonwebtoken";
+import { logger } from "../lib/logger";
 
 // ---------------------------------------------------------------------------
 // Types
@@ -47,7 +49,8 @@ export interface LiveEvent {
 
 /** Message sent by a client to subscribe/unsubscribe */
 interface SubscribeMessage {
-  type: "subscribe" | "unsubscribe";
+  type: "subscribe" | "unsubscribe" | "refresh_token" | "auth";
+  token?: string;
   /** Filter to specific event types; omit to receive all */
   events?: LiveEventType[];
   /** Filter to a specific token address; omit to receive all */
@@ -61,6 +64,8 @@ interface ClientState {
   subscribedEvents: Set<LiveEventType> | null; // null = all events
   tokenAddress: string | null;
   isAlive: boolean;
+  tokenExpiresAt?: number;
+  tokenExpiryTimer?: ReturnType<typeof setTimeout>;
 }
 
 // ---------------------------------------------------------------------------
@@ -70,6 +75,7 @@ interface ClientState {
 const HEARTBEAT_INTERVAL_MS = 30_000;
 const MAX_MESSAGE_BYTES = 4_096;
 const MAX_CONNECTIONS_PER_IP = 10;
+export const TOKEN_EXPIRED_CLOSE_CODE = 4001;
 
 // ---------------------------------------------------------------------------
 // WebSocketService
@@ -91,14 +97,21 @@ export class WebSocketService {
     this.wss = new WebSocketServer({ server, path: "/ws" });
 
     this.wss.on("connection", (ws, req) => this.handleConnection(ws, req));
-    this.wss.on("error", (err) => console.error("[WS] Server error:", err));
+    this.wss.on("error", (err) =>
+      logger.error("WS server error", {
+        error: err instanceof Error ? err.message : String(err),
+      })
+    );
 
     this.heartbeatTimer = setInterval(
       () => this.runHeartbeat(),
       HEARTBEAT_INTERVAL_MS
     );
+    // Do not let the heartbeat timer keep the event loop (and process) alive
+    // during graceful shutdown or in tests. `close()` still clears it.
+    this.heartbeatTimer?.unref?.();
 
-    console.log("[WS] WebSocket server attached at /ws");
+    logger.info("WebSocket server attached", { path: "/ws" });
   }
 
   /**
@@ -114,7 +127,7 @@ export class WebSocketService {
       if (!this.clientMatchesEvent(state, event)) continue;
 
       ws.send(payload, (err) => {
-        if (err) console.error("[WS] Send error:", err.message);
+        if (err) logger.error("WS send error", { error: err.message });
       });
     }
   }
@@ -131,6 +144,11 @@ export class WebSocketService {
     if (this.heartbeatTimer) {
       clearInterval(this.heartbeatTimer);
       this.heartbeatTimer = null;
+    }
+    for (const state of this.clients.values()) {
+      if (state.tokenExpiryTimer) clearTimeout(state.tokenExpiryTimer);
+      // 1001 = going away; lets clients reconnect and unblocks server.close()
+      try { state.ws.close(1001, "Server shutting down"); } catch { /* already closed */ }
     }
     this.wss?.close();
     this.wss = null;
@@ -160,6 +178,12 @@ export class WebSocketService {
       tokenAddress: null,
       isAlive: true,
     };
+    const initialToken = this.extractToken(req);
+    if (initialToken && !this.applyToken(state, initialToken)) {
+      ws.close(1008, "Invalid or expired authentication token");
+      this.decrementIpCount(ip);
+      return;
+    }
 
     this.clients.set(ws, state);
 
@@ -182,7 +206,7 @@ export class WebSocketService {
     ws.on("close", () => this.handleClose(ws, ip));
 
     ws.on("error", (err) => {
-      console.error(`[WS] Client error (${ip}):`, err.message);
+      logger.error("WS client error", { ip, error: err.message });
     });
   }
 
@@ -223,18 +247,31 @@ export class WebSocketService {
       state.subscribedEvents = null;
       state.tokenAddress = null;
       ws.send(JSON.stringify({ type: "unsubscribed", timestamp: new Date().toISOString() }));
-    } else {
-      ws.send(JSON.stringify({ type: "error", message: "Unknown message type" }));
+    } else if (msg.type === "refresh_token" || msg.type === "auth") {
+      if (!msg.token || !this.applyToken(state, msg.token)) {
+        ws.close(TOKEN_EXPIRED_CLOSE_CODE, "Authentication token expired; refresh required");
+        return;
+      }
+      ws.send(JSON.stringify({
+        type: "token_refreshed",
+        timestamp: new Date().toISOString(),
+      }));
     }
   }
 
   private handleClose(ws: WebSocket, ip: string): void {
+    const state = this.clients.get(ws);
+    if (state?.tokenExpiryTimer) clearTimeout(state.tokenExpiryTimer);
     this.clients.delete(ws);
-    const count = (this.ipConnectionCount.get(ip) ?? 1) - 1;
-    if (count <= 0) {
+    this.decrementIpCount(ip);
+  }
+
+  private decrementIpCount(ip: string): void {
+    const count = this.ipConnectionCount.get(ip) ?? 0;
+    if (count <= 1) {
       this.ipConnectionCount.delete(ip);
     } else {
-      this.ipConnectionCount.set(ip, count);
+      this.ipConnectionCount.set(ip, count - 1);
     }
   }
 
@@ -242,18 +279,19 @@ export class WebSocketService {
     for (const [ws, state] of this.clients) {
       if (!state.isAlive) {
         ws.terminate();
+        this.handleClose(ws, state.ip);
         continue;
       }
       state.isAlive = false;
-      ws.ping();
+      try { ws.ping(); } catch { /* socket already gone */ }
     }
   }
 
   private clientMatchesEvent(state: ClientState, event: LiveEvent): boolean {
-    if (state.subscribedEvents !== null && !state.subscribedEvents.has(event.type)) {
+    if (state.subscribedEvents && !state.subscribedEvents.has(event.type)) {
       return false;
     }
-    if (state.tokenAddress !== null && event.tokenAddress !== state.tokenAddress) {
+    if (state.tokenAddress && event.tokenAddress !== state.tokenAddress) {
       return false;
     }
     return true;
@@ -261,10 +299,39 @@ export class WebSocketService {
 
   private resolveIp(req: IncomingMessage): string {
     const forwarded = req.headers["x-forwarded-for"];
-    if (typeof forwarded === "string") return forwarded.split(",")[0].trim();
+    if (typeof forwarded === "string" && forwarded.length > 0) {
+      return forwarded.split(",")[0].trim();
+    }
     return req.socket.remoteAddress ?? "unknown";
   }
-}
 
-export const websocketService = new WebSocketService();
-export default websocketService;
+  private extractToken(req: IncomingMessage): string | null {
+    const header = req.headers["authorization"];
+    if (typeof header !== "string") return null;
+    const [scheme, token] = header.split(" ");
+    if (scheme?.toLowerCase() !== "bearer" || !token) return null;
+    return token;
+  }
+
+  private applyToken(state: ClientState, token: string): boolean {
+    const secret = process.env.JWT_SECRET;
+    if (!secret) return false;
+    try {
+      const decoded = jwt.verify(token, secret) as { exp?: number };
+      if (state.tokenExpiryTimer) clearTimeout(state.tokenExpiryTimer);
+      state.tokenExpiresAt = decoded.exp ? decoded.exp * 1000 : undefined;
+      if (state.tokenExpiresAt) {
+        const delay = Math.max(0, state.tokenExpiresAt - Date.now());
+        state.tokenExpiryTimer = setTimeout(() => {
+          try {
+            state.ws.close(TOKEN_EXPIRED_CLOSE_CODE, "Authentication token expired; refresh required");
+          } catch { /* already closed */ }
+        }, delay);
+        state.tokenExpiryTimer?.unref?.();
+      }
+      return true;
+    } catch {
+      return false;
+    }
+  }
+}

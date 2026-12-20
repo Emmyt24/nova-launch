@@ -8,6 +8,24 @@ import {
 import { executeTokenSearch } from "./searchTokens";
 import type { TokenSearchErrorResponse } from "./types";
 import "./cacheInvalidation";
+import { buildTokenSearchQuery, buildPhoneticSearchQuery, phoneticSearch } from "./query-builder";
+import type { TokenSearchResponse } from "./types";
+
+const TOKEN_SELECT = {
+  id: true,
+  address: true,
+  creator: true,
+  name: true,
+  symbol: true,
+  decimals: true,
+  totalSupply: true,
+  initialSupply: true,
+  totalBurned: true,
+  burnCount: true,
+  metadataUri: true,
+  createdAt: true,
+  updatedAt: true,
+} as const;
 
 export async function GET(request: NextRequest) {
   try {
@@ -22,6 +40,7 @@ export async function GET(request: NextRequest) {
       minSupply: searchParams.get("minSupply") || undefined,
       maxSupply: searchParams.get("maxSupply") || undefined,
       hasBurns: searchParams.get("hasBurns") || undefined,
+      fuzzy: (searchParams.get("fuzzy") as "true" | "false") || undefined,
       sortBy: (searchParams.get("sortBy") as any) || "created",
       sortOrder: (searchParams.get("sortOrder") as any) || "desc",
       page: searchParams.get("page") || "1",
@@ -35,7 +54,7 @@ export async function GET(request: NextRequest) {
         {
           success: false,
           error: "Invalid query parameters",
-          details: validation.error.errors,
+          details: validation.error.issues,
         },
         { status: 400 }
       );

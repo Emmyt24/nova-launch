@@ -129,6 +129,22 @@ describe("batchDeployTokens — via module-level mock of callStellarDeploy", () 
     expect(result.succeeded[0].initialSupply).toBe("999999999999999");
   });
 
+  it("keeps supplies beyond JavaScript's safe integer range exact", async () => {
+    const { batchDeployTokens } = await import("../batchTokenDeployService");
+    const exactSupply = "900719925474099312345678901234567890";
+    const token = {
+      ...makePrismaToken("LARGE"),
+      totalSupply: BigInt(exactSupply),
+      initialSupply: BigInt(exactSupply),
+    };
+    vi.mocked(prisma.$transaction).mockResolvedValueOnce([token]);
+
+    const result = await batchDeployTokens([makeInput("LARGE")]);
+
+    expect(result.succeeded[0].totalSupply).toBe(exactSupply);
+    expect(result.succeeded[0].initialSupply).toBe(exactSupply);
+  });
+
   it("serialises dates as ISO strings in the succeeded array", async () => {
     const { batchDeployTokens } = await import("../batchTokenDeployService");
 
@@ -155,8 +171,24 @@ describe("batchDeployTokens — via module-level mock of callStellarDeploy", () 
 
     expect(result.succeeded).toHaveLength(0);
     expect(result.failed).toHaveLength(2);
-    expect(result.failed[0].error).toBe("unique constraint violation");
-    expect(result.failed[1].error).toBe("unique constraint violation");
+    expect(result.failed[0].error).toContain("unique constraint violation");
+    expect(result.failed[1].error).toContain("unique constraint violation");
+  });
+
+  it("does not report a DB rollback as a rollback of completed on-chain deployments", async () => {
+    const { batchDeployTokens } = await import("../batchTokenDeployService");
+
+    const inputs = [makeInput("CHN1"), makeInput("CHN2")];
+    vi.mocked(prisma.$transaction).mockRejectedValueOnce(new Error("DB down"));
+
+    const result = await batchDeployTokens(inputs);
+
+    for (const failure of result.failed) {
+      expect(failure.error).toContain("On-chain deployment completed");
+      expect(failure.error).toContain("on-chain transactions were not reverted");
+      expect(failure.error).toContain("DB down");
+      expect(failure.error).not.toContain("Skipped");
+    }
   });
 
   it("does NOT partially write records when DB throws — $transaction rolled back", async () => {
@@ -209,6 +241,60 @@ describe("batchDeployTokens — via module-level mock of callStellarDeploy", () 
     );
   });
 
+  it("uses null for an unavailable Stellar transaction hash", async () => {
+    const { batchDeployTokens } = await import("../batchTokenDeployService");
+    const { eventBus } = await import("../eventBus");
+    const token = makePrismaToken("NOHASH");
+    vi.mocked(prisma.$transaction).mockResolvedValueOnce([token]);
+
+    await batchDeployTokens([makeInput("NOHASH")]);
+    await Promise.resolve();
+
+    expect(eventBus.publish).toHaveBeenCalledWith(
+      "token.deployed",
+      expect.objectContaining({ tokenAddress: token.address, txHash: null })
+    );
+  });
+
+  it("emits token.deployed events with GraphQL subscription schema (creatorAddress for tenant scoping)", async () => {
+    const { batchDeployTokens } = await import("../batchTokenDeployService");
+    const { eventBus } = await import("../eventBus");
+
+    const input = makeInput("SCOPED");
+    const token = makePrismaToken("SCOPED");
+    vi.mocked(prisma.$transaction).mockResolvedValueOnce([token]);
+
+    await batchDeployTokens([input]);
+
+    // Allow microtask queue to flush fire-and-forget publishes
+    await Promise.resolve();
+
+    expect(eventBus.publish).toHaveBeenCalledTimes(1);
+    // Verify the event payload matches GraphQL subscription expectations
+    expect(eventBus.publish).toHaveBeenCalledWith(
+      "token.deployed",
+      expect.objectContaining({
+        // GraphQL schema field names (not the old internal ones)
+        tokenAddress: token.address,
+        creatorAddress: token.creator,
+        name: token.name,
+        symbol: token.symbol,
+        totalSupply: token.totalSupply.toString(),
+        txHash: expect.stringMatching(/batch-deploy-/),
+        timestamp: token.createdAt.toISOString(),
+      })
+    );
+    // Verify old field names are NOT present (ensuring schema alignment)
+    expect(eventBus.publish).not.toHaveBeenCalledWith(
+      "token.deployed",
+      expect.objectContaining({
+        tokenId: expect.any(String),
+        address: expect.any(String),
+        creator: expect.any(String),
+      })
+    );
+  });
+
   // ── Single-token edge case ────────────────────────────────────────────────
 
   it("handles a single-token batch correctly", async () => {
@@ -234,6 +320,7 @@ describe("batchDeployTokens — via module-level mock of callStellarDeploy", () 
 
     const result = await batchDeployTokens([makeInput("NERR")]);
 
-    expect(result.failed[0].error).toBe("Database transaction failed");
+    expect(result.failed[0].error).toContain("On-chain deployment completed");
+    expect(result.failed[0].error).toMatch(/: Database transaction failed$/);
   });
 });

@@ -16,6 +16,8 @@ build/
 # Testing
 coverage/
 .nyc_output/
+.stryker-tmp*/
+reports/mutation/
 
 # IDE
 .vscode/
@@ -31,3 +33,6 @@ Thumbs.db
 # Logs
 logs/
 *.log
+
+# Generated on demand by `npm run openapi:response-schemas`
+openapi.response-schemas.json

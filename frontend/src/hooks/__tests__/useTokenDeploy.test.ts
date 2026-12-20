@@ -5,6 +5,7 @@ import { IPFSService } from '../../services/IPFSService';
 import { StellarService } from '../../services/StellarService';
 import { analytics } from '../../services/analytics';
 import { ErrorCode } from '../../types';
+import { getDeploymentFeeBreakdown } from '../../utils/feeCalculation';
 
 vi.mock('../../services/IPFSService');
 vi.mock('../../services/StellarService');
@@ -29,6 +30,31 @@ describe('useTokenDeploy', () => {
     });
 
     describe('deploy', () => {
+        it('recalculates the fee for each parameter set, including metadata changes', async () => {
+            const deployToken = vi.mocked(StellarService.prototype.deployToken);
+            deployToken.mockResolvedValue({
+                tokenAddress: 'CTOKEN', transactionHash: 'tx-fee', timestamp: Date.now(),
+            });
+            const { result } = renderHook(() => useTokenDeploy('testnet'));
+            const initial = {
+                name: 'Test Token', symbol: 'TST', decimals: 7,
+                initialSupply: '1000000',
+                adminWallet: 'GABCDEF1234567890ABCDEF1234567890ABCDEF1234567890ABCDEF12',
+            };
+            await act(async () => { await result.current.deploy(initial); });
+            await act(async () => {
+                await result.current.deploy({
+                    ...initial,
+                    name: 'Updated Token',
+                    metadataUri: 'ipfs://QmUpdated',
+                });
+            });
+
+            const feePayments = deployToken.mock.calls.map(([payload]) => payload.feePayment);
+            expect(feePayments[0]).toBe(BigInt(Math.round(getDeploymentFeeBreakdown(false).totalFee * 10_000_000)));
+            expect(feePayments[1]).toBe(BigInt(Math.round(getDeploymentFeeBreakdown(true).totalFee * 10_000_000)));
+        });
+
         it('deploys token successfully without metadata', async () => {
             const mockResult = {
                 tokenAddress: 'CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC',

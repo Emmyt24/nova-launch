@@ -1,11 +1,38 @@
 /**
  * Canary Deployment Service — Nova Launch
- * Issue: #895
+ * Issue: #895, #1350, #2397
  *
  * Tracks canary state, evaluates health metrics, and triggers rollback
  * when error rate or latency thresholds are breached.
+ *
+ * Relationship to `services/rolloutStrategy.ts` (see issue #2089):
+ *  - This service is the concrete *canary* rollout implementation. It owns the
+ *    canary-specific state machine (idle → deploying → observing → promoting →
+ *    complete/rolled_back), the bake-time observation window, threshold
+ *    evaluation, and rollback.
+ *  - `services/rolloutStrategy.ts` is the general policy layer that selects a
+ *    rollout strategy by name (e.g. "canary", "blue-green", "rolling"). It does
+ *    NOT compose or delegate to this class; the two are independent. The
+ *    strategy layer decides *which* rollout approach applies, while this service
+ *    executes the canary approach once selected.
+ *  - Deliberate exception: callers that only need canary behavior may use this
+ *    service directly without going through `rolloutStrategy.ts` (e.g. the
+ *    canary-deploy.sh promotion path and direct API/middleware rollback calls).
+ *
+ * Issue #1350 additions:
+ *  - EventEmitter for `deployment.canary.rolled_back` events
+ *  - `getWeight()` to expose current traffic weight
+ *  - `rollbackCanary(reason)` public method for external callers
+ *  - `startMetricsPolling(provider)` for periodic metrics ingestion
+ *  - `performRollback` now sets weight to 0 and emits rollback event
+ *
+ * Issue #2397:
+ *  - Observation and metrics-polling intervals are `unref()`'d so they never
+ *    keep the Node event loop alive during graceful shutdown or in tests.
+ *  - `stop()` clears both timers so callers can release handles explicitly.
  */
 
+import { EventEmitter } from 'events';
 import { structuredLogger } from '../../monitoring/logging/structured-logger';
 
 export type CanaryStage = 'idle' | 'deploying' | 'observing' | 'promoting' | 'rolled_back' | 'complete';
@@ -39,6 +66,12 @@ export interface CanaryState {
   rollbackReason: string | null;
 }
 
+export interface CanaryRolledBackPayload {
+  deploymentId: string;
+  errorRate: number;
+  reason: string;
+}
+
 const DEFAULT_CONFIG: CanaryConfig = {
   weight:               10,
   bakeTimeMs:           300_000, // 5 min
@@ -47,7 +80,7 @@ const DEFAULT_CONFIG: CanaryConfig = {
   autoRollback:         true,
 };
 
-export class CanaryDeploymentService {
+export class CanaryDeploymentService extends EventEmitter {
   private state: CanaryState = {
     stage:          'idle',
     canaryVersion:  '',
@@ -58,9 +91,12 @@ export class CanaryDeploymentService {
   };
 
   private observationTimer: ReturnType<typeof setInterval> | null = null;
+  private metricsPollingTimer: ReturnType<typeof setInterval> | null = null;
+  private transitioning: boolean = false;
   private readonly config: CanaryConfig;
 
   constructor(config: Partial<CanaryConfig> = {}) {
+    super();
     this.config = { ...DEFAULT_CONFIG, ...config };
   }
 
@@ -96,25 +132,77 @@ export class CanaryDeploymentService {
     await this.performRollback(reason);
   }
 
+  /**
+   * Public rollback method for external callers (e.g. middleware, API handlers).
+   * Triggers an immediate rollback with the provided reason.
+   */
+  async rollbackCanary(reason: string): Promise<void> {
+    await this.performRollback(reason);
+  }
+
+  /**
+   * Stop all timers owned by this service.
+   * Clears the observation and metrics-polling intervals so no handles are
+   * retained during graceful shutdown or in tests.
+   */
+  stop(): void {
+    this.stopObservation();
+    this.stopMetricsPolling();
+  }
+
   /** Get current canary state (for health endpoint / API). */
   getState(): Readonly<CanaryState> {
     return { ...this.state };
+  }
+
+  /** Returns the current canary traffic weight (0–100). */
+  getWeight(): number {
+    return this.config.weight;
   }
 
   /** Feed fresh metrics into the canary evaluator. */
   async evaluateMetrics(metrics: CanaryMetrics): Promise<void> {
     this.state.lastMetrics = metrics;
 
-    if (this.state.stage !== 'observing') return;
+    if (this.state.stage !== 'observing' || this.transitioning) return;
 
     const breached = this.checkThresholds(metrics);
     if (breached) {
-      if (this.config.autoRollback) {
-        await this.performRollback(breached);
-      } else {
-        structuredLogger.warn('Canary threshold breached — auto-rollback disabled', { reason: breached });
+      // Re-check stage immediately before rolling back (may have already transitioned via auto-promote)
+      if (this.state.stage === 'observing' && !this.transitioning) {
+        if (this.config.autoRollback) {
+          await this.performRollback(breached);
+        } else {
+          structuredLogger.warn('Canary threshold breached — auto-rollback disabled', { reason: breached });
+        }
       }
     }
+  }
+
+  /**
+   * Start polling an external metrics provider every 30 seconds.
+   * Feeds results into `evaluateMetrics` so thresholds are checked automatically.
+   *
+   * @param metricsProvider - async function that returns fresh CanaryMetrics
+   */
+  startMetricsPolling(metricsProvider: () => Promise<CanaryMetrics>): void {
+    this.stopMetricsPolling();
+
+    const intervalMs = 30_000;
+    this.metricsPollingTimer = setInterval(async () => {
+      if (this.state.stage !== 'observing') {
+        this.stopMetricsPolling();
+        return;
+      }
+      try {
+        const metrics = await metricsProvider();
+        await this.evaluateMetrics(metrics);
+      } catch (err) {
+        structuredLogger.warn('Canary metrics polling error', { error: (err as Error).message });
+      }
+    }, intervalMs);
+    // Do not keep the event loop alive solely for polling (issue #2397).
+    this.metricsPollingTimer?.unref?.();
   }
 
   // ── Internal ───────────────────────────────────────────────────────────────
@@ -134,7 +222,10 @@ export class CanaryDeploymentService {
     this.observationTimer = setInterval(async () => {
       if (Date.now() >= endTime) {
         this.stopObservation();
-        await this.promote();
+        // Re-check stage immediately before promoting (may have already transitioned via rollback)
+        if (this.state.stage === 'observing' && !this.transitioning) {
+          await this.promote();
+        }
         return;
       }
 
@@ -148,6 +239,8 @@ export class CanaryDeploymentService {
         });
       }
     }, checkIntervalMs);
+    // Do not keep the event loop alive solely for observation (issue #2397).
+    this.observationTimer?.unref?.();
   }
 
   private stopObservation(): void {
@@ -157,41 +250,14 @@ export class CanaryDeploymentService {
     }
   }
 
+  private stopMetricsPolling(): void {
+    if (this.metricsPollingTimer) {
+      clearInterval(this.metricsPollingTimer);
+      this.metricsPollingTimer = null;
+    }
+  }
+
   private checkThresholds(metrics: CanaryMetrics): string | null {
-    if (!metrics.healthCheckPassed) return 'health check failed';
-    if (metrics.errorRate > this.config.errorRateThreshold) {
-      return `error rate ${metrics.errorRate.toFixed(2)}% exceeds threshold ${this.config.errorRateThreshold}%`;
-    }
-    if (metrics.p99LatencyMs > this.config.latencyThresholdMs) {
-      return `p99 latency ${metrics.p99LatencyMs}ms exceeds threshold ${this.config.latencyThresholdMs}ms`;
-    }
-    return null;
-  }
+    if (!metrics.healthCheckPassed) retu
 
-  private async promote(): Promise<void> {
-    this.transitionTo('promoting');
-    structuredLogger.info('Promoting canary to stable', {
-      canaryVersion: this.state.canaryVersion,
-    });
-    // Concrete promotion logic (kubectl / load-balancer update) lives in canary-deploy.sh
-    this.transitionTo('complete');
-    structuredLogger.info('Canary promotion complete', {
-      version: this.state.canaryVersion,
-    });
-  }
-
-  private async performRollback(reason: string): Promise<void> {
-    this.stopObservation();
-    this.state.rollbackReason = reason;
-    this.transitionTo('rolled_back');
-    structuredLogger.error('Canary rollback triggered', {
-      reason,
-      canaryVersion:  this.state.canaryVersion,
-      stableVersion:  this.state.stableVersion,
-    });
-    // Concrete rollback (kubectl scale / nginx upstream) lives in canary-deploy.sh
-  }
-}
-
-// Singleton for use across the application
-export const canaryService = new CanaryDeploymentService();
+/* … truncated 1011 chars — edit only what you need near the top … */

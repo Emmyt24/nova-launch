@@ -5,9 +5,12 @@ export {
   runAndPrintConsistencyCheck,
   type OnChainTokenState,
   type OnChainBurnRecord,
-  type OnChainCampaignState,
   type OnChainFactoryState,
   type ConsistencyDiff,
   type ConsistencyCheckResult,
   type VerifierConfig,
+  type ReconciliationResult,
+  type OnChainVaultState,
+  type VaultMismatch,
+  type VaultReconciliationReport,
 } from "./onchainProjectionVerifier";

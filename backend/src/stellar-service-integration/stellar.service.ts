@@ -1,4 +1,38 @@
-import { Injectable, Logger, OnModuleInit } from "@nestjs/common";
+/**
+ * StellarService — transaction / contract integration layer
+ *   (backend/src/stellar-service-integration/)
+ *
+ * PURPOSE
+ * -------
+ * Full-featured Stellar client responsible for all write operations and
+ * contract interactions: deploying tokens via the factory contract, minting,
+ * monitoring transaction status, and reading on-chain state via Soroban RPC.
+ * It owns the retry logic, circuit breaker, rate limiter, and sequence-number
+ * cache needed for reliable contract invocations.
+ *
+ * HOW IT DIFFERS FROM THE OTHER StellarService
+ * ---------------------------------------------
+ * There is a second file with the identical class name located at:
+ *   backend/src/token-info/stellar.service.ts
+ *
+ * That service is the *read-only* layer: it fetches token metadata, burn
+ * statistics, and trading volume from the public Horizon REST API.  It has no
+ * retry stack and is injected exclusively into the tokens info module.
+ *
+ * This file (stellar-service-integration) vs. that file (token-info):
+ *
+ *   | Concern                | stellar-service-integration (this file)   | token-info              |
+ *   |------------------------|-------------------------------------------|-------------------------|
+ *   | Storage tier used      | read + write (Soroban RPC)                | read-only               |
+ *   | Primary client         | @stellar/stellar-sdk (Horizon + Soroban)  | Horizon HTTP only       |
+ *   | Retry / circuit-breaker| RateLimiter + CircuitBreaker              | none (simple HTTP)      |
+ *   | Injected into          | StellarModule (app-wide)                  | TokensModule            |
+ *
+ * If you are looking for the lightweight service that only reads asset/trade
+ * data from Horizon, open:
+ *   backend/src/token-info/stellar.service.ts
+ */
+import { Injectable, Logger, OnModuleDestroy, OnModuleInit } from "@nestjs/common";
 import { ConfigService } from "@nestjs/config";
 import * as StellarSdk from "@stellar/stellar-sdk";
 import {
@@ -11,6 +45,8 @@ import {
   TransactionDetails,
   TransactionStatus,
   MonitorTransactionResult,
+  TokenCreationFeeQuote,
+  TokenCreationFeeQuoteOptions,
 } from "./stellar.config";
 import {
   StellarNetworkException,
@@ -24,25 +60,98 @@ import {
   RateLimiter, 
   BACKGROUND_RETRY_CONFIG,
   calculateBackoffDelay,
-  isRetryableError,
   sleep
 } from "./rate-limiter";
 import { CircuitBreaker } from "../lib/circuitBreaker";
+import { withRequestIdPropagation } from "../lib/stellar/requestIdPropagation";
+import {
+  RetryBudget,
+  classifyRpcError,
+  recordNonRetryable,
+  recordRetry,
+} from "./retry-budget";
 import {
   assertValidAddress,
   isValidAddress,
 } from "./stellar.utils";
 import { SequenceNumberCache } from "./sequence-number-cache";
+import { CacheStellarRead } from "./stellar-cache.decorator";
+import {
+  EndpointPool,
+  EndpointPoolHealth,
+  EndpointType,
+} from "./endpoint-pool";
+
+/**
+ * Minimal account-like shape accepted by `StellarSdk.TransactionBuilder`.
+ * Used for read-only simulations where a real funded account is not required.
+ */
+interface SimulationAccount {
+  accountId(): string;
+  sequenceNumber(): string;
+  incrementSequenceNumber(): void;
+}
+
+/**
+ * Raw shape returned by the factory contract's `quote_creation_fee` view.
+ * The contract may return a plain integer (total fee in stroops) or a struct
+ * with a breakdown; both shapes are supported by `mapTokenCreationFeeQuote`.
+ */
+type RawTokenCreationFeeQuote =
+  | bigint
+  | number
+  | string
+  | {
+      total_fee?: bigint | number | string;
+      totalFee?: bigint | number | string;
+      fee?: bigint | number | string;
+      amount?: bigint | number | string;
+      base_fee?: bigint | number | string;
+      baseFee?: bigint | number | string;
+      additional_fee?: bigint | number | string;
+      additionalFee?: bigint | number | string;
+      currency?: string;
+    };
+
+/**
+ * Narrows an unknown error to one carrying an HTTP-style `response.status`.
+ */
+function hasResponseStatus(
+  error: unknown
+): error is { response: { status: number } } {
+  if (typeof error !== "object" || error === null) {
+    return false;
+  }
+  const candidate = error as { response?: unknown };
+  if (typeof candidate.response !== "object" || candidate.response === null) {
+    return false;
+  }
+  const response = candidate.response as { status?: unknown };
+  return typeof response.status === "number";
+}
+
+/**
+ * Narrows an unknown error to one carrying a string `message`.
+ */
+function hasMessage(error: unknown): error is { message: string } {
+  return (
+    typeof error === "object" &&
+    error !== null &&
+    typeof (error as { message?: unknown }).message === "string"
+  );
+}
 
 @Injectable()
-export class StellarService implements OnModuleInit {
+export class StellarService implements OnModuleInit, OnModuleDestroy {
   private readonly logger = new Logger(StellarService.name);
   private readonly config: StellarConfig;
   private horizon: StellarSdk.Horizon.Server;
   private soroban: StellarSdk.rpc.Server;
   private readonly rateLimiter: RateLimiter;
   private readonly circuitBreaker: CircuitBreaker;
+  private readonly retryBudget: RetryBudget;
   private readonly sequenceCache: SequenceNumberCache;
+  private readonly endpointPool: EndpointPool;
 
   constructor(private readonly configService: ConfigService) {
     this.config = {
@@ -83,6 +192,17 @@ export class StellarService implements OnModuleInit {
           this.configService.get<number>("STELLAR_RATE_LIMIT_WINDOW_MS") ??
           DEFAULT_STELLAR_CONFIG.rateLimit.windowMs,
       },
+      retryBudget: {
+        capacity:
+          this.configService.get<number>("STELLAR_RETRY_BUDGET_CAPACITY") ??
+          DEFAULT_STELLAR_CONFIG.retryBudget.capacity,
+        refillPerSecond:
+          this.configService.get<number>("STELLAR_RETRY_BUDGET_REFILL_PER_SECOND") ??
+          DEFAULT_STELLAR_CONFIG.retryBudget.refillPerSecond,
+        depositPerSuccess:
+          this.configService.get<number>("STELLAR_RETRY_BUDGET_DEPOSIT_PER_SUCCESS") ??
+          DEFAULT_STELLAR_CONFIG.retryBudget.depositPerSuccess,
+      },
       circuitBreaker: {
         failureThreshold:
           this.configService.get<number>("STELLAR_CIRCUIT_BREAKER_FAILURE_THRESHOLD") ??
@@ -102,24 +222,93 @@ export class StellarService implements OnModuleInit {
     );
 
     this.circuitBreaker = new CircuitBreaker(this.config.circuitBreaker);
+    this.retryBudget = new RetryBudget(this.config.retryBudget, "stellar_service");
     
     // Initialize sequence number cache (5 min TTL)
     this.sequenceCache = new SequenceNumberCache(300000);
+
+    // Build the endpoint pool from configured (or default) endpoints so that
+    // a single RPC outage does not halt the app.
+    this.endpointPool = new EndpointPool({
+      horizonUrls: this.config.horizonUrls,
+      sorobanRpcUrls: this.config.sorobanRpcUrls,
+      healthCheckIntervalMs: this.config.endpointHealthCheckIntervalMs,
+      failureThreshold: this.config.endpointFailureThreshold,
+      allowHttp: this.config.network === "testnet",
+      logger: this.logger,
+    });
   }
 
   onModuleInit(): void {
-    this.horizon = new StellarSdk.Horizon.Server(this.config.horizonUrl, {
-      allowHttp: this.config.network === "testnet",
-    });
+    this.horizon = withRequestIdPropagation(
+      new StellarSdk.Horizon.Server(this.config.horizonUrl, {
+        allowHttp: this.config.network === "testnet",
+      })
+    );
 
-    this.soroban = new StellarSdk.rpc.Server(this.config.sorobanRpcUrl, {
-      allowHttp: this.config.network === "testnet",
-    });
+    this.soroban = withRequestIdPropagation(
+      new StellarSdk.rpc.Server(this.config.sorobanRpcUrl, {
+        allowHttp: this.config.network === "testnet",
+      })
+    );
+
+    this.endpointPool.start();
 
     this.logger.log(
       `StellarService initialized on ${this.config.network}. ` +
-        `Horizon: ${this.config.horizonUrl}, Soroban: ${this.config.sorobanRpcUrl}`
+        `Horizon: ${this.config.horizonUrls.join(", ")}, ` +
+        `Soroban: ${this.config.sorobanRpcUrls.join(", ")}`
     );
+
+    // Invalidate cached sequence numbers as soon as a ledger closes rather
+    // than relying solely on the TTL fallback.
+    try {
+      this.sequenceCache.startLedgerSubscription(this.horizon);
+    } catch (error) {
+      this.logger.error(
+        "Failed to start ledger-close subscription; falling back to TTL-only sequence cache invalidation",
+        error as Error
+      );
+    }
+  }
+
+  onModuleDestroy(): void {
+    this.sequenceCache.stopLedgerSubscription();
+    this.endpointPool.stop();
+  }
+
+  /**
+   * Returns the current health status of all configured Horizon and Soroban
+   * RPC endpoints. Intended to be surfaced by the health endpoint.
+   */
+  getEndpointHealth(): EndpointPoolHealth {
+    return this.endpointPool.getHealth();
+  }
+
+  /**
+   * Runs an operation against the currently healthy endpoint of the given
+   * type, rotating to the next endpoint and retrying when the active endpoint
+   * fails. Preserves the caller's retry/rate-limit/circuit-breaker semantics
+   * by only handling endpoint-level failover here.
+   */
+  private async withEndpoint<T>(
+    type: EndpointType,
+    operation: (server: StellarSdk.Horizon.Server | StellarSdk.rpc.Server) => Promise<T>
+  ): Promise<T> {
+    const endpoint = this.endpointPool.acquire(type);
+    const server =
+      type === "horizon"
+        ? (this.endpointPool.getHorizonServer(endpoint.url) as StellarSdk.Horizon.Server)
+        : (this.endpointPool.getSorobanServer(endpoint.url) as StellarSdk.rpc.Server);
+
+    try {
+      const result = await operation(server);
+      this.endpointPool.reportSuccess(endpoint);
+      return result;
+    } catch (error) {
+      this.endpointPool.reportFailure(endpoint, error);
+      throw error;
+    }
   }
 
   // ---------------------------------------------------------------------------
@@ -140,7 +329,9 @@ export class StellarService implements OnModuleInit {
       accountId,
       async () => {
         this.rateLimiter.checkLimit();
-        return await this.horizon.loadAccount(accountId);
+        return await this.withEndpoint("horizon", (server) =>
+          (server as StellarSdk.Horizon.Server).loadAccount(accountId)
+        );
       },
       async (account) => account
     );
@@ -154,7 +345,7 @@ export class StellarService implements OnModuleInit {
    * @param buildTransaction - Function that builds and signs the transaction
    * @returns Transaction submission result
    */
-  async executeTransaction<T = any>(
+  async executeTransaction<T = unknown>(
     accountId: string,
     buildTransaction: (account: StellarSdk.Horizon.AccountResponse) => Promise<StellarSdk.Transaction>
   ): Promise<{ hash: string; result: T }> {
@@ -164,15 +355,19 @@ export class StellarService implements OnModuleInit {
       accountId,
       async () => {
         this.rateLimiter.checkLimit();
-        return await this.horizon.loadAccount(accountId);
+        return await this.withEndpoint("horizon", (server) =>
+          (server as StellarSdk.Horizon.Server).loadAccount(accountId)
+        );
       },
       async (account) => {
         const transaction = await buildTransaction(account);
-        const response = await this.horizon.submitTransaction(transaction);
+        const response = await this.withEndpoint("horizon", (server) =>
+          (server as StellarSdk.Horizon.Server).submitTransaction(transaction)
+        );
         
         return {
           hash: response.hash,
-          result: response as any,
+          result: response as unknown as T,
         };
       }
     );
@@ -188,7 +383,10 @@ export class StellarService implements OnModuleInit {
 
   /**
    * Fetches token details from a Soroban token contract.
+   * Results are cached for the default TTL to reduce RPC load.
+   * Pass `fresh: true` in the decorator options at the call site to bypass.
    */
+  @CacheStellarRead('tokenInfo')
   async getTokenInfo(tokenAddress: string): Promise<TokenInfo> {
     assertValidAddress(tokenAddress);
     this.logger.log(`Fetching token info for: ${tokenAddress}`);
@@ -235,16 +433,18 @@ export class StellarService implements OnModuleInit {
     return this.withRetry(async () => {
       this.rateLimiter.checkLimit();
       try {
-        const response = await this.soroban.getEvents({
-          startLedger: 1,
-          filters: [
-            {
-              type: "contract",
-              contractIds: [tokenAddress],
-              topics: [["burn"]],
-            },
-          ],
-        });
+        const response = await this.withEndpoint("soroban", (server) =>
+          (server as StellarSdk.rpc.Server).getEvents({
+            startLedger: 1,
+            filters: [
+              {
+                type: "contract",
+                contractIds: [tokenAddress],
+                topics: [["burn"]],
+              },
+            ],
+          })
+        );
 
         return response.events.map((event) =>
           this.parseBurnEvent(event, tokenAddress)
@@ -264,7 +464,9 @@ export class StellarService implements OnModuleInit {
 
   /**
    * Gets the factory contract state.
+   * Results are cached for the default TTL to reduce RPC load.
    */
+  @CacheStellarRead('factoryState')
   async getFactoryState(): Promise<FactoryState> {
     if (!this.config.factoryContractId) {
       throw new StellarContractException(
@@ -318,6 +520,57 @@ export class StellarService implements OnModuleInit {
   }
 
   /**
+   * Quotes the fee that would be charged for creating a token with the given
+   * options, by invoking the factory contract's read-only `quote_creation_fee`
+   * view function.
+   *
+   * This mirrors the on-chain charge logic exactly: the contract computes the
+   * fee from the same options that `create_token` receives, so clients can
+   * display an accurate quote without reproducing the fee logic off-chain.
+   *
+   * @param options - Token creation options (name, symbol, decimals, initial supply)
+   * @returns The quoted fee breakdown for the creation
+   */
+  async quoteTokenCreationFee(
+    options: TokenCreationFeeQuoteOptions
+  ): Promise<TokenCreationFeeQuote> {
+    if (!this.config.factoryContractId) {
+      throw new StellarContractException(
+        "Factory contract ID is not configured"
+      );
+    }
+
+    if (!options || typeof options !== "object") {
+      throw new StellarContractException(
+        "Token creation fee quote requires options"
+      );
+    }
+
+    this.logger.log(
+      `Quoting token creation fee via ${this.config.factoryContractId}`
+    );
+
+    return this.withRetry(async () => {
+      this.rateLimiter.checkLimit();
+      try {
+        const raw = await this.callContract<RawTokenCreationFeeQuote>(
+          this.config.factoryContractId,
+          "quote_creation_fee",
+          [StellarSdk.nativeToScVal(options, { type: "object" })]
+        );
+
+        return this.mapTokenCreationFeeQuote(raw);
+      } catch (error) {
+        this.logger.error("Failed to quote token creation fee", error);
+        throw new StellarContractException(
+          "Failed to quote token creation fee",
+          error
+        );
+      }
+    }, "quoteTokenCreationFee");
+  }
+
+  /**
    * Parses a raw Soroban contract event into a structured format.
    */
   parseContractEvent(
@@ -344,7 +597,10 @@ export class StellarService implements OnModuleInit {
 
   /**
    * Retrieves full transaction details from Horizon.
+   * Results are cached for the default TTL — transactions are immutable once
+   * confirmed so this is safe for successful lookups.
    */
+  @CacheStellarRead('transaction')
   async getTransaction(txHash: string): Promise<TransactionDetails> {
     if (!txHash || typeof txHash !== "string") {
       throw new StellarNotFoundException("Transaction", txHash);
@@ -355,7 +611,12 @@ export class StellarService implements OnModuleInit {
     return this.withRetry(async () => {
       this.rateLimiter.checkLimit();
       try {
-        const tx = await this.horizon.transactions().transaction(txHash).call();
+        const tx = await this.withEndpoint("horizon", (server) =>
+          (server as StellarSdk.Horizon.Server)
+            .transactions()
+            .transaction(txHash)
+            .call()
+        );
 
         return {
           hash: tx.hash,
@@ -370,8 +631,8 @@ export class StellarService implements OnModuleInit {
           resultXdr: tx.result_xdr,
           resultMetaXdr: tx.result_meta_xdr,
         };
-      } catch (error: any) {
-        if (error?.response?.status === 404) {
+      } catch (error: unknown) {
+        if (hasResponseStatus(error) && error.response.status === 404) {
           throw new StellarNotFoundException("Transaction", txHash);
         }
         this.logger.error(`Failed to fetch transaction ${txHash}`, error);
@@ -400,7 +661,12 @@ export class StellarService implements OnModuleInit {
       this.rateLimiter.checkLimit();
 
       try {
-        const tx = await this.horizon.transactions().transaction(txHash).call();
+        const tx = await this.withEndpoint("horizon", (server) =>
+          (server as StellarSdk.Horizon.Server)
+            .transactions()
+            .transaction(txHash)
+            .call()
+        );
         const status: TransactionStatus = tx.successful ? "success" : "failed";
 
         this.logger.log(
@@ -425,8 +691,8 @@ export class StellarService implements OnModuleInit {
           createdAt: tx.created_at,
           attempts,
         };
-      } catch (error: any) {
-        if (error?.response?.status === 404) {
+      } catch (error: unknown) {
+        if (hasResponseStatus(error) && error.response.status === 404) {
           this.logger.debug(
             `Transaction ${txHash} not found yet (attempt ${attempts}/${maxAttempts})`
           );
@@ -439,7 +705,7 @@ export class StellarService implements OnModuleInit {
 
         this.logger.warn(
           `Error polling transaction ${txHash}:`,
-          error?.message
+          hasMessage(error) ? error.message : String(error)
         );
         if (attempts < maxAttempts) {
           await sleep(pollIntervalMs);
@@ -465,30 +731,37 @@ export class StellarService implements OnModuleInit {
     method: string,
     args: StellarSdk.xdr.ScVal[]
   ): Promise<T> {
-    const account = await this.soroban
-      .getAccount(StellarSdk.Keypair.random().publicKey())
-      .catch(() => {
-        // Use a dummy account for read-only simulations
-        return {
-          accountId: () => StellarSdk.Keypair.random().publicKey(),
-          sequenceNumber: () => "0",
-          incrementSequenceNumber: () => {},
-        } as any;
-      });
+    const account = await this.withEndpoint("soroban", (server) =>
+      (server as StellarSdk.rpc.Server)
+        .getAccount(StellarSdk.Keypair.random().publicKey())
+        .catch((): SimulationAccount => {
+          // Use a dummy account for read-only simulations
+          return {
+            accountId: () => StellarSdk.Keypair.random().publicKey(),
+            sequenceNumber: () => "0",
+            incrementSequenceNumber: () => {},
+          };
+        })
+    );
 
     const contract = new StellarSdk.Contract(contractId);
-    const tx = new StellarSdk.TransactionBuilder(account as any, {
-      fee: StellarSdk.BASE_FEE,
-      networkPassphrase:
-        this.config.network === "mainnet"
-          ? StellarSdk.Networks.PUBLIC
-          : StellarSdk.Networks.TESTNET,
-    })
+    const tx = new StellarSdk.TransactionBuilder(
+      account as unknown as StellarSdk.Account,
+      {
+        fee: StellarSdk.BASE_FEE,
+        networkPassphrase:
+          this.config.network === "mainnet"
+            ? StellarSdk.Networks.PUBLIC
+            : StellarSdk.Networks.TESTNET,
+      }
+    )
       .addOperation(contract.call(method, ...args))
       .setTimeout(Math.floor(this.config.requestTimeout / 1000))
       .build();
 
-    const simulation = await this.soroban.simulateTransaction(tx);
+    const simulation = await this.withEndpoint("soroban", (server) =>
+      (server as StellarSdk.rpc.Server).simulateTransaction(tx)
+    );
 
     if (StellarSdk.rpc.Api.isSimulationError(simulation)) {
       throw new StellarContractException(
@@ -508,6 +781,13 @@ export class StellarService implements OnModuleInit {
     }
 
     return StellarSdk.scValToNative(result.retval) as T;
+  }
+
+  /**
+   * Tokens currently available in the shared retry budget (for health/debug).
+   */
+  getRetryBudgetAvailable(): number {
+    return this.retryBudget.available();
   }
 
   /**
@@ -539,18 +819,20 @@ export class StellarService implements OnModuleInit {
               `${operationName} succeeded on attempt ${attempt}/${config.maxAttempts}`
             );
           }
-          
+
+          this.retryBudget.recordSuccess();
           return result;
         } catch (error) {
           lastError = error;
 
-          // Check if error is retryable
-          const retryable = isRetryableError(error);
-          
+          // Differentiate transient failures from terminal ones
+          const { retryable, reason } = classifyRpcError(error);
+
           if (!retryable || attempt === config.maxAttempts) {
             if (!retryable) {
+              recordNonRetryable("stellar_service", operationName, reason);
               this.logger.error(
-                `${operationName} failed with terminal error (not retryable)`,
+                `${operationName} failed with terminal error (not retryable, reason=${reason})`,
                 error
               );
             } else {
@@ -561,6 +843,16 @@ export class StellarService implements OnModuleInit {
             }
             throw error;
           }
+
+          // Shared retry budget: fail fast rather than amplify load during outages
+          if (!this.retryBudget.tryAcquire(operationName)) {
+            this.logger.warn(
+              `${operationName} failed (attempt ${attempt}/${config.maxAttempts}, reason=${reason}); ` +
+              `retry budget exhausted — not retrying`
+            );
+            throw error;
+          }
+          recordRetry("stellar_service", operationName, reason);
 
           const delay = calculateBackoffDelay(attempt, config);
           this.logger.warn(
@@ -576,6 +868,52 @@ export class StellarService implements OnModuleInit {
       );
       throw lastError;
     });
+  }
+
+  /**
+   * Normalizes the raw `quote_creation_fee` result into a TokenCreationFeeQuote.
+   * The contract may return either a plain integer (total fee in stroops) or a
+   * struct with a breakdown; both shapes are supported.
+   */
+  private mapTokenCreationFeeQuote(
+    raw: RawTokenCreationFeeQuote | null | undefined
+  ): TokenCreationFeeQuote {
+    if (raw === null || raw === undefined) {
+      throw new StellarParseException(
+        "Empty result from quote_creation_fee"
+      );
+    }
+
+    if (typeof raw === "bigint" || typeof raw === "number" || typeof raw === "string") {
+      const total = String(raw);
+      return {
+        totalFee: total,
+        baseFee: total,
+        additionalFee: "0",
+        currency: "stroops",
+      };
+    }
+
+    if (typeof raw === "object") {
+      const totalFee = String(
+        raw.total_fee ?? raw.totalFee ?? raw.fee ?? raw.amount ?? "0"
+      );
+      const baseFee = String(raw.base_fee ?? raw.baseFee ?? totalFee);
+      const additionalFee = String(
+        raw.additional_fee ?? raw.additionalFee ?? "0"
+      );
+
+      return {
+        totalFee,
+        baseFee,
+        additionalFee,
+        currency: String(raw.currency ?? "stroops"),
+      };
+    }
+
+    throw new StellarParseException(
+      `Unexpected quote_creation_fee result shape: ${typeof raw}`
+    );
   }
 
   /**

@@ -106,6 +106,30 @@ export interface DeploymentStatusResponse {
   reason?: string; // Stellar error code/reason if failed
 }
 
+// Progressive confirmation step types
+export type ConfirmationStep = 'submitted' | 'pending' | 'confirming' | 'finalized';
+
+export interface ConfirmationStepResponse {
+  txHash: string;
+  step: ConfirmationStep;
+  confirmations?: number;
+  totalConfirmations: number;
+  ledger?: number;
+  reason?: string;
+}
+
+// Deployment progress stepper (build → sign → submit → confirm → index)
+export type DeployStepId = 'build' | 'sign' | 'submit' | 'confirm' | 'index';
+
+export interface DeployProgressEvent {
+  step: DeployStepId;
+  /** Set once the transaction has been submitted (from the `confirm` step on). */
+  txHash?: string;
+}
+
+/** Backend indexing state for a confirmed deployment. */
+export type DeployIndexStatus = 'idle' | 'pending' | 'indexed' | 'delayed';
+
 // Burn Types
 export interface BurnTokenParams {
     tokenAddress: string;
@@ -218,3 +242,4 @@ export interface VaultProjection {
 }
 
 export * from './governance';
+export * from './streams';

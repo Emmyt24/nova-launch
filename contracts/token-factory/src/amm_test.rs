@@ -1,226 +1,509 @@
-//! AMM integration tests (Issue #869)
-//!
-//! Covers:
-//! - Add and remove liquidity correctly updates pool reserves
-//! - Swap produces correct output using x*y=k formula
-//! - Slippage protection rejects swap when output < min_amount_out
-//! - Zero amount and invalid token pair inputs are rejected
+//! Unit tests for the AMM constant-product pool module (#559).
 
-#![cfg(test)]
+#[cfg(test)]
+mod amm_tests {
+    use crate::amm;
+    use crate::storage;
+    use crate::types::Error;
+    use soroban_sdk::{Address, Env};
 
-use crate::{TokenFactory, TokenFactoryClient};
-use soroban_sdk::{testutils::Address as _, Address, Env};
+    // ── Helpers ───────────────────────────────────────────────────────────────
 
-fn setup(env: &Env) -> (TokenFactoryClient, Address) {
-    let contract_id = env.register_contract(None, TokenFactory);
-    let client = TokenFactoryClient::new(env, &contract_id);
-    let admin = Address::generate(env);
-    let treasury = Address::generate(env);
-    client.initialize(&admin, &treasury, &1_000_000i128, &500_000i128);
-    (client, admin)
-}
+    fn make_token_info(env: &Env, creator: &Address, symbol: &str) -> crate::types::TokenInfo {
+        crate::types::TokenInfo {
+            address: Address::generate(env),
+            creator: creator.clone(),
+            name: soroban_sdk::String::from_str(env, symbol),
+            symbol: soroban_sdk::String::from_str(env, symbol),
+            decimals: 7,
+            total_supply: 1_000_000_0000000,
+            initial_supply: 1_000_000_0000000,
+            max_supply: None,
+            total_burned: 0,
+            burn_count: 0,
+            metadata_uri: None,
+            metadata_version: 0,
+            created_at: env.ledger().timestamp(),
+            is_paused: false,
+            clawback_enabled: false,
+            freeze_enabled: false,
+        }
+    }
 
-#[test]
-fn test_amm_add_liquidity_creates_pool() {
-    let env = Env::default();
-    env.mock_all_auths();
+    /// Returns `(env, admin, creator, provider)` with two tokens (indices 0 and
+    /// 1) registered and a pool already created.
+    fn setup_with_pool() -> (Env, Address, Address, Address) {
+        let env = Env::default();
+        env.mock_all_auths();
 
-    let (client, _admin) = setup(&env);
-    let lp = Address::generate(&env);
-    let token_a = Address::generate(&env);
-    let token_b = Address::generate(&env);
+        let admin = Address::generate(&env);
+        let creator = Address::generate(&env);
+        let provider = Address::generate(&env);
 
-    let lp_tokens = client.add_liquidity(&lp, &token_a, &token_b, &1000i128, &1000i128);
-    // LP tokens = isqrt(1000 * 1000) = 1000
-    assert_eq!(lp_tokens, 1000i128);
-}
+        storage::set_admin(&env, &admin);
+        storage::set_paused(&env, false);
 
-#[test]
-fn test_amm_add_liquidity_proportional() {
-    let env = Env::default();
-    env.mock_all_auths();
+        storage::set_token_info(&env, 0, &make_token_info(&env, &creator, "TOKА"));
+        storage::set_token_info(&env, 1, &make_token_info(&env, &creator, "TOKB"));
 
-    let (client, _admin) = setup(&env);
-    let lp = Address::generate(&env);
-    let token_a = Address::generate(&env);
-    let token_b = Address::generate(&env);
+        // Create pool (admin is authorised).
+        amm::create_pool(&env, admin.clone(), 0, 1).unwrap();
 
-    // First deposit
-    let lp1 = client.add_liquidity(&lp, &token_a, &token_b, &1000i128, &2000i128);
-    // Second deposit: same ratio
-    let lp2 = client.add_liquidity(&lp, &token_a, &token_b, &500i128, &1000i128);
+        (env, admin, creator, provider)
+    }
 
-    // lp1 = isqrt(1000*2000) = isqrt(2_000_000) = 1414
-    assert_eq!(lp1, 1414i128);
-    // lp2 = 500 * 1414 / 1000 = 707
-    assert_eq!(lp2, 707i128);
-}
+    // ── create_pool ───────────────────────────────────────────────────────────
 
-#[test]
-fn test_amm_remove_liquidity_returns_tokens() {
-    let env = Env::default();
-    env.mock_all_auths();
+    #[test]
+    fn test_create_pool_success() {
+        let env = Env::default();
+        env.mock_all_auths();
 
-    let (client, _admin) = setup(&env);
-    let lp = Address::generate(&env);
-    let token_a = Address::generate(&env);
-    let token_b = Address::generate(&env);
+        let admin = Address::generate(&env);
+        storage::set_admin(&env, &admin);
+        storage::set_paused(&env, false);
+        storage::set_token_info(&env, 0, &make_token_info(&env, &admin, "AA"));
+        storage::set_token_info(&env, 1, &make_token_info(&env, &admin, "BB"));
 
-    let lp_tokens = client.add_liquidity(&lp, &token_a, &token_b, &1000i128, &2000i128);
+        amm::create_pool(&env, admin.clone(), 0, 1).unwrap();
 
-    // Remove all liquidity
-    let (out_a, out_b) = client.remove_liquidity(&lp, &token_a, &token_b, &lp_tokens);
-    // out_a = lp_tokens * reserve_a / total_lp = 1414 * 1000 / 1414 = 1000
-    assert_eq!(out_a, 1000i128);
-    // out_b = 1414 * 2000 / 1414 = 2000
-    assert_eq!(out_b, 2000i128);
-}
+        let pool = amm::get_pool(&env, 0, 1).expect("pool should exist");
+        assert_eq!(pool.token_index_a, 0);
+        assert_eq!(pool.token_index_b, 1);
+        assert_eq!(pool.reserve_a, 0);
+        assert_eq!(pool.reserve_b, 0);
+        assert_eq!(pool.total_shares, 0);
+    }
 
-#[test]
-fn test_amm_swap_constant_product() {
-    let env = Env::default();
-    env.mock_all_auths();
+    #[test]
+    fn test_create_pool_canonical_key_order() {
+        // Passing (1, 0) should produce the same pool as (0, 1).
+        let env = Env::default();
+        env.mock_all_auths();
 
-    let (client, _admin) = setup(&env);
-    let lp = Address::generate(&env);
-    let swapper = Address::generate(&env);
-    let token_a = Address::generate(&env);
-    let token_b = Address::generate(&env);
+        let admin = Address::generate(&env);
+        storage::set_admin(&env, &admin);
+        storage::set_paused(&env, false);
+        storage::set_token_info(&env, 0, &make_token_info(&env, &admin, "AA"));
+        storage::set_token_info(&env, 1, &make_token_info(&env, &admin, "BB"));
 
-    // Pool: 1000 A, 1000 B
-    client.add_liquidity(&lp, &token_a, &token_b, &1000i128, &1000i128);
+        amm::create_pool(&env, admin.clone(), 1, 0).unwrap();
 
-    // Swap 100 A for B: out = 1000 * 100 / (1000 + 100) = 100000/1100 = 90
-    let out = client.swap(&swapper, &token_a, &token_b, &100i128, &1i128);
-    assert_eq!(out, 90i128);
-}
+        // Retrievable in both orders.
+        assert!(amm::get_pool(&env, 0, 1).is_some());
+        assert!(amm::get_pool(&env, 1, 0).is_some());
+    }
 
-#[test]
-fn test_amm_swap_reverse_direction() {
-    let env = Env::default();
-    env.mock_all_auths();
+    #[test]
+    fn test_create_pool_identical_tokens_err() {
+        let env = Env::default();
+        env.mock_all_auths();
 
-    let (client, _admin) = setup(&env);
-    let lp = Address::generate(&env);
-    let swapper = Address::generate(&env);
-    let token_a = Address::generate(&env);
-    let token_b = Address::generate(&env);
+        let admin = Address::generate(&env);
+        storage::set_admin(&env, &admin);
+        storage::set_paused(&env, false);
+        storage::set_token_info(&env, 0, &make_token_info(&env, &admin, "AA"));
 
-    // Pool stored as (token_a, token_b)
-    client.add_liquidity(&lp, &token_a, &token_b, &1000i128, &2000i128);
+        let err = amm::create_pool(&env, admin.clone(), 0, 0).unwrap_err();
+        assert_eq!(err, Error::IdenticalTokens);
+    }
 
-    // Swap B -> A: pool is stored as (token_a, token_b), so token_b is token_in
-    // reserve_in = 2000 (B), reserve_out = 1000 (A), amount_in = 200
-    // out = 1000 * 200 / (2000 + 200) = 200000/2200 = 90
-    let out = client.swap(&swapper, &token_b, &token_a, &200i128, &1i128);
-    assert_eq!(out, 90i128);
-}
+    #[test]
+    fn test_create_pool_already_exists_err() {
+        let (env, admin, _, _) = setup_with_pool();
 
-#[test]
-fn test_amm_slippage_protection() {
-    let env = Env::default();
-    env.mock_all_auths();
+        let err = amm::create_pool(&env, admin.clone(), 0, 1).unwrap_err();
+        assert_eq!(err, Error::PoolAlreadyExists);
+    }
 
-    let (client, _admin) = setup(&env);
-    let lp = Address::generate(&env);
-    let swapper = Address::generate(&env);
-    let token_a = Address::generate(&env);
-    let token_b = Address::generate(&env);
+    #[test]
+    fn test_create_pool_token_not_found_err() {
+        let env = Env::default();
+        env.mock_all_auths();
 
-    client.add_liquidity(&lp, &token_a, &token_b, &1000i128, &1000i128);
+        let admin = Address::generate(&env);
+        storage::set_admin(&env, &admin);
+        storage::set_paused(&env, false);
+        // Only register token 0.
+        storage::set_token_info(&env, 0, &make_token_info(&env, &admin, "AA"));
 
-    // Expected out = 90, but min_amount_out = 200 → should fail
-    let result = client.try_swap(&swapper, &token_a, &token_b, &100i128, &200i128);
-    assert!(result.is_err());
-}
+        let err = amm::create_pool(&env, admin.clone(), 0, 99).unwrap_err();
+        assert_eq!(err, Error::TokenNotFound);
+    }
 
-#[test]
-fn test_amm_get_price() {
-    let env = Env::default();
-    env.mock_all_auths();
+    #[test]
+    fn test_create_pool_unauthorized_err() {
+        let env = Env::default();
+        env.mock_all_auths();
 
-    let (client, _admin) = setup(&env);
-    let lp = Address::generate(&env);
-    let token_a = Address::generate(&env);
-    let token_b = Address::generate(&env);
+        let admin = Address::generate(&env);
+        let stranger = Address::generate(&env);
+        let creator = Address::generate(&env);
+        storage::set_admin(&env, &admin);
+        storage::set_paused(&env, false);
+        storage::set_token_info(&env, 0, &make_token_info(&env, &creator, "AA"));
+        storage::set_token_info(&env, 1, &make_token_info(&env, &creator, "BB"));
 
-    // Pool: 2000 A, 1000 B → price of A in B = 2000 * 1e9 / 1000 = 2_000_000_000
-    client.add_liquidity(&lp, &token_a, &token_b, &2000i128, &1000i128);
+        // `stranger` is neither admin nor either token's creator.
+        let err = amm::create_pool(&env, stranger, 0, 1).unwrap_err();
+        assert_eq!(err, Error::Unauthorized);
+    }
 
-    let price = client.get_price(&token_a, &token_b);
-    assert_eq!(price, 2_000_000_000i128);
-}
+    #[test]
+    fn test_create_pool_by_token_creator() {
+        let env = Env::default();
+        env.mock_all_auths();
 
-#[test]
-fn test_amm_zero_amount_rejected() {
-    let env = Env::default();
-    env.mock_all_auths();
+        let admin = Address::generate(&env);
+        let creator = Address::generate(&env);
+        storage::set_admin(&env, &admin);
+        storage::set_paused(&env, false);
+        storage::set_token_info(&env, 0, &make_token_info(&env, &creator, "AA"));
+        storage::set_token_info(&env, 1, &make_token_info(&env, &creator, "BB"));
 
-    let (client, _admin) = setup(&env);
-    let lp = Address::generate(&env);
-    let token_a = Address::generate(&env);
-    let token_b = Address::generate(&env);
+        // Token creator should be allowed.
+        amm::create_pool(&env, creator.clone(), 0, 1).unwrap();
+        assert!(amm::get_pool(&env, 0, 1).is_some());
+    }
 
-    let result = client.try_add_liquidity(&lp, &token_a, &token_b, &0i128, &1000i128);
-    assert!(result.is_err());
+    // ── add_liquidity ─────────────────────────────────────────────────────────
 
-    let result = client.try_add_liquidity(&lp, &token_a, &token_b, &1000i128, &0i128);
-    assert!(result.is_err());
-}
+    #[test]
+    fn test_add_liquidity_first_deposit() {
+        let (env, _admin, _creator, provider) = setup_with_pool();
 
-#[test]
-fn test_amm_same_token_pair_rejected() {
-    let env = Env::default();
-    env.mock_all_auths();
+        let amount_a = 1000_i128;
+        let amount_b = 4000_i128;
+        storage::set_balance(&env, 0, &provider, amount_a);
+        storage::set_balance(&env, 1, &provider, amount_b);
 
-    let (client, _admin) = setup(&env);
-    let lp = Address::generate(&env);
-    let token_a = Address::generate(&env);
+        let result = amm::add_liquidity(&env, provider.clone(), 0, 1, amount_a, amount_b).unwrap();
 
-    let result = client.try_add_liquidity(&lp, &token_a, &token_a, &1000i128, &1000i128);
-    assert!(result.is_err());
-}
+        // LP shares = floor(sqrt(1000 * 4000)) = floor(sqrt(4_000_000)) = 2000
+        assert_eq!(result.shares_minted, 2000);
+        assert_eq!(result.amount_a, amount_a);
+        assert_eq!(result.amount_b, amount_b);
 
-#[test]
-fn test_amm_swap_zero_amount_rejected() {
-    let env = Env::default();
-    env.mock_all_auths();
+        // Provider balances fully consumed.
+        assert_eq!(storage::get_balance(&env, 0, &provider), 0);
+        assert_eq!(storage::get_balance(&env, 1, &provider), 0);
 
-    let (client, _admin) = setup(&env);
-    let lp = Address::generate(&env);
-    let swapper = Address::generate(&env);
-    let token_a = Address::generate(&env);
-    let token_b = Address::generate(&env);
+        // Pool state updated.
+        let pool = amm::get_pool(&env, 0, 1).unwrap();
+        assert_eq!(pool.reserve_a, amount_a);
+        assert_eq!(pool.reserve_b, amount_b);
+        assert_eq!(pool.total_shares, 2000);
 
-    client.add_liquidity(&lp, &token_a, &token_b, &1000i128, &1000i128);
+        // Provider's LP shares recorded.
+        assert_eq!(amm::get_shares(&env, 0, 1, &provider), 2000);
+    }
 
-    let result = client.try_swap(&swapper, &token_a, &token_b, &0i128, &0i128);
-    assert!(result.is_err());
-}
+    #[test]
+    fn test_add_liquidity_subsequent_deposit_proportional() {
+        let (env, _admin, _creator, provider) = setup_with_pool();
 
-#[test]
-fn test_amm_remove_liquidity_no_pool_fails() {
-    let env = Env::default();
-    env.mock_all_auths();
+        // Seed the pool.
+        storage::set_balance(&env, 0, &provider, 2000);
+        storage::set_balance(&env, 1, &provider, 2000);
+        amm::add_liquidity(&env, provider.clone(), 0, 1, 1000, 1000).unwrap();
 
-    let (client, _admin) = setup(&env);
-    let lp = Address::generate(&env);
-    let token_a = Address::generate(&env);
-    let token_b = Address::generate(&env);
+        // Second provider deposits in ratio 1:1.
+        let p2 = Address::generate(&env);
+        storage::set_balance(&env, 0, &p2, 500);
+        storage::set_balance(&env, 1, &p2, 500);
 
-    let result = client.try_remove_liquidity(&lp, &token_a, &token_b, &100i128);
-    assert!(result.is_err());
-}
+        let result = amm::add_liquidity(&env, p2.clone(), 0, 1, 500, 500).unwrap();
 
-#[test]
-fn test_amm_get_price_no_pool_fails() {
-    let env = Env::default();
-    env.mock_all_auths();
+        // Both providers together.
+        let pool = amm::get_pool(&env, 0, 1).unwrap();
+        assert_eq!(pool.reserve_a, 1500);
+        assert_eq!(pool.reserve_b, 1500);
+        assert!(result.shares_minted > 0);
+        assert_eq!(pool.total_shares, amm::get_shares(&env, 0, 1, &provider) + result.shares_minted);
+    }
 
-    let (client, _admin) = setup(&env);
-    let token_a = Address::generate(&env);
-    let token_b = Address::generate(&env);
+    #[test]
+    fn test_add_liquidity_zero_amounts_err() {
+        let (env, _admin, _creator, provider) = setup_with_pool();
 
-    let result = client.try_get_price(&token_a, &token_b);
-    assert!(result.is_err());
+        let err = amm::add_liquidity(&env, provider.clone(), 0, 1, 0, 100).unwrap_err();
+        assert_eq!(err, Error::ZeroLiquidity);
+
+        let err = amm::add_liquidity(&env, provider, 0, 1, 100, 0).unwrap_err();
+        assert_eq!(err, Error::ZeroLiquidity);
+    }
+
+    #[test]
+    fn test_add_liquidity_insufficient_balance_err() {
+        let (env, _admin, _creator, provider) = setup_with_pool();
+        // Give provider only token A.
+        storage::set_balance(&env, 0, &provider, 500);
+
+        let err = amm::add_liquidity(&env, provider, 0, 1, 500, 500).unwrap_err();
+        assert_eq!(err, Error::InsufficientBalance);
+    }
+
+    #[test]
+    fn test_add_liquidity_pool_not_found_err() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let provider = Address::generate(&env);
+
+        let err = amm::add_liquidity(&env, provider, 0, 1, 100, 100).unwrap_err();
+        assert_eq!(err, Error::PoolNotFound);
+    }
+
+    // ── remove_liquidity ──────────────────────────────────────────────────────
+
+    #[test]
+    fn test_remove_liquidity_full() {
+        let (env, _admin, _creator, provider) = setup_with_pool();
+
+        storage::set_balance(&env, 0, &provider, 1000);
+        storage::set_balance(&env, 1, &provider, 4000);
+        let add_result = amm::add_liquidity(&env, provider.clone(), 0, 1, 1000, 4000).unwrap();
+
+        let (out_a, out_b) =
+            amm::remove_liquidity(&env, provider.clone(), 0, 1, add_result.shares_minted).unwrap();
+
+        assert_eq!(out_a, 1000);
+        assert_eq!(out_b, 4000);
+
+        // Pool reserves drained.
+        let pool = amm::get_pool(&env, 0, 1).unwrap();
+        assert_eq!(pool.reserve_a, 0);
+        assert_eq!(pool.reserve_b, 0);
+        assert_eq!(pool.total_shares, 0);
+
+        // Provider has tokens back.
+        assert_eq!(storage::get_balance(&env, 0, &provider), 1000);
+        assert_eq!(storage::get_balance(&env, 1, &provider), 4000);
+    }
+
+    #[test]
+    fn test_remove_liquidity_partial() {
+        let (env, _admin, _creator, provider) = setup_with_pool();
+
+        storage::set_balance(&env, 0, &provider, 1000);
+        storage::set_balance(&env, 1, &provider, 1000);
+        let add_result = amm::add_liquidity(&env, provider.clone(), 0, 1, 1000, 1000).unwrap();
+        let total_shares = add_result.shares_minted;
+
+        let (out_a, out_b) =
+            amm::remove_liquidity(&env, provider.clone(), 0, 1, total_shares / 2).unwrap();
+
+        assert_eq!(out_a, 500);
+        assert_eq!(out_b, 500);
+
+        let remaining_shares = amm::get_shares(&env, 0, 1, &provider);
+        assert_eq!(remaining_shares, total_shares - total_shares / 2);
+    }
+
+    #[test]
+    fn test_remove_liquidity_zero_shares_err() {
+        let (env, _admin, _creator, provider) = setup_with_pool();
+
+        let err = amm::remove_liquidity(&env, provider, 0, 1, 0).unwrap_err();
+        assert_eq!(err, Error::ZeroShares);
+    }
+
+    #[test]
+    fn test_remove_liquidity_shares_exceed_balance_err() {
+        let (env, _admin, _creator, provider) = setup_with_pool();
+
+        storage::set_balance(&env, 0, &provider, 100);
+        storage::set_balance(&env, 1, &provider, 100);
+        amm::add_liquidity(&env, provider.clone(), 0, 1, 100, 100).unwrap();
+
+        let err = amm::remove_liquidity(&env, provider, 0, 1, 999_999).unwrap_err();
+        assert_eq!(err, Error::SharesExceedBalance);
+    }
+
+    // ── swap ──────────────────────────────────────────────────────────────────
+
+    #[test]
+    fn test_swap_a_for_b() {
+        let (env, _admin, _creator, provider) = setup_with_pool();
+
+        // Seed pool with 1000 A : 1000 B.
+        storage::set_balance(&env, 0, &provider, 1000);
+        storage::set_balance(&env, 1, &provider, 1000);
+        amm::add_liquidity(&env, provider.clone(), 0, 1, 1000, 1000).unwrap();
+
+        let swapper = Address::generate(&env);
+        storage::set_balance(&env, 0, &swapper, 100);
+
+        let amount_out = amm::swap(&env, swapper.clone(), 0, 1, 100, 1).unwrap();
+
+        // With 1000:1000 pool, 100 A in → ~90 B out after 0.3 % fee.
+        // Exact: floor((100*997*1000) / (1000*1000 + 100*997)) = floor(99700000/1099700) ≈ 90
+        assert!(amount_out > 0);
+        assert!(amount_out < 100); // Must be less than input due to the fee.
+
+        // Swapper receives B tokens.
+        assert_eq!(storage::get_balance(&env, 1, &swapper), amount_out);
+        // Swapper's A balance is zero (fully spent).
+        assert_eq!(storage::get_balance(&env, 0, &swapper), 0);
+    }
+
+    #[test]
+    fn test_swap_b_for_a() {
+        let (env, _admin, _creator, provider) = setup_with_pool();
+
+        storage::set_balance(&env, 0, &provider, 1000);
+        storage::set_balance(&env, 1, &provider, 1000);
+        amm::add_liquidity(&env, provider.clone(), 0, 1, 1000, 1000).unwrap();
+
+        let swapper = Address::generate(&env);
+        storage::set_balance(&env, 1, &swapper, 100);
+
+        let amount_out = amm::swap(&env, swapper.clone(), 1, 0, 100, 1).unwrap();
+
+        assert!(amount_out > 0);
+        assert_eq!(storage::get_balance(&env, 0, &swapper), amount_out);
+        assert_eq!(storage::get_balance(&env, 1, &swapper), 0);
+    }
+
+    #[test]
+    fn test_swap_zero_amount_in_err() {
+        let (env, _admin, _creator, _provider) = setup_with_pool();
+        let swapper = Address::generate(&env);
+
+        let err = amm::swap(&env, swapper, 0, 1, 0, 0).unwrap_err();
+        assert_eq!(err, Error::ZeroAmountIn);
+    }
+
+    #[test]
+    fn test_swap_identical_tokens_err() {
+        let (env, _admin, _creator, _provider) = setup_with_pool();
+        let swapper = Address::generate(&env);
+        storage::set_balance(&env, 0, &swapper, 100);
+
+        let err = amm::swap(&env, swapper, 0, 0, 100, 1).unwrap_err();
+        assert_eq!(err, Error::IdenticalTokens);
+    }
+
+    #[test]
+    fn test_swap_no_liquidity_err() {
+        let (env, _admin, _creator, _provider) = setup_with_pool();
+        // Pool exists but has zero reserves.
+        let swapper = Address::generate(&env);
+        storage::set_balance(&env, 0, &swapper, 100);
+
+        let err = amm::swap(&env, swapper, 0, 1, 100, 1).unwrap_err();
+        assert_eq!(err, Error::InsufficientReserves);
+    }
+
+    #[test]
+    fn test_swap_slippage_guard_err() {
+        let (env, _admin, _creator, provider) = setup_with_pool();
+
+        storage::set_balance(&env, 0, &provider, 1000);
+        storage::set_balance(&env, 1, &provider, 1000);
+        amm::add_liquidity(&env, provider.clone(), 0, 1, 1000, 1000).unwrap();
+
+        let swapper = Address::generate(&env);
+        storage::set_balance(&env, 0, &swapper, 100);
+
+        // Demand more than the pool can give.
+        let err = amm::swap(&env, swapper, 0, 1, 100, 999).unwrap_err();
+        assert_eq!(err, Error::ZeroAmountOut);
+    }
+
+    #[test]
+    fn test_swap_insufficient_balance_err() {
+        let (env, _admin, _creator, provider) = setup_with_pool();
+
+        storage::set_balance(&env, 0, &provider, 1000);
+        storage::set_balance(&env, 1, &provider, 1000);
+        amm::add_liquidity(&env, provider.clone(), 0, 1, 1000, 1000).unwrap();
+
+        let swapper = Address::generate(&env);
+        // Swapper has no A tokens.
+
+        let err = amm::swap(&env, swapper, 0, 1, 100, 1).unwrap_err();
+        assert_eq!(err, Error::InsufficientBalance);
+    }
+
+    // ── quote_swap ────────────────────────────────────────────────────────────
+
+    #[test]
+    fn test_quote_swap_matches_actual_swap() {
+        let (env, _admin, _creator, provider) = setup_with_pool();
+
+        storage::set_balance(&env, 0, &provider, 1000);
+        storage::set_balance(&env, 1, &provider, 1000);
+        amm::add_liquidity(&env, provider.clone(), 0, 1, 1000, 1000).unwrap();
+
+        let quote = amm::quote_swap(&env, 0, 1, 100).unwrap();
+
+        let swapper = Address::generate(&env);
+        storage::set_balance(&env, 0, &swapper, 100);
+        let actual = amm::swap(&env, swapper, 0, 1, 100, 1).unwrap();
+
+        assert_eq!(quote.amount_out, actual);
+    }
+
+    #[test]
+    fn test_quote_swap_does_not_mutate_state() {
+        let (env, _admin, _creator, provider) = setup_with_pool();
+
+        storage::set_balance(&env, 0, &provider, 1000);
+        storage::set_balance(&env, 1, &provider, 1000);
+        amm::add_liquidity(&env, provider.clone(), 0, 1, 1000, 1000).unwrap();
+
+        let before = amm::get_pool(&env, 0, 1).unwrap();
+        amm::quote_swap(&env, 0, 1, 100).unwrap();
+        let after = amm::get_pool(&env, 0, 1).unwrap();
+
+        assert_eq!(before.reserve_a, after.reserve_a);
+        assert_eq!(before.reserve_b, after.reserve_b);
+    }
+
+    #[test]
+    fn test_quote_swap_zero_in_err() {
+        let (env, _admin, _creator, _provider) = setup_with_pool();
+        let err = amm::quote_swap(&env, 0, 1, 0).unwrap_err();
+        assert_eq!(err, Error::ZeroAmountIn);
+    }
+
+    // ── get_pool / get_shares ─────────────────────────────────────────────────
+
+    #[test]
+    fn test_get_pool_nonexistent_returns_none() {
+        let env = Env::default();
+        assert!(amm::get_pool(&env, 5, 6).is_none());
+    }
+
+    #[test]
+    fn test_get_shares_default_zero() {
+        let env = Env::default();
+        let user = Address::generate(&env);
+        assert_eq!(amm::get_shares(&env, 0, 1, &user), 0);
+    }
+
+    // ── constant-product invariant ────────────────────────────────────────────
+
+    #[test]
+    fn test_constant_product_invariant_holds_after_swap() {
+        let (env, _admin, _creator, provider) = setup_with_pool();
+
+        storage::set_balance(&env, 0, &provider, 10_000);
+        storage::set_balance(&env, 1, &provider, 10_000);
+        amm::add_liquidity(&env, provider.clone(), 0, 1, 10_000, 10_000).unwrap();
+
+        let pool_before = amm::get_pool(&env, 0, 1).unwrap();
+        let k_before = pool_before.reserve_a * pool_before.reserve_b;
+
+        let swapper = Address::generate(&env);
+        storage::set_balance(&env, 0, &swapper, 500);
+        amm::swap(&env, swapper, 0, 1, 500, 1).unwrap();
+
+        let pool_after = amm::get_pool(&env, 0, 1).unwrap();
+        let k_after = pool_after.reserve_a * pool_after.reserve_b;
+
+        // k must be at least as large (it grows slightly because the fee is
+        // kept inside the reserves).
+        assert!(k_after >= k_before);
+    }
 }

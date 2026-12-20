@@ -28,8 +28,30 @@
  */
 
 import { getTransactionId, TXN_ID_HEADER } from '../utils/transactionId';
+// Lazy import to avoid circular dependency (authSyncService → apiClient → authSyncService)
+import type { AuthSyncService } from './authSync.service';
 
 const CORRELATION_ID_HEADER = 'X-Correlation-Id' as const;
+const NETWORK_HEADER = 'X-Network' as const;
+
+type ApiNetwork = 'testnet' | 'mainnet';
+
+let currentNetwork: ApiNetwork = 'testnet';
+
+/**
+ * Set the network (testnet/mainnet) that should be attached to every
+ * outbound request via the X-Network header. Called by `useNetwork` whenever
+ * the user switches networks so the backend can route to the correct
+ * Horizon endpoint.
+ */
+export function setApiNetwork(network: ApiNetwork): void {
+  currentNetwork = network;
+}
+
+/** Get the network currently attached to outbound requests. */
+export function getApiNetwork(): ApiNetwork {
+  return currentNetwork;
+}
 
 /** Generate a UUID-v4-like correlation ID (no external deps). */
 function generateCorrelationId(): string {
@@ -63,6 +85,11 @@ export function buildRequestHeaders(extra?: HeadersInit): Headers {
     headers.set(CORRELATION_ID_HEADER, generateCorrelationId());
   }
 
+  // Network — selects which Horizon endpoint the backend should use
+  if (!headers.has(NETWORK_HEADER)) {
+    headers.set(NETWORK_HEADER, currentNetwork);
+  }
+
   return headers;
 }
 
@@ -82,10 +109,19 @@ function getBaseUrl(): string {
 /** Generic JSON fetch with propagation headers. */
 async function apiFetch<T = unknown>(
   path: string,
-  init: RequestInit = {}
+  init: RequestInit = {},
+  _retry = true
 ): Promise<T> {
   const url = path.startsWith('http') ? path : `${getBaseUrl()}${path}`;
   const headers = buildRequestHeaders(init.headers);
+
+  // Inject stored access token when available
+  const storedToken = (() => {
+    try { return localStorage.getItem('nova_access_token'); } catch { return null; }
+  })();
+  if (storedToken && !headers.has('Authorization')) {
+    headers.set('Authorization', `Bearer ${storedToken}`);
+  }
 
   // Ensure JSON content type for bodies
   if (init.body && !headers.has('Content-Type')) {
@@ -96,6 +132,17 @@ async function apiFetch<T = unknown>(
   }
 
   const response = await fetch(url, { ...init, headers });
+
+  // 401 interceptor — attempt silent re-auth then retry once (#1371)
+  if (response.status === 401 && _retry) {
+    const { authSyncService } = await import('./authSync.service');
+    const newToken = await authSyncService.handleUnauthorized();
+    if (newToken) {
+      return apiFetch<T>(path, init, false);
+    }
+    const text = await response.text().catch(() => '');
+    throw new ApiError(response.status, response.statusText, text);
+  }
 
   if (!response.ok) {
     const text = await response.text().catch(() => '');

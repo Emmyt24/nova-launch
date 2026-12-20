@@ -1,12 +1,20 @@
 import axios from "axios";
+import { randomUUID } from "crypto";
+import { hostname } from "os";
+import { Gauge, register } from "prom-client";
 import { validateEnv } from "../config/env";
+import { logger } from "../lib/logger";
+import { LeaderElection, LEADER_LOCK_TTL_MS, LEADER_RENEW_INTERVAL_MS } from "../lib/leaderElection";
+import { getRedis } from "../lib/redis";
 import { WebhookEventType } from "../types/webhook";
 import webhookDeliveryService from "./webhookDeliveryService";
 import { PrismaClient } from "@prisma/client";
 import { GovernanceEventParser } from "./governanceEventParser";
 import governanceEventMapper from "./governanceEventMapper";
 import { TokenEventParser, RawTokenEvent } from "./tokenEventParser";
-import { EventCursorStore } from "./eventCursorStore";
+import { FeeChangeEventParser } from "./feeChangeEventParser";
+import { AllowlistEventParser } from "./allowlistEventParser";
+import { EventCursorStore, parseLedgerFromCursor } from "./eventCursorStore";
 import { StreamEventParser } from "./streamEventParser";
 import { parseVaultCreatedEvent, parseVaultClaimedEvent, parseVaultCancelledEvent, parseVaultMetadataUpdatedEvent } from "./vaultEventParser";
 import { decodeEvent, kindForTopic } from "./eventVersioning/decoderRegistry";
@@ -15,7 +23,9 @@ import {
   sleep
 } from "../stellar-service-integration/rate-limiter";
 import { ListenerBackoffState, LISTENER_RECONNECT_CONFIG } from "./listenerBackoff";
-import { IntegrationMetrics } from "../monitoring/metrics/prometheus-config";
+import { IntegrationMetrics } from "../lib/metrics";
+import { listenerLagTracker, ListenerLagTracker } from "../lib/metrics/listenerLagMetrics";
+import { OutboundHttpClient } from "../lib/outboundHttpClient";
 import {
   PROJECTION_LAG_THRESHOLDS,
   determineThresholdStatus,
@@ -31,18 +41,129 @@ const FACTORY_CONTRACT_ID = _env.FACTORY_CONTRACT_ID;
 
 const POLL_INTERVAL_MS = 5000;
 
+/**
+ * Minimum interval between chain head lookups used for the ledger lag
+ * metrics. Configurable via LISTENER_HEAD_REFRESH_MS; defaults to 15s.
+ */
+const _rawHeadRefresh = parseInt(process.env.LISTENER_HEAD_REFRESH_MS ?? "15000", 10);
+export const HEAD_REFRESH_INTERVAL_MS: number =
+  Number.isFinite(_rawHeadRefresh) && _rawHeadRefresh >= 0 ? _rawHeadRefresh : 15000;
+
+/**
+ * Lag threshold (in ledgers) above which a reconnect logs a catch-up warning.
+ * Missed ledgers are always replayed from the durable cursor, never skipped.
+ * Configurable via MAX_CATCHUP_LEDGERS env var.
+ * Falls back to 1000 when the env var is absent or malformed.
+ */
+const _rawMaxCatchup = parseInt(process.env.MAX_CATCHUP_LEDGERS ?? "1000", 10);
+export const MAX_CATCHUP_LEDGERS: number = (Number.isFinite(_rawMaxCatchup) && _rawMaxCatchup > 0)
+  ? _rawMaxCatchup
+  : (() => {
+      logger.warn("MAX_CATCHUP_LEDGERS env var is malformed — falling back to default", {
+        rawValue: process.env.MAX_CATCHUP_LEDGERS,
+        fallback: 1000,
+      });
+      return 1000;
+    })();
+
+/** Horizon rejects page sizes above this value for event endpoints. */
+const HORIZON_MAX_PAGE_LIMIT = 200;
+const DEFAULT_LISTENER_BATCH_SIZE = 100;
+
+/**
+ * Number of events requested per Horizon page. Each poll fetches at most one
+ * page, so this bounds the work (DB writes and RPC calls) per iteration during
+ * normal polling and catch-up. Configurable via LISTENER_BATCH_SIZE; values
+ * above Horizon's maximum are clamped, and malformed or non-positive values
+ * fall back to the default of 100.
+ */
+const _rawBatchSize = parseInt(process.env.LISTENER_BATCH_SIZE ?? String(DEFAULT_LISTENER_BATCH_SIZE), 10);
+export const LISTENER_BATCH_SIZE: number = (() => {
+  if (!Number.isFinite(_rawBatchSize) || _rawBatchSize <= 0) {
+    logger.warn("LISTENER_BATCH_SIZE is malformed — falling back to default", {
+      rawValue: process.env.LISTENER_BATCH_SIZE,
+      fallback: DEFAULT_LISTENER_BATCH_SIZE,
+    });
+    return DEFAULT_LISTENER_BATCH_SIZE;
+  }
+  if (_rawBatchSize > HORIZON_MAX_PAGE_LIMIT) {
+    logger.warn("LISTENER_BATCH_SIZE exceeds Horizon page limit — clamping", {
+      rawValue: _rawBatchSize,
+      clampedTo: HORIZON_MAX_PAGE_LIMIT,
+    });
+    return HORIZON_MAX_PAGE_LIMIT;
+  }
+  return _rawBatchSize;
+})();
+
+/** Prometheus gauge: how many ledgers behind the live ledger the cursor is. */
+const cursorLagGauge = new Gauge({
+  name: "listener_cursor_lag",
+  help: "Number of ledgers the Stellar event listener cursor is behind the live ledger.",
+  registers: [register],
+});
+
 const LAG_WINDOW_SIZE_MS = 60000;
 const globalLagWindow = new LagWindow(LAG_WINDOW_SIZE_MS);
 const eventKindLagWindows = new Map<string, LagWindow>();
 
-export interface HorizonTransport {
-  getEvents(url: string, params: any): Promise<{ data: { _embedded?: { records: StellarEvent[] } } }>;
+/** Query parameters accepted by Horizon's contract events endpoint. */
+export interface HorizonEventsQueryParams {
+  limit: number;
+  order: "asc" | "desc";
+  cursor?: string;
 }
 
+export interface HorizonEventsResponse {
+  data: { _embedded?: { records: StellarEvent[] } };
+}
+
+export interface HorizonTransport {
+  getEvents(url: string, params: HorizonEventsQueryParams): Promise<HorizonEventsResponse>;
+  /** Fetch the latest ledger sequence from Horizon. May return null on error. */
+  getCurrentLedger?(url: string): Promise<number | null>;
+}
+
+// Per-call retry (3 attempts, jittered backoff, skips 4xx) and circuit
+// breaker protection for the real Horizon HTTP transport. This is a
+// separate, faster-reacting layer underneath `pollEvents()`'s own
+// poll-loop-level backoff — it fails fast within a single poll iteration
+// instead of always waiting for the outer loop to back off.
+const horizonClient = new OutboundHttpClient({ serviceName: "horizon" });
+
 export class DefaultHorizonTransport implements HorizonTransport {
-  async getEvents(url: string, params: any): Promise<any> {
-    return axios.get(url, { params, timeout: 30000 });
+  async getEvents(url: string, params: HorizonEventsQueryParams): Promise<HorizonEventsResponse> {
+    return horizonClient.execute(() => axios.get<HorizonEventsResponse["data"]>(url, { params, timeout: 30000 }));
   }
+
+  async getCurrentLedger(horizonUrl: string): Promise<number | null> {
+    try {
+      const res = await axios.get(horizonUrl, { timeout: 10000 });
+      return res.data?.core_latest_ledger ?? null;
+    } catch {
+      return null;
+    }
+  }
+}
+
+/**
+ * Decoded payload carried in a Soroban contract event's `value` field.
+ * Fields are optional because the shape depends on the event topic; every
+ * access below is narrowed with optional chaining and `??`/`||` fallbacks,
+ * matching the previous (untyped) runtime behaviour exactly.
+ */
+export interface StellarEventValue {
+  from?: string;
+  amount?: string | number | bigint;
+  burner?: string;
+  admin?: string;
+  creator?: string;
+  name?: string;
+  symbol?: string;
+  decimals?: number;
+  initial_supply?: string | number | bigint;
+  metadata_uri?: string;
+  updated_by?: string;
 }
 
 interface StellarEvent {
@@ -53,17 +174,41 @@ interface StellarEvent {
   id: string;
   paging_token: string;
   topic: string[];
-  value: any;
+  value: StellarEventValue;
   in_successful_contract_call: boolean;
   transaction_hash: string;
 }
 
+/**
+ * Payload shape handed to the webhook delivery service. The base fields are
+ * always present; per-event fields are populated depending on the event type.
+ */
+export interface WebhookEventData {
+  transactionHash: string;
+  ledger: number;
+  tokenAddress?: string;
+  from?: string;
+  amount?: string;
+  burner?: string;
+  admin?: string;
+  creator?: string;
+  name?: string;
+  symbol?: string;
+  decimals?: number;
+  initialSupply?: string;
+  metadataUri?: string;
+  updatedBy?: string;
+}
+
 export class StellarEventListener {
   private isRunning = false;
+  private leaderStartInFlight = false;
   private lastCursor: string | null = null;
   private prisma: PrismaClient;
   private governanceParser: GovernanceEventParser;
   private tokenEventParser: TokenEventParser;
+  private feeChangeEventParser: FeeChangeEventParser;
+  private allowlistEventParser: AllowlistEventParser;
   private cursorStore: EventCursorStore;
   private streamEventParser: StreamEventParser;
   private recentLagMetrics: ProjectionLagMetrics[] = [];
@@ -71,13 +216,42 @@ export class StellarEventListener {
   private alertDebounceMs = 5000;
   private transport: HorizonTransport;
 
+  /**
+   * Distributed leader election — only the elected leader may run the
+   * ingestion loop and advance the event cursor. Standby instances keep
+   * this heartbeat running (hot) but never call `pollEvents()` while idle.
+   */
+  private leaderElection: LeaderElection;
+  private electionStarted = false;
+  private fencingToken: number | null = null;
+  private lagTracker: ListenerLagTracker = listenerLagTracker;
+  private lastHeadRefreshAt = 0;
+
   constructor(transport?: HorizonTransport) {
     this.prisma = new PrismaClient();
     this.governanceParser = new GovernanceEventParser(this.prisma);
     this.tokenEventParser = new TokenEventParser(this.prisma);
+    this.feeChangeEventParser = new FeeChangeEventParser(this.prisma);
+    this.allowlistEventParser = new AllowlistEventParser(this.prisma);
     this.cursorStore = new EventCursorStore(this.prisma);
     this.streamEventParser = new StreamEventParser(this.prisma);
     this.transport = transport || new DefaultHorizonTransport();
+    this.leaderElection = new LeaderElection({
+      redis: getRedis(),
+      role: "stellar_event_listener",
+      instanceId: `${hostname()}:${process.pid}:${randomUUID()}`,
+      ttlMs: LEADER_LOCK_TTL_MS,
+      renewIntervalMs: LEADER_RENEW_INTERVAL_MS,
+      events: {
+        onBecameLeader: (token) => this.onBecameLeader(token),
+        onLostLeadership: (reason) => this.onLostLeadership(reason),
+      },
+    });
+  }
+
+  /** Test/tooling hook: allows injecting a LeaderElection instance without going through the constructor's Redis wiring. */
+  setLeaderElection(leaderElection: LeaderElection): void {
+    this.leaderElection = leaderElection;
   }
 
   setTransport(transport: HorizonTransport): void {
@@ -85,11 +259,14 @@ export class StellarEventListener {
   }
 
   /**
-   * Start listening for Stellar events
+   * Start contending for leadership. The ingestion loop only begins once
+   * this instance is actually elected leader (see `onBecameLeader`) — an
+   * instance that never wins the election stays hot (heartbeating) but
+   * idle, exactly like every other standby.
    */
   async start(): Promise<void> {
-    if (this.isRunning) {
-      console.warn("Event listener is already running");
+    if (this.electionStarted) {
+      logger.warn("Event listener election already started");
       return;
     }
 
@@ -108,23 +285,85 @@ export class StellarEventListener {
       );
     }
 
-    // Load durable cursor before starting — resumes from last processed event
-    this.lastCursor = await this.cursorStore.load();
-    console.log(`Resuming from cursor: ${this.lastCursor ?? "origin"}`);
+    this.electionStarted = true;
+    logger.info("Starting leader election heartbeat");
+    await this.leaderElection.start();
+  }
 
-    this.isRunning = true;
-    console.log("Starting Stellar event listener...");
+  /**
+   * Called by the LeaderElection heartbeat when this instance wins (or
+   * regains) leadership. Loads the durable cursor and starts ingestion.
+   */
+  private async onBecameLeader(fencingToken: number): Promise<void> {
+    this.fencingToken = fencingToken;
+
+    if (this.isRunning || this.leaderStartInFlight) {
+      // Already ingesting (e.g. a renewal that the script reported as a
+      // fresh acquisition due to a prior lease expiry/regrant), or another
+      // start-up is still awaiting the cursor load. Starting a second poll
+      // loop would process events concurrently and could rewind the cursor,
+      // breaking ledger ordering.
+      return;
+    }
+
+    this.leaderStartInFlight = true;
+    try {
+      // Load durable cursor before starting — resumes from last processed event
+      this.lastCursor = await this.cursorStore.load();
+      logger.info("Became leader, resuming from cursor", {
+        fencingToken,
+        cursor: this.lastCursor ?? "origin",
+      });
+
+      // If cursor is too far behind the live ledger, drop it and do a full catchup
+      await this.applyCatchupPolicyIfNeeded();
+
+      // Leadership was revoked while starting up — do not begin ingestion.
+      if (this.fencingToken === null) {
+        logger.warn("Lost leadership during startup — not starting ingestion");
+        return;
+      }
+
+      this.isRunning = true;
+    } finally {
+      this.leaderStartInFlight = false;
+    }
 
     // Start polling loop
     this.pollEvents();
   }
 
   /**
-   * Stop listening for events
+   * Called by the LeaderElection heartbeat when this instance loses (or
+   * never had) leadership. Halts ingestion — the instance remains hot,
+   * still heartbeating and ready to resume if it wins a future election.
    */
-  stop(): void {
+  private onLostLeadership(reason: string): void {
+    if (this.isRunning) {
+      logger.warn("Lost leadership — halting ingestion", { reason });
+    }
     this.isRunning = false;
-    console.log("Stopping Stellar event listener...");
+    this.fencingToken = null;
+  }
+
+  /**
+   * Stop listening for events and release leadership (if held).
+   */
+  async stop(): Promise<void> {
+    this.isRunning = false;
+    this.electionStarted = false;
+    // Persist the last processed cursor so a restart resumes exactly here.
+    if (this.lastCursor) {
+      try {
+        await this.cursorStore.save(this.lastCursor);
+      } catch (err) {
+        logger.error("Failed to persist cursor on stop", {
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+    }
+    await this.leaderElection.stop();
+    logger.info("Stopping Stellar event listener");
   }
 
   /**
@@ -138,31 +377,37 @@ export class StellarEventListener {
 
     while (this.isRunning) {
       try {
+        await this.refreshChainHeadIfDue();
         await this.fetchAndProcessEvents();
         backoff.recordSuccess();
         await this.delay(POLL_INTERVAL_MS);
       } catch (error) {
         const isTransient = isRetryableError(error);
 
-        console.warn(
-          `[StellarEventListener] poll error (transient=${isTransient}):`,
-          error instanceof Error ? error.message : String(error),
-        );
+        logger.warn("Poll error", {
+          transient: isTransient,
+          error: error instanceof Error ? error.message : String(error),
+        });
 
         if (isTransient) {
           const { delayMs, attempt } = backoff.recordFailure();
 
+          if (attempt > LISTENER_RECONNECT_CONFIG.maxRetries) {
+            logger.error("Max retries exhausted — surfacing terminal error", { attempt });
+            throw new Error(`Max retries exhausted after ${attempt} attempts`);
+          }
+
           if (attempt > 5) {
-            console.error(
-              `[StellarEventListener] ${attempt} consecutive failures — continuing with extended backoff`,
-            );
+            logger.error("Consecutive failures — continuing with extended backoff", { attempt });
           }
 
           IntegrationMetrics.recordEventProcessed('reconnect', 'error');
           await sleep(delayMs);
         } else {
           // Non-transient error: log and resume normal cadence without backoff
-          console.error("[StellarEventListener] non-retryable error (will continue):", error);
+          logger.error("Non-retryable error (will continue)", {
+            error: error instanceof Error ? error.message : String(error),
+          });
           backoff.recordSuccess();
           await this.delay(POLL_INTERVAL_MS);
         }
@@ -175,8 +420,8 @@ export class StellarEventListener {
    */
   private async fetchAndProcessEvents(): Promise<void> {
     const url = `${HORIZON_URL}/contracts/${FACTORY_CONTRACT_ID}/events`;
-    const params: any = {
-      limit: 100,
+    const params: HorizonEventsQueryParams = {
+      limit: LISTENER_BATCH_SIZE,
       order: "asc",
     };
 
@@ -192,29 +437,50 @@ export class StellarEventListener {
         return;
       }
 
-      console.log(`Processing ${events.length} new events`);
+      logger.info("Processing new events", { count: events.length });
 
       for (const event of events) {
+        // Every cursor write is gated on the fencing token still being
+        // current. If a new leader has since been elected (this instance
+        // was demoted but hasn't noticed — clock skew, slow GC, delayed
+        // partition detection), the token check fails and we must not
+        // advance the cursor with stale/duplicate progress.
+        if (this.fencingToken === null || !(await this.leaderElection.validateFencingToken(this.fencingToken))) {
+          logger.error("Fencing-token rejected — refusing stale cursor write, halting ingestion");
+          this.isRunning = false;
+          this.fencingToken = null;
+          return;
+        }
+
+        // Commit the cursor only after the event's projection writes have
+        // succeeded. processEvent rethrows on failure, so a failed write leaves
+        // the cursor on the previous event and the same event is retried on the
+        // next poll instead of being skipped. The in-memory cursor is advanced
+        // only after the durable save, so the two never diverge.
         await this.processEvent(event);
+        await this.cursorStore.save(event.paging_token);
         this.lastCursor = event.paging_token;
-        await this.cursorStore.save(this.lastCursor);
+        this.emitCursorLagMetric(event.ledger);
+        this.lagTracker.recordProcessedLedger(event.ledger);
       }
     } catch (error) {
       if (axios.isAxiosError(error)) {
         const status = error.response?.status;
         if (status === 429) {
-          console.warn("Rate limited by Horizon API (429)");
+          logger.warn("Rate limited by Horizon API", { status });
           throw error;
         } else if (status && status >= 500) {
-          console.warn(`Horizon API server error (${status})`);
+          logger.warn("Horizon API server error", { status });
           throw error;
         } else if (status && status >= 400 && status < 500) {
-          console.error(`Horizon API client error (${status}):`, error.message);
+          logger.error("Horizon API client error", { status, error: error.message });
           throw error;
         }
       }
-      
-      console.error("Error fetching events:", error);
+
+      logger.error("Error fetching events", {
+        error: error instanceof Error ? error.message : String(error),
+      });
       throw error;
     }
   }
@@ -233,7 +499,16 @@ export class StellarEventListener {
       const normalized = decodeEvent(event);
 
       if (normalized.kind === 'unknown') {
-        // Already logged by decodeEvent; nothing more to do.
+        // Unsupported topic/version: skip the event (no projection write, cursor
+        // still advances) but make it observable so operators can spot a
+        // contract upgrade that the decoder registry does not cover yet.
+        // Only the topic and ledger identifiers are logged — never the payload.
+        logger.warn("Unsupported event version routed to recovery path", {
+          topic: normalized.topic,
+          eventId: event.id,
+          ledger: event.ledger,
+        });
+        IntegrationMetrics.recordEventProcessed('unknown', 'unsupported');
         return;
       }
 
@@ -259,9 +534,17 @@ export class StellarEventListener {
         return;
       }
 
-      // ── Campaign ────────────────────────────────────────────────────────
-      if (kind.startsWith('campaign_')) {
-        await this.processBuybackEvent(event);
+      // ── Fee parameter changes (versioned: carries old + new values) ─────
+      if (kind === 'fee_updated' || kind === 'fee_change') {
+        await this.feeChangeEventParser.parseEvent(normalized);
+        IntegrationMetrics.recordIngestionLag(kind, event.ledger_close_time);
+        IntegrationMetrics.recordEventProcessed(kind, 'success');
+        return;
+      }
+
+      // ── Allowlist / whitelist mode ──────────────────────────────────────
+      if (kind.startsWith('allowlist_') || kind === 'whitelist_mode_updated') {
+        await this.allowlistEventParser.parseEvent(normalized);
         IntegrationMetrics.recordIngestionLag(kind, event.ledger_close_time);
         IntegrationMetrics.recordEventProcessed(kind, 'success');
         return;
@@ -278,16 +561,22 @@ export class StellarEventListener {
       if (webhookType) {
         const eventData = this.extractEventData(event, webhookType);
         if (eventData) {
-          await webhookDeliveryService.triggerEvent(webhookType, eventData, eventData.tokenAddress);
+          await webhookDeliveryService.triggerEvent(webhookType, eventData, eventData.tokenAddress ?? "");
         }
       }
 
       IntegrationMetrics.recordIngestionLag(kind, event.ledger_close_time);
       IntegrationMetrics.recordEventProcessed(kind, 'success');
     } catch (error) {
-      console.error("Error processing event:", error);
+      logger.error("Error processing event", {
+        error: error instanceof Error ? error.message : String(error),
+        eventId: event.id,
+        ledger: event.ledger,
+      });
       const kind = kindForTopic(event.topic?.[0] ?? '') ?? 'unknown';
       IntegrationMetrics.recordEventProcessed(kind, 'error');
+      // Rethrow so the caller does not commit this event's cursor.
+      throw error;
     }
   }
 
@@ -315,8 +604,8 @@ export class StellarEventListener {
   private extractEventData(
     event: StellarEvent,
     eventType: WebhookEventType | null
-  ): any {
-    const baseData = {
+  ): WebhookEventData {
+    const baseData: WebhookEventData = {
       transactionHash: event.transaction_hash,
       ledger: event.ledger,
     };
@@ -501,26 +790,6 @@ export class StellarEventListener {
   }
 
   /**
-   * Check if event is a campaign/buyback event (registry-backed)
-   */
-  private isBuybackEvent(event: StellarEvent): boolean {
-    const topic0 = event.topic[0];
-    return [
-      'camp_cr_v1', 'camp_cr',
-      'camp_ex_v1', 'camp_ex',
-      'camp_st_v1', 'camp_st',
-      'buyback_exec',
-    ].includes(topic0);
-  }
-
-  /**
-   * Process buyback event
-   */
-  private async processBuybackEvent(event: StellarEvent): Promise<void> {
-     // Placeholder for buyback processing logic
-  }
-
-  /**
    * Calculate projection lag for an event
    * 
    * Lag = time_now - ledger_close_time
@@ -579,19 +848,19 @@ export class StellarEventListener {
 
     // Log high lag events
     if (metrics.thresholdStatus === 'critical') {
-      console.error(
-        `[CRITICAL LAG] ${metrics.eventKind}: ` +
-        `${metrics.currentLag}ms ` +
-        `(window: avg=${Math.round(metrics.averageLagInWindow)}ms, ` +
-        `max=${Math.round(metrics.maxLagInWindow)}ms)`
-      );
+      logger.error("Critical projection lag", {
+        eventKind: metrics.eventKind,
+        currentLagMs: metrics.currentLag,
+        averageLagMs: Math.round(metrics.averageLagInWindow),
+        maxLagMs: Math.round(metrics.maxLagInWindow),
+      });
     } else if (metrics.thresholdStatus === 'warning') {
-      console.warn(
-        `[WARNING LAG] ${metrics.eventKind}: ` +
-        `${metrics.currentLag}ms ` +
-        `(window: avg=${Math.round(metrics.averageLagInWindow)}ms, ` +
-        `max=${Math.round(metrics.maxLagInWindow)}ms)`
-      );
+      logger.warn("Warning projection lag", {
+        eventKind: metrics.eventKind,
+        currentLagMs: metrics.currentLag,
+        averageLagMs: Math.round(metrics.averageLagInWindow),
+        maxLagMs: Math.round(metrics.maxLagInWindow),
+      });
     }
 
     // Generate alert if threshold exceeded (with debouncing to reduce noise)
@@ -607,7 +876,10 @@ export class StellarEventListener {
 
       if (now - lastAlertTime > this.alertDebounceMs) {
         this.lastAlertTime.set(alert.eventKind, now);
-        console.error(`[PROJECTION LAG ALERT] ${alert.message}`);
+        logger.error("Projection lag alert", {
+          eventKind: alert.eventKind,
+          message: alert.message,
+        });
         // Could emit to monitoring service here
       }
     }
@@ -670,6 +942,87 @@ export class StellarEventListener {
   }
 
   /**
+   * Measure how far the persisted cursor lags the live ledger on reconnect and
+   * report it to the cursor_lag Prometheus gauge. The cursor is never discarded:
+   * ledgers missed while disconnected are recovered by resuming from it.
+   * Lag above MAX_CATCHUP_LEDGERS is logged as a warning only.
+   */
+  private async applyCatchupPolicyIfNeeded(): Promise<void> {
+    if (!this.lastCursor) return;
+
+    const currentLedger = await this.transport.getCurrentLedger?.(HORIZON_URL);
+    if (currentLedger == null) return;
+
+    this.lagTracker.recordChainHead(currentLedger);
+    this.lastHeadRefreshAt = Date.now();
+    const cursorLedger = parseLedgerFromCursor(this.lastCursor);
+    if (cursorLedger !== null) this.lagTracker.recordProcessedLedger(cursorLedger);
+
+    const lag = await this.cursorStore.getCursorLag(currentLedger);
+    if (lag == null) return;
+
+    cursorLagGauge.set(lag);
+    logger.info("Cursor lag", { lag });
+
+    if (lag > MAX_CATCHUP_LEDGERS) {
+      // Keep the durable cursor: resetting it would silently skip every ledger
+      // between the cursor and the tip. Polling replays the gap in bounded
+      // LISTENER_BATCH_SIZE pages, so catch-up stays within DB/RPC capacity.
+      logger.warn("Cursor lag exceeds MAX_CATCHUP_LEDGERS — replaying missed ledgers from durable cursor in bounded pages", {
+        lag,
+        maxCatchupLedgers: MAX_CATCHUP_LEDGERS,
+        batchSize: LISTENER_BATCH_SIZE,
+      });
+    }
+  }
+
+  /**
+   * Refresh the chain head used by the ledger lag metrics, at most once per
+   * HEAD_REFRESH_INTERVAL_MS. Failures are counted but never interrupt polling.
+   */
+  private async refreshChainHeadIfDue(): Promise<void> {
+    if (!this.transport.getCurrentLedger) return;
+    const now = Date.now();
+    if (this.lastHeadRefreshAt && now - this.lastHeadRefreshAt < HEAD_REFRESH_INTERVAL_MS) return;
+    this.lastHeadRefreshAt = now;
+
+    try {
+      const head = await this.transport.getCurrentLedger(HORIZON_URL);
+      if (head == null) {
+        this.lagTracker.recordHeadFetchFailure();
+        return;
+      }
+      this.lagTracker.recordChainHead(head);
+    } catch {
+      this.lagTracker.recordHeadFetchFailure();
+    }
+  }
+
+  /**
+   * Current chain head vs processed ledger (for health checks / debugging).
+   */
+  getLedgerLag() {
+    return this.lagTracker.snapshot();
+  }
+
+  /**
+   * Emit the cursor_lag metric for the most recently processed event ledger.
+   */
+  private emitCursorLagMetric(eventLedger: number): void {
+    // We don't have real-time ledger here, so we record what we have:
+    // lag will be updated on next start/reconnect via applyCatchupPolicyIfNeeded.
+    // For per-event granularity, record relative to the event's own ledger.
+    // This is a best-effort metric; precise lag is computed on reconnect.
+    const cursor = this.lastCursor;
+    if (!cursor) return;
+    const ledger = parseLedgerFromCursor(cursor);
+    if (ledger !== null) {
+      // lag vs event ledger (0 when fully caught up)
+      cursorLagGauge.set(Math.max(0, eventLedger - ledger));
+    }
+  }
+
+  /**
    * Replay a recorded batch of Stellar events through the full ingestion pipeline.
    * Intended for integration tests and offline replay tooling — not for production polling.
    */
@@ -682,7 +1035,10 @@ export class StellarEventListener {
         processed++;
       } catch (err) {
         errors++;
-        console.error(`replayBatch: error on event ${event.id}:`, err);
+        logger.error("replayBatch: error on event", {
+          eventId: event.id,
+          error: err instanceof Error ? err.message : String(err),
+        });
       }
     }
     return { processed, errors };

@@ -61,6 +61,19 @@ npm-debug.log*
 !docs/MIGRATION_ROLLBACK_RUNBOOK.md
 !docs/EVENT_REPLAY_RECOVERY.md
 !docs/STELLAR_READ_CACHE.md
+!docs/WEBHOOK_SIGNATURE_VERIFICATION.md
+!docs/WEBHOOK_BULK_ACTIONS.md
+!docs/WEBHOOK_DELIVERY_LOG.md
+!docs/VAULT_BALANCE_CHART.md
+!docs/STREAM_PROGRESS_BAR.md
+!docs/MTLS_ROTATION_RUNBOOK.md
+!docs/runbooks/*.md
+!docs/CAMPAIGN_PROPERTY_TESTING.md
+!docs/RETRY_BACKOFF_GUIDE.md
+!docs/MOBILE_TOKEN_NAME_OVERFLOW.md
+!docs/EMPTY_STATES_CTA.md
+!docs/TOKEN_DEPLOY_CONFIRMATION_STEP.md
+!docs/ERROR_BOUNDARY_PER_ROUTE.md
 !ACCESSIBILITY_TESTING_GUIDE.md
 !IMPLEMENTATION_SUMMARY.md
 !TEST_ARTIFACTS_GUIDE.md
@@ -76,3 +89,17 @@ deployment-mainnet.json
 
 # Test artifacts (generated during test failures)
 test-artifacts/
+
+# Kiro / script temp files
+do-pr.ps1
+do-pr-log.txt
+git-diag.ps1
+git-diag.txt
+!frontend/docs/CONFIRM_DIALOG_FOCUS.md
+!backend/docs/OPENAPI_CONTRACT_TESTS.md
+!frontend/docs/DEPLOY_PROGRESS_STEPPER.md
+
+!docs/security/**
+
+# Generated backend env reference — must be committed (checked in CI, #2211)
+!backend/docs/ENVIRONMENT.md

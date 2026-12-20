@@ -5,10 +5,41 @@ import {
   HealthCheckResult,
   DetailedHealthCheckResult,
   HealthCheckOptions,
+  DEFAULT_DEPENDENCY_GRAPH,
+  ServiceDependencyGraph,
 } from "./health.types";
 import { validateEnv } from "../../config/env";
+import { getCircuitBreakerRegistrySnapshot } from "../circuitBreaker";
+import { dispatchAlert } from "../pagerduty";
+import { checkDatabaseHealth } from "../db";
+import { getRedis } from "../redis";
 
 const _env = validateEnv();
+
+const DEFAULT_CHECK_TIMEOUT_MS = 5000;
+
+/** Env var consulted for each dependency's own timeout budget. */
+const CHECK_TIMEOUT_ENV = {
+  database: "HEALTH_TIMEOUT_DATABASE_MS",
+  redis: "HEALTH_TIMEOUT_REDIS_MS",
+  stellar: "HEALTH_TIMEOUT_STELLAR_MS",
+  ipfs: "HEALTH_TIMEOUT_IPFS_MS",
+} as const;
+
+/**
+ * Resolve the timeout for one dependency. An explicit `options.timeout`
+ * wins; otherwise the per-dependency env var, then the 5s default.
+ */
+function resolveTimeout(
+  dep: keyof typeof CHECK_TIMEOUT_ENV,
+  override?: number
+): number {
+  if (override) return override;
+  const fromEnv = Number(process.env[CHECK_TIMEOUT_ENV[dep]]);
+  return Number.isFinite(fromEnv) && fromEnv > 0
+    ? fromEnv
+    : DEFAULT_CHECK_TIMEOUT_MS;
+}
 
 /**
  * Health check service for monitoring application and dependency status
@@ -74,8 +105,7 @@ export class HealthService {
       return cached;
     }
 
-    const timeout = options.timeout || 5000;
-    const services = await this.checkAllServices(timeout);
+    const services = await this.checkAllServices(options.timeout);
     const overallStatus = this.determineOverallStatus(services);
 
     const result: HealthCheckResult = {
@@ -104,11 +134,33 @@ export class HealthService {
     }
 
     const basicHealth = await this.checkHealth(options);
+    const services = { ...basicHealth.services };
+    const rootCauses = this.applyCascadingFailures(services, DEFAULT_DEPENDENCY_GRAPH);
+
+    // Alert PagerDuty once per root cause (#1373)
+    for (const svcName of rootCauses) {
+      try {
+        const message = (services as any)[svcName]?.error ?? "service down";
+        await dispatchAlert("dependency-health-critical", {
+          summary: `Nova Launch: ${svcName} is down (${message})`,
+          dedupKey: `health-service-${svcName}`,
+          source: "health.service",
+          customDetails: { service: svcName, message },
+        });
+      } catch {
+        // Non-fatal — alerting must not block the health response
+      }
+    }
+
     const metrics = await this.collectMetrics();
+    const circuitBreakers = getCircuitBreakerRegistrySnapshot();
 
     const result: DetailedHealthCheckResult = {
       ...basicHealth,
+      services,
       metrics,
+      circuitBreakers,
+      rootCauses,
     };
 
     this.cache.set<DetailedHealthCheckResult>(cacheKey, result);
@@ -116,18 +168,64 @@ export class HealthService {
   }
 
   /**
+   * Traverse the dependency graph and mark downstream services as cascaded.
+   * Returns the list of root-cause service names (failed on their own).
+   */
+  applyCascadingFailures(
+    services: Record<string, ServiceHealth>,
+    graph: ServiceDependencyGraph = DEFAULT_DEPENDENCY_GRAPH
+  ): string[] {
+    const rootCauses: string[] = [];
+
+    for (const [upstream, dependents] of Object.entries(graph)) {
+      const upstreamHealth = services[upstream];
+      if (!upstreamHealth || upstreamHealth.status === "up") continue;
+
+      // This upstream service is a root cause
+      rootCauses.push(upstream);
+
+      for (const dep of dependents) {
+        const depHealth = services[dep];
+        if (!depHealth) continue;
+        // Only mark as cascaded if it hasn't already failed on its own
+        if (depHealth.status !== "up" && !depHealth.cascaded) {
+          depHealth.cascaded = true;
+          depHealth.rootCause = upstream;
+        } else if (depHealth.status === "up") {
+          // Cascade the failure down — this dependency is impacted even if
+          // its own check succeeded (the check may not reflect the runtime impact yet)
+          depHealth.status = "degraded";
+          depHealth.cascaded = true;
+          depHealth.rootCause = upstream;
+          depHealth.message = `Cascaded failure from ${upstream}`;
+        }
+      }
+    }
+
+    // Any failing service not already marked cascaded is a root cause
+    for (const [name, svc] of Object.entries(services)) {
+      if (svc.status !== "up" && !svc.cascaded && !rootCauses.includes(name)) {
+        rootCauses.push(name);
+      }
+    }
+
+    return [...new Set(rootCauses)];
+  }
+
+  /**
    * Check all service dependencies
    */
   private async checkAllServices(
-    timeout: number
+    override?: number
   ): Promise<HealthCheckResult["services"]> {
-    const [database, stellarHorizon, stellarSoroban, ipfs, cache] =
+    const [database, stellarHorizon, stellarSoroban, ipfs, cache, redis] =
       await Promise.all([
-        this.checkDatabase(timeout),
-        this.checkStellarHorizon(timeout),
-        this.checkStellarSoroban(timeout),
-        this.checkIpfs(timeout),
-        this.checkCache(timeout),
+        this.checkDatabase(resolveTimeout("database", override)),
+        this.checkStellarHorizon(resolveTimeout("stellar", override)),
+        this.checkStellarSoroban(resolveTimeout("stellar", override)),
+        this.checkIpfs(resolveTimeout("ipfs", override)),
+        this.checkCache(resolveTimeout("redis", override)),
+        this.checkRedis(resolveTimeout("redis", override)),
       ]);
 
     return {
@@ -136,19 +234,29 @@ export class HealthService {
       stellarSoroban,
       ipfs,
       cache,
+      redis,
     };
   }
 
   /**
-   * Check database connectivity
+   * Check database connectivity.
+   *
+   * Delegates to the single canonical Prisma `SELECT 1` probe in
+   * `lib/db.ts` (`checkDatabaseHealth`) so the timeout/race logic and error
+   * formatting live in exactly one place (#2062).
    */
   private async checkDatabase(timeout: number): Promise<ServiceHealth> {
     const start = Date.now();
     try {
-      await Promise.race([
-        prisma.$queryRaw`SELECT 1`,
-        this.timeoutPromise(timeout, "Database check timeout"),
-      ]);
+      const result = await checkDatabaseHealth({ timeout });
+
+      if (!result.healthy) {
+        return {
+          status: "down",
+          responseTime: Date.now() - start,
+          error: result.error ?? "Database check failed",
+        };
+      }
 
       return {
         status: "up",
@@ -310,6 +418,32 @@ export class HealthService {
   }
 
   /**
+   * Check Redis connectivity with a PING.
+   *
+   * Redis backs rate limiting and caches, both of which fall back when it is
+   * unavailable, so an outage is reported as "degraded", not "down".
+   */
+  private async checkRedis(timeout: number): Promise<ServiceHealth> {
+    const start = Date.now();
+    try {
+      const redis = getRedis();
+      if (redis.status === "wait") await redis.connect();
+      const pong = await Promise.race([
+        redis.ping(),
+        this.timeoutPromise(timeout, "Redis check timeout"),
+      ]);
+      if (pong !== "PONG") throw new Error(`Unexpected PING reply: ${pong}`);
+      return { status: "up", responseTime: Date.now() - start };
+    } catch (error) {
+      return {
+        status: "degraded",
+        responseTime: Date.now() - start,
+        error: error instanceof Error ? error.message : "Unknown error",
+      };
+    }
+  }
+
+  /**
    * Collect system and application metrics
    */
   private async collectMetrics(): Promise<
@@ -324,7 +458,9 @@ export class HealthService {
     try {
       // Prisma doesn't expose pool stats directly, but we can check connection
       const result = await prisma.$queryRaw<Array<{ count: bigint }>>`
-        SELECT COUNT(*) as count FROM sqlite_master WHERE type='table'
+        SELECT COUNT(*)::bigint AS count
+        FROM pg_stat_activity
+        WHERE datname = current_database()
       `;
       dbPoolStats = {
         poolSize: 1,

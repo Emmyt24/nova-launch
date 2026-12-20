@@ -18,12 +18,14 @@ jobs:
   gas-threshold-regression:
     name: Gas Threshold Regression Guard
     runs-on: ubuntu-latest
+    # Bound runner usage: fail fast instead of holding the runner for the 6-hour default.
+    timeout-minutes: 15
 
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
 
       - name: Setup Node
-        uses: actions/setup-node@v6
+        uses: actions/setup-node@v7
         with:
           node-version: '20'
 

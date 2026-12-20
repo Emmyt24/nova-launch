@@ -40,10 +40,13 @@ impl TestEnv {
 
     pub fn with_timelock(delay_seconds: u64) -> Self {
         let test_env = Self::new();
-        test_env.env.as_contract(&test_env.env.current_contract_address(), || {
-            timelock::initialize_timelock(&test_env.env, Some(delay_seconds)).unwrap();
-            crate::governance::initialize_governance(&test_env.env, Some(30), Some(51)).unwrap();
-        });
+        test_env
+            .env
+            .as_contract(&test_env.env.current_contract_address(), || {
+                timelock::initialize_timelock(&test_env.env, Some(delay_seconds)).unwrap();
+                crate::governance::initialize_governance(&test_env.env, Some(30), Some(51))
+                    .unwrap();
+            });
         test_env
     }
 }
@@ -136,8 +139,11 @@ impl<'a> ProposalBuilder<'a> {
         self.payload = match action_type {
             ActionType::FeeChange => fee_change_payload(self.env, 2_000_000, 750_000),
             ActionType::PauseContract | ActionType::UnpauseContract => pause_payload(self.env),
-            ActionType::TreasuryChange => treasury_change_payload(self.env, &Address::generate(self.env)),
+            ActionType::TreasuryChange => {
+                treasury_change_payload(self.env, &Address::generate(self.env))
+            }
             ActionType::PolicyUpdate => policy_update_payload(self.env, 100_0000000, true, 86400),
+            ActionType::ParameterChange => test_payload(self.env, &[0u8; 32]),
         };
         self
     }
@@ -236,7 +242,7 @@ impl<'a> EventAssertions<'a> {
         Self { env }
     }
 
-    pub fn all(&self) -> soroban_sdk::Vec<(Address, soroban_sdk::Vec<Val>, Val)> {
+    pub fn all(&self) -> soroban_sdk::testutils::ContractEvents {
         self.env.events().all()
     }
 
@@ -261,15 +267,16 @@ impl<'a> EventAssertions<'a> {
     }
 
     fn count(&self, name: &str) -> usize {
+        use soroban_sdk::xdr::ContractEventBody;
+
         let target = Symbol::new(self.env, name);
         let mut n = 0usize;
-        for evt in self.env.events().all().iter() {
-            let topics = evt.1;
-            if topics.len() == 0 {
+        for evt in self.env.events().all().events() {
+            let ContractEventBody::V0(body) = &evt.body;
+            let Some(first) = body.topics.get(0) else {
                 continue;
-            }
-            let first = topics.get(0).unwrap();
-            if let Ok(sym) = Symbol::try_from_val(self.env, &first) {
+            };
+            if let Ok(sym) = Symbol::try_from_val(self.env, first) {
                 if sym == target {
                     n += 1;
                 }

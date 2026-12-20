@@ -26,6 +26,25 @@
   --font-heading: 'Asimovian', Georgia, 'Times New Roman', serif;
 }
 
+/* Light theme: set via data-theme on <html> by services/preferences.ts.
+   Only the design tokens change; components built on them follow. */
+:root[data-theme="light"] {
+  --color-background-dark: #F7F7F8;
+  --color-background-elevated: #FFFFFF;
+  --color-background-card: #FFFFFF;
+  --color-border-subtle: rgba(0, 0, 0, 0.06);
+  --color-border-medium: rgba(0, 0, 0, 0.12);
+  color-scheme: light;
+  --color-text-primary: #111111;
+  --color-text-secondary: rgba(0, 0, 0, 0.7);
+  --color-text-muted: rgba(0, 0, 0, 0.5);
+  --color-glow-red: rgba(255, 59, 46, 0.2);
+}
+
+:root[data-theme='dark'] {
+  color-scheme: dark;
+}
+
 html {
   scroll-behavior: smooth;
 }

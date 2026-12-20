@@ -107,6 +107,24 @@ pub struct MetadataRecord {
     pub updated_by: Address,
 }
 
+/// A single milestone that gates a portion of a token stream.
+///
+/// The `oracle_address` must call `verify_stream_milestone` to unlock the
+/// `unlock_amount`. Once verified, that amount becomes claimable by the
+/// stream recipient on top of any time-vested balance.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Milestone {
+    /// Human-readable description (max 256 chars).
+    pub description: String,
+    /// Address whose `require_auth` approval unlocks this milestone.
+    pub oracle_address: Address,
+    /// Token amount (smallest unit) unlocked when this milestone is verified.
+    pub unlock_amount: i128,
+    /// Whether this milestone has been verified by the oracle.
+    pub verified: bool,
+}
+
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct StreamInfo {
@@ -123,6 +141,9 @@ pub struct StreamInfo {
     pub cancelled: bool,
     pub paused: bool,
     pub disputed: bool,
+    /// Optional list of milestones that gate additional unlock amounts.
+    /// An empty Vec means this is a pure time-based stream (no milestones).
+    pub milestones: Vec<Milestone>,
 }
 
 #[contracttype]
@@ -146,6 +167,100 @@ pub struct TokenCreationParams {
     pub initial_supply: i128,
     pub max_supply: Option<i128>,
     pub metadata_uri: Option<String>,
+    /// Whether admin clawback is enabled for this token.
+    /// This flag is **immutable after creation** — it cannot be toggled later.
+    /// Set `true` only for regulated use-cases (e.g. stablecoins, tokenized securities).
+    pub clawback_enabled: bool,
+    /// Whether the creator may freeze individual holder balances via
+    /// `freeze_address`. This flag is **immutable after creation** — it
+    /// cannot be toggled later, matching `clawback_enabled`'s invariant.
+    pub freeze_enabled: bool,
+}
+
+/// Outcome of validating a single item during a batch pre-flight dry-run.
+///
+/// `index` matches the item's position in the batch input vector.
+/// `error_code` is `0` when the item is valid, otherwise the `Error` code
+/// (see `Error`'s associated constants) it would fail with if executed.
+#[contracttype]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PreflightItemResult {
+    pub index: u32,
+    pub error_code: u32,
+}
+
+/// Outcome of a single `schedule_batch_reveal` / `resume_batch_reveal` /
+/// `schedule_batch_settle` / `resume_batch_settle` call.
+///
+/// A batch is only ever split at item boundaries — `executed_count` items
+/// were fully committed to storage, `remaining_count` were not touched at
+/// all. `continuation_pending` is `true` when `remaining_count > 0`, in
+/// which case the tenant must call the matching `resume_*` entry point on a
+/// later ledger to make further progress.
+#[contracttype]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct BatchScheduleResult {
+    pub executed_count: u32,
+    pub remaining_count: u32,
+    pub continuation_pending: bool,
+}
+
+/// Pending, gas-budget-deferred continuation of a `batch_reveal` call.
+///
+/// Persists the still-unexecuted tail of the batch so it can resume on a
+/// later ledger without re-validating or re-executing already-committed
+/// items.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RevealBatchContinuation {
+    pub creator: Address,
+    pub remaining_tokens: Vec<TokenCreationParams>,
+    /// Fee payment remaining to cover `remaining_tokens`.
+    pub remaining_fee_payment: i128,
+    /// Ledger sequence this continuation last executed a chunk on.
+    pub last_activity_ledger: u32,
+}
+
+/// Lifecycle state of a cross-contract settlement `Reservation` (#1624).
+#[contracttype]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ReservationStatus {
+    /// Amount reserved against max-supply headroom; not yet minted.
+    Prepared = 0,
+    /// Reservation finalized — tokens minted to `recipient`.
+    Committed = 1,
+    /// Reservation released without minting (explicit abort, failed commit,
+    /// or timeout cleanup).
+    Aborted = 2,
+}
+
+/// A two-phase-commit reservation for a cross-contract treasury
+/// disbursement, created by `prepare_settlement` and resolved by exactly one
+/// of `commit_settlement`, `abort_settlement`, or `cleanup_stuck_reservation`.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Reservation {
+    pub id: u64,
+    /// Governance-side proposal id this reservation was created for.
+    pub proposal_id: u64,
+    pub recipient: Address,
+    pub token_index: u32,
+    pub amount: i128,
+    pub status: ReservationStatus,
+    /// Ledger sequence the reservation was created (`prepare`d) on.
+    pub created_ledger: u32,
+}
+
+/// Pending, gas-budget-deferred continuation of a `batch_settle` call.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SettleBatchContinuation {
+    pub creator: Address,
+    pub token_index: u32,
+    pub remaining_recipients: Vec<(Address, i128)>,
+    pub minted_so_far: i128,
+    /// Ledger sequence this continuation last executed a chunk on.
+    pub last_activity_ledger: u32,
 }
 
 /// Timelock configuration
@@ -156,7 +271,32 @@ pub struct TimelockConfig {
     pub enabled: bool,
 }
 
-/// Governance configuration
+/// Per-proposal-type timelock delays (in ledgers).
+///
+/// Each field holds the mandatory delay for that proposal type.
+/// Defaults: fee_change = 100, admin_transfer = 1000, upgrade = 5000.
+/// All other types fall back to `default_delay`.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TimelockDelayConfig {
+    /// Delay for FeeChange / PolicyUpdate proposals (ledgers)
+    pub fee_change_delay: u64,
+    /// Delay for TreasuryChange / admin-transfer proposals (ledgers)
+    pub admin_transfer_delay: u64,
+    /// Delay for ParameterChange (contract upgrade) proposals (ledgers)
+    pub upgrade_delay: u64,
+    /// Fallback delay for PauseContract / UnpauseContract (ledgers)
+    pub default_delay: u64,
+}
+
+/// Configuration for governance voting thresholds
+///
+/// Defines the quorum and approval requirements for all governance proposals.
+///
+/// # Fields
+/// * `quorum_percent` - Minimum participation percentage required (0-100)
+/// * `approval_percent` - Minimum approval percentage required (0-100)
+/// * `voting_period` - Duration in seconds that voting remains open after proposal creation
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct GovernanceConfig {
@@ -216,6 +356,11 @@ pub struct BuybackCampaign {
     pub budget: i128,
     pub spent: i128,
     pub tokens_bought: i128,
+    /// Tokens actually burned so far. Tracked separately from `tokens_bought`
+    /// so a burn that under-delivers is visible rather than silently absorbed.
+    pub tokens_burned: i128,
+    /// Hard cap on the quote amount a single `execute_buyback_step` may spend.
+    pub max_spend_per_step: i128,
     pub execution_count: u32,
     pub start_time: u64,
     pub end_time: u64,
@@ -443,6 +588,62 @@ pub struct PendingVaultOwnerChange {
     pub creator_approved: bool,
 }
 
+/// Parameters for creating a recurring payment stream
+///
+/// Defines a stream that creates child streams automatically at fixed intervals.
+/// Each period creates an independent, claimable child stream.
+///
+/// # Fields
+/// * `recipient` - Payment recipient for each period
+/// * `amount_per_period` - Amount streamed in each period
+/// * `period_ledgers` - Duration of each period in ledgers
+/// * `total_periods` - Number of periods to create (max 1000)
+/// * `auto_renew` - Whether to continue creating periods after total_periods
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RecurringStreamParams {
+    pub recipient: Address,
+    pub amount_per_period: i128,
+    pub period_ledgers: u64,
+    pub total_periods: u32,
+    pub auto_renew: bool,
+}
+
+/// Recurring payment stream tracking state
+///
+/// Tracks a recurring payment schedule that creates child streams automatically.
+/// When a period ends, a new child stream is created for the next period.
+///
+/// # Fields
+/// * `id` - Unique recurring stream ID
+/// * `creator` - Address that created this recurring stream (must authorize cancellations)
+/// * `recipient` - Payment recipient for each period
+/// * `amount_per_period` - Amount per period stream
+/// * `period_ledgers` - Duration of each period in ledgers
+/// * `total_periods` - Total periods requested (0 = unlimited if auto_renew true)
+/// * `periods_created` - How many periods have been created so far
+/// * `current_period_start_ledger` - Ledger when current period began
+/// * `auto_renew` - Whether to continue after total_periods (if total_periods > 0)
+/// * `auto_renew_enabled` - Current auto-renewal state (can be disabled by creator)
+/// * `cancelled` - Whether the recurring stream has been cancelled
+/// * `child_streams` - IDs of child streams created by this recurring stream
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RecurringStream {
+    pub id: u64,
+    pub creator: Address,
+    pub recipient: Address,
+    pub amount_per_period: i128,
+    pub period_ledgers: u64,
+    pub total_periods: u32,
+    pub periods_created: u32,
+    pub current_period_start_ledger: u64,
+    pub auto_renew: bool,
+    pub auto_renew_enabled: bool,
+    pub cancelled: bool,
+    pub child_streams: Vec<u64>,
+}
+
 /// Staking Pool configuration and state
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -485,24 +686,26 @@ pub struct TokenStats {
 /// * `price` - Raw price value (must be > 0)
 /// * `decimals` - Number of decimal places in `price` (e.g. 7 means price / 10^7)
 /// * `timestamp` - Ledger timestamp when the price was recorded
+/// * `source` - The oracle address that submitted this price. Used by
+///   `get_price` to reject a price whose source has since been deauthorized,
+///   even if the price has not yet aged out past `max_age_seconds`.
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PriceData {
     pub price: i128,
     pub decimals: u32,
     pub timestamp: u64,
+    pub source: Address,
 }
 
 /// Global oracle configuration stored in instance storage.
 ///
 /// # Fields
 /// * `max_age_seconds` - Maximum acceptable age of a price before it is considered stale
-/// * `min_sources` - Minimum number of authorized sources that must have submitted a price
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct OracleConfig {
     pub max_age_seconds: u64,
-    pub min_sources: u32,
 }
 
 /// Batch fee update structure for Phase 2 optimization
@@ -585,6 +788,49 @@ pub struct BurnAuction {
     pub settled_at: Option<u64>,
 }
 
+/// Constant-product AMM pool state.
+///
+/// Stores reserves and LP token supply for a (token_a, token_b) pair.
+/// The pair ordering is determined by the first `add_liquidity` call.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AmmPool {
+    pub token_a: Address,
+    pub token_b: Address,
+    pub reserve_a: i128,
+    pub reserve_b: i128,
+    pub total_lp: i128,
+}
+
+/// A record of tokens escrowed by `lock_tokens` for a cross-chain bridge
+/// transfer, keyed by the contract-assigned `nonce`.
+///
+/// The nonce must be supplied verbatim to `release_tokens` (on the
+/// destination-side deployment of this contract) to authorize release; the
+/// lock record itself is not consulted by `release_tokens` — verifying that
+/// a matching lock actually occurred on the source chain is an off-chain /
+/// admin responsibility (see `bridge.rs` module docs).
+///
+/// # Fields
+/// * `nonce` - Monotonically-assigned, single-use identifier for this lock
+/// * `sender` - Address that authorized and funded the lock
+/// * `token` - Token contract address that was locked
+/// * `amount` - Amount of `token` escrowed (smallest unit)
+/// * `destination_chain` - Free-form identifier of the target chain (e.g. "ethereum")
+/// * `destination_address` - Raw destination-chain address bytes (format is chain-specific)
+/// * `locked_at` - Ledger timestamp when the lock was created
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BridgeLock {
+    pub nonce: u64,
+    pub sender: Address,
+    pub token: Address,
+    pub amount: i128,
+    pub destination_chain: String,
+    pub destination_address: Bytes,
+    pub locked_at: u64,
+}
+
 /// Storage keys for contract data
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -602,6 +848,7 @@ pub enum DataKey {
     TokenByAddress(Address),
     Paused,
     TimelockConfig,
+    TimelockDelayConfig,
     PendingChange(u64),
     NextChangeId,
     CreatorTokens(Address),
@@ -613,11 +860,15 @@ pub enum DataKey {
     ProposalCount,
     NextProposalId,
     ProposalVote(u64, Address),
+    /// Ledger sequence at which a per-proposal state snapshot was last emitted (#1383)
+    ProposalLastSnapshotLedger(u64),
     StreamCount,
     Stream(u32),
     TokenStreams(u32),
     TokenStreamCount(u32),
     NextStreamId,
+    // Keyset pagination index: ordered (created_ledger, stream_id) entries per owner
+    CreatorStreamIndex(Address),
     GovernanceConfig,
     Vault(u64),
     VaultCount,
@@ -625,6 +876,12 @@ pub enum DataKey {
     OwnerVaultCount(Address),
     VaultByCreator(Address, u32),
     CreatorVaultCount(Address),
+    /// Cumulative withdrawal volume for the current epoch (keyed by epoch number)
+    EpochWithdrawVolume(u32),
+    /// Admin-configured per-epoch withdrawal limit
+    VaultWithdrawLimit,
+    /// Whether vault withdrawals are paused by the circuit breaker
+    VaultCircuitBreakerPaused,
     PendingAdmin,
     BuybackCampaign(u64),
     BuybackCampaignCount,
@@ -651,6 +908,9 @@ pub enum DataKey {
     // Game / deployment history
     HistoryCount,
     HistoryRecord(u64),
+    /// Index of the oldest unpruned history record. Query functions start
+    /// scanning here instead of 0 so they never rescan pruned indices.
+    HistoryFirstLiveIndex,
     // Referral system
     ReferralInfo(Address),
     ReferralCommissionRate,
@@ -689,6 +949,81 @@ pub enum DataKey {
     DistributionClaimed(u32, Address),
     /// Running total of amounts claimed for a distribution
     DistributionClaimedTotal(u32),
+    // ── Commit-reveal session storage (#1626) ──
+    /// Commit-reveal session: session_id → CommitRevealSession
+    CommitRevealSession(u64),
+    /// Total number of commit-reveal sessions created
+    CommitRevealSessionCount,
+    /// Commitment record: (session_id, index) → CommitRecord
+    CommitRecord(u64, u32),
+    /// Bidder index within a session: (session_id, bidder) → u32
+    CommitRevealBidderIndex(u64, Address),
+    /// Whether the metadata identity lock has been engaged
+    MetadataLocked,
+    /// Ledger sequence at which the metadata identity lock was engaged
+    MetadataLockedAt,
+    /// Frozen/blacklist state for (token_address, address)
+    FrozenAddress(Address, Address),
+    /// Ledger timestamp at which (token_address, address) was frozen
+    FreezeTimestamp(Address, Address),
+    /// Unfreeze cooldown grace period (seconds) for a token
+    FreezeCooldown(Address),
+    /// RBAC role grant: (token_index, address, role_discriminant) → bool
+    TokenRole(u32, Address, u32),
+    /// Number of metadata history records for a token
+    MetadataHistoryCount(u32),
+    /// Multisig admin-change configuration (signers + threshold)
+    MultiSigConfig,
+    /// Total number of multisig proposals created
+    MultiSigProposalCount,
+    /// Multisig proposal record, keyed by proposal id
+    MultiSigProposal(u64),
+    /// Whether `approver` has approved multisig proposal `proposal_id`
+    MultiSigApproval(u64, Address),
+    /// Whether `caller` is a registered cross-contract trusted caller
+    TrustedCaller(Address),
+    /// FIFO execution queue of proposal ids per `ActionType`
+    ProposalTypeQueue(ActionType),
+    /// Current per-ledger gas budget for the batch scheduler (#1625)
+    LedgerGasBudget,
+    /// Tenants currently holding a pending batch-scheduler continuation
+    FairShareQueue,
+    /// Gas used by `tenant` on `ledger_seq`: (tenant, ledger_seq) → u64
+    TenantLedgerGasUsed(Address, u32),
+    /// Total gas used by all tenants on `ledger_seq`
+    LedgerGasUsed(u32),
+    /// Pending `schedule_batch_reveal` continuation for `creator`
+    RevealContinuation(Address),
+    /// Pending `schedule_batch_settle` continuation for `creator`
+    SettleContinuation(Address),
+    /// Total amount of `token_index` currently reserved (prepared but not
+    /// yet committed/aborted) by the two-phase settlement protocol (#1624)
+    ReservedTotal(u32),
+    /// Total number of settlement reservations created
+    ReservationCount,
+    /// Settlement reservation record, keyed by reservation id
+    Reservation(u64),
+    /// Ledgers a reservation may sit `Prepared` before it can be force-released
+    ReservationTimeoutLedgers,
+    // ── Staking (#1757) ──
+    /// Staking pool configuration and state, keyed by pool_id
+    StakingPool(u64),
+    /// Total number of staking pools created
+    StakingPoolCount,
+    /// Next available staking pool ID
+    NextStakingPoolId,
+    /// A user's stake within a pool: (pool_id, staker) → StakeInfo
+    UserStake(u64, Address),
+    // ── AMM constant-product pools ────────────────────────────────────────
+    /// AMM pool state keyed by (token_index_a, token_index_b) — indices always
+    /// stored in ascending order so the key is canonical regardless of swap direction.
+    AmmPool(u32, u32),
+    /// Total number of AMM pools created (instance counter).
+    AmmPoolCount,
+    /// LP share balance for a provider in a pool: (token_a, token_b, provider).
+    AmmShares(u32, u32, Address),
+    /// Total LP shares outstanding for a pool: (token_a, token_b).
+    AmmTotalShares(u32, u32),
 }
 
 /// A point-in-time record of a token holder's balance.
@@ -792,7 +1127,16 @@ pub enum ProposalPriority {
     Critical = 3,
 }
 
-/// Entry in the priority execution queue
+/// Entry in the proposal execution queue
+///
+/// Represents a proposal that is queued for execution after timelock expires.
+/// Entries are sorted by priority (descending) and enqueue time (ascending, FIFO).
+///
+/// # Fields
+/// * `proposal_id` - ID of the queued proposal
+/// * `priority` - Execution priority (higher values execute first)
+/// * `enqueued_at` - Ledger timestamp when entry was added to queue
+/// * `eta` - Earliest timestamp when proposal can be executed (timelock expiry)
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct QueueEntry {
@@ -855,6 +1199,52 @@ pub struct MultiSigProposal {
     pub approval_count: u32,
 }
 
+/// Contract-level error codes representing failure conditions.
+///
+/// # Wire-Stability & Append-Only Convention
+///
+/// On-chain Soroban contract invocations return raw numeric error codes (`ScError::Contract(u32)`).
+/// Off-chain systems, client SDKs, event indexers, and backend services depend on these numeric
+/// codes remaining wire-stable across contract upgrades.
+///
+/// **Rule for adding new error variants:**
+/// 1. **Append-Only Numeric Allocation**:
+///    - New error variants MUST be assigned monotonically increasing unique numbers appended at
+///      the end of the existing sequence (e.g. `NextError = Self(146)`).
+///    - NEVER renumber, reorder, or recycle existing numeric codes, as doing so shifts existing
+///      error discriminants and breaks backwards compatibility with deployed clients and databases.
+///
+/// 2. **Off-Chain Name Mapping (`name(&self)`)**:
+///    - If the error can be emitted as part of public contract operations or events (such as
+///      `emit_operation_failed` or vault/stream/dividend/staking entry points), add the corresponding
+///      numeric code to the `match` expression in [`Error::name`].
+///    - Unmapped error codes safely fall back to `"UnknownError"`.
+///
+/// 3. **Lockstep Backend & Frontend Synchronization**:
+///    Whenever a new `Error` variant is added or mapped in `Error::name()`, ensure the following
+///    downstream consumers are updated in lockstep if they consume or translate that error:
+///    - `backend/src/services/vaultEventParser.ts`: Update `VaultErrorCode` enum if the error pertains
+///      to vault lifecycle operations parsed by the backend. (Note: unlisted codes still parse cleanly
+///      via `VaultErrorName` fallback).
+///    - `backend/src/services/dividendService.ts`: Update `CONTRACT_ERROR_MAP` if the error pertains to
+///      dividend claims or distributions.
+///    - `backend/src/__tests__/contract-consistency.test.ts`: Update `ContractError` enum to keep test
+///      assertions aligned with on-chain error definitions.
+///    - `frontend/src/utils/errors.ts` & `docs/CONTRACT_ERROR_MATRIX.md`: Update user-facing error messages
+///      and recovery suggestions if client UI workflows can trigger the error.
+///
+/// # Exceptions & Historical Quirks
+///
+/// Contributors should note the following intentional exceptions and historical quirks:
+/// - **Non-Sequential Placement**: Some legacy error constants were defined out of strict numeric order
+///   (for example, `MetadataNotSet = Self(80)` defined before multi-sig error `Self(72)`). The numeric
+///   discriminant itself is wire-pinned, regardless of source declaration order.
+/// - **Historical Discriminant Overlaps**: Early burn schedule errors (codes 83–85) share numerical
+///   values with storage migration and dividend errors. To preserve wire compatibility for existing
+///   callers, these historic discriminants are pinned as-is rather than shifted.
+/// - **Selective `name()` Coverage**: [`Error::name`] intentionally maps errors relevant to public
+///   entry-point failure event reporting (vaults, staking, dividends) rather than every internal error.
+///   Unknown error codes fall back to `"UnknownError"` to prevent breaking event parsing.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Error(pub u32);
 
@@ -991,6 +1381,103 @@ impl Error {
     pub const DistributionAlreadyClaimed: Self = Self(103);
     pub const DistributionAlreadyReclaimed: Self = Self(104);
     pub const DistributionZeroSupply: Self = Self(105);
+    // Commit-reveal errors (#1626)
+    pub const CommitRevealSessionNotFound: Self = Self(106);
+    pub const CommitWindowClosed: Self = Self(107);
+    pub const RevealWindowClosed: Self = Self(108);
+    pub const RevealWindowOpen: Self = Self(109);
+    pub const AlreadyCommitted: Self = Self(110);
+    pub const AlreadyRevealed: Self = Self(111);
+    pub const CommitmentMismatch: Self = Self(112);
+    pub const NoBidderCommitment: Self = Self(113);
+    pub const NoValidReveals: Self = Self(114);
+    pub const AlreadyFinalised: Self = Self(115);
+    pub const TooManyBidders: Self = Self(116);
+    // Compliance reporting errors
+    pub const ComplianceRuleExists: Self = Self(117);
+    pub const ComplianceRuleNotFound: Self = Self(118);
+    pub const ComplianceCheckFailed: Self = Self(119);
+    // Freeze cooldown errors
+    pub const FreezeCooldownActive: Self = Self(120);
+    // Batch scheduler continuation errors
+    pub const ContinuationAlreadyPending: Self = Self(121);
+    pub const NoContinuationPending: Self = Self(122);
+    pub const ContinuationNotYetEligible: Self = Self(123);
+    // Settlement reservation errors
+    pub const ReservationNotFound: Self = Self(124);
+    pub const ReservationNotPending: Self = Self(125);
+    pub const ReservationNotYetStuck: Self = Self(126);
+    // Milestone verification errors (#1133 extension)
+    pub const InvalidProof: Self = Self(127);
+    pub const VerificationUnavailable: Self = Self(128);
+    // Proposal type queue errors
+    pub const ProposalNotAtQueueFront: Self = Self(129);
+    // Vault circuit breaker errors
+    pub const VaultCircuitBreakerActive: Self = Self(130);
+    // Metadata identity lock errors
+    pub const MetadataImmutable: Self = Self(131);
+    // Multisig admin-change errors
+    pub const DuplicateSigners: Self = Self(132);
+    // Staking errors (#1757)
+    pub const StakingPoolNotFound: Self = Self(133);
+    pub const StakingNotActive: Self = Self(134);
+    pub const InvalidRewardRate: Self = Self(135);
+    pub const InsufficientStake: Self = Self(136);
+    // AMM constant-product pool errors (#AMM)
+    /// Pool for this token pair already exists.
+    pub const PoolAlreadyExists: Self = Self(137);
+    /// No pool found for this token pair.
+    pub const PoolNotFound: Self = Self(138);
+    /// Both token indices in a pair must be distinct.
+    pub const IdenticalTokens: Self = Self(139);
+    /// Liquidity amounts must both be greater than zero.
+    pub const ZeroLiquidity: Self = Self(140);
+    /// Swap input amount must be greater than zero.
+    pub const ZeroAmountIn: Self = Self(141);
+    /// Computed swap output is zero (dust input).
+    pub const ZeroAmountOut: Self = Self(142);
+    /// Caller holds no LP shares in this pool.
+    pub const ZeroShares: Self = Self(143);
+    /// One or both reserves are zero; pool has no liquidity.
+    pub const InsufficientReserves: Self = Self(144);
+    /// LP share burn amount exceeds the caller's balance.
+    pub const SharesExceedBalance: Self = Self(145);
+
+    /// Stable string name for this error code, for off-chain event payloads
+    /// (see `emit_operation_failed`). Covers the vault entry-point error
+    /// surface (`create_vault`, `claim_vault`, `cancel_vault`,
+    /// `verify_milestone`, `propose_vault_owner_change`,
+    /// `approve_vault_owner_change`); any other code maps to `"UnknownError"`
+    /// rather than failing, so this never breaks when new errors are added.
+    pub fn name(&self) -> &'static str {
+        match self.0 {
+            14 => "ContractPaused",
+            10 => "InvalidAmount",
+            3 => "InvalidParameters",
+            4 => "TokenNotFound",
+            2 => "Unauthorized",
+            8 => "ArithmeticError",
+            21 => "NothingToClaim",
+            20 => "CliffNotReached",
+            95 => "MilestoneUnauthorized",
+            96 => "MilestoneAlreadyVerified",
+            97 => "VaultOwnerChangePending",
+            98 => "VaultOwnerChangeNotFound",
+            99 => "VaultOwnerChangeAlreadyApproved",
+            130 => "VaultCircuitBreakerActive",
+            133 => "StakingPoolNotFound",
+            134 => "StakingNotActive",
+            135 => "InvalidRewardRate",
+            136 => "InsufficientStake",
+            100 => "DistributionNotFound",
+            101 => "DistributionWindowClosed",
+            102 => "DistributionWindowOpen",
+            103 => "DistributionAlreadyClaimed",
+            104 => "DistributionAlreadyReclaimed",
+            105 => "DistributionZeroSupply",
+            _ => "UnknownError",
+        }
+    }
 }
 
 impl From<Error> for soroban_sdk::Error {
@@ -1016,12 +1503,18 @@ impl From<soroban_sdk::Error> for Error {
     }
 }
 
-// Buyback error code mapping (reusing existing errors):
-// - CampaignNotFound -> TokenNotFound (4)
-// - CampaignInactive -> ContractPaused (14)  
-// - BudgetExhausted -> InsufficientFee (1)
-// - SlippageExceeded -> InvalidAmount (10)
-// - InvalidBuybackParams -> InvalidParameters (3)
+// Buyback-and-burn campaign error codes (issue #1764).
+// These are dedicated discriminants -- earlier revisions reused unrelated
+// codes (e.g. ContractPaused for an inactive campaign), which made off-chain
+// error decoding ambiguous.
+// - CampaignNotFound      -> 51
+// - CampaignInactive      -> 133
+// - ExceedsStepLimit      -> 134
+// - SlippageExceeded      -> 135
+// - ReconciliationFailed  -> 136
+// - InvariantViolation    -> 137
+// - InsufficientBudget    -> 53
+// - InvalidStateTransition-> 40
 
 /// Type of pending change
 ///
@@ -1045,6 +1538,21 @@ pub enum VoteChoice {
     Abstain,
 }
 
+/// State transitions for a governance proposal lifecycle
+///
+/// A proposal moves through these states: Created → Active → Succeeded/Defeated
+/// → Queued → Executed/Cancelled, with Expired/Failed as terminal states.
+///
+/// # Variants
+/// * `Created` - Proposal just created, voting not yet started
+/// * `Active` - Voting period is active
+/// * `Succeeded` - Voting ended with approval threshold met and quorum satisfied
+/// * `Defeated` - Voting ended without meeting approval or quorum requirements
+/// * `Queued` - Succeeded proposal queued for execution after timelock
+/// * `Executed` - Proposal executed successfully
+/// * `Cancelled` - Proposal cancelled before execution
+/// * `Expired` - Proposal never executed before expiration timestamp
+/// * `Failed` - Proposal execution failed (execution reverted)
 #[contracttype]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ProposalState {
@@ -1111,12 +1619,22 @@ pub struct Proposal {
     pub start_time: u64,
     pub end_time: u64,
     pub eta: u64,
+    /// Timelock delay (in ledgers) captured at queue time for this proposal type.
+    /// Execution is blocked until `queued_at_ledger + timelock_delay` ledgers have passed.
+    pub timelock_delay: u64,
+    /// Ledger sequence number when the proposal was queued (set by `queue_proposal`).
+    /// Zero when the proposal has not yet been queued.
+    pub queued_at_ledger: u32,
     pub votes_for: i128,
     pub votes_against: i128,
     pub votes_abstain: i128,
     pub state: ProposalState,
     pub executed_at: Option<u64>,
     pub cancelled_at: Option<u64>,
+    /// Circulating supply (sum of all token `total_supply`) snapshotted at proposal
+    /// creation time. Used as the denominator for quorum calculations so that
+    /// supply changes after creation do not affect the quorum requirement.
+    pub circulating_supply_snapshot: i128,
 }
 
 /// Pagination cursor for token queries
@@ -1152,6 +1670,62 @@ pub struct PaginatedTokens {
     pub tokens: soroban_sdk::Vec<TokenInfo>,
     pub has_more: bool,
     pub cursor: PaginationCursor,
+}
+
+/// Keyset cursor for stream pagination.
+///
+/// Identifies a position in the `(created_ledger, stream_id)` ascending
+/// ordering of an owner's streams. Unlike offset-based pagination, this
+/// cursor is stable across concurrent inserts: a stream created after the
+/// cursor was issued can never be skipped or duplicated by a subsequent
+/// page fetch, because the scan always resumes strictly after the last
+/// `(created_ledger, stream_id)` pair returned.
+///
+/// # Fields
+/// * `created_ledger` - Ledger sequence number when the stream was created
+/// * `stream_id` - Unique stream identifier (tiebreaker for same-ledger creates)
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct StreamCursor {
+    pub created_ledger: u32,
+    pub stream_id: u64,
+}
+
+impl StreamCursor {
+    /// True if `self` sorts strictly before `other` in `(created_ledger, stream_id)` order.
+    pub fn is_before(&self, other: &StreamCursor) -> bool {
+        (self.created_ledger, self.stream_id) < (other.created_ledger, other.stream_id)
+    }
+}
+
+/// Response for keyset-paginated stream listings.
+///
+/// # Fields
+/// * `streams` - Page of streams ordered by `(created_ledger, stream_id)` ascending
+/// * `next_cursor` - Cursor to pass to the next call; only meaningful when `has_more` is `true`
+/// * `has_more` - Whether additional streams exist beyond this page
+///
+/// `next_cursor` is a plain `StreamCursor` rather than `Option<StreamCursor>`
+/// because `Option<T>` of a custom `#[contracttype]` is not marshalled
+/// correctly by this soroban-sdk version's generated contract client when
+/// nested inside another `#[contracttype]` struct — check `has_more` rather
+/// than relying on an absent cursor.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PaginatedStreamsResponse {
+    pub streams: soroban_sdk::Vec<StreamInfo>,
+    /// Cursor for the next page: empty when this is the last page, otherwise a
+    /// single element.
+    ///
+    /// Modelled as a 0-or-1 element `Vec` rather than the more natural
+    /// `Option<StreamCursor>` because soroban-sdk 27's `#[contracttype]`
+    /// derives only a fallible `TryFrom<StreamCursor> for ScVal`, while the
+    /// XDR crate's `ScVal: From<&Option<T>>` requires `T: Into<ScVal>`. An
+    /// `Option` of a user-defined contract type therefore fails to compile in
+    /// any build where `soroban-sdk/testutils` is unified in -- i.e. every
+    /// test build of this crate. `has_more` remains the flag to branch on.
+    pub next_cursor: soroban_sdk::Vec<StreamCursor>,
+    pub has_more: bool,
 }
 
 /// Paginated vault result
@@ -1359,7 +1933,7 @@ mod tests {
     #[test]
     fn test_campaign_field_ordering_deterministic() {
         let (env, contract_id) = setup();
-        
+
         // Create two identical campaigns
         let campaign1 = super::BuybackCampaign {
             id: 1,
@@ -1404,12 +1978,24 @@ mod tests {
 
         // Verify serialization produces identical results
         env.as_contract(&contract_id, || {
-            env.storage().instance().set(&DataKey::BuybackCampaign(1), &campaign1);
-            env.storage().instance().set(&DataKey::BuybackCampaign(2), &campaign2);
-            
-            let decoded1: super::BuybackCampaign = env.storage().instance().get(&DataKey::BuybackCampaign(1)).unwrap();
-            let decoded2: super::BuybackCampaign = env.storage().instance().get(&DataKey::BuybackCampaign(2)).unwrap();
-            
+            env.storage()
+                .instance()
+                .set(&DataKey::BuybackCampaign(1), &campaign1);
+            env.storage()
+                .instance()
+                .set(&DataKey::BuybackCampaign(2), &campaign2);
+
+            let decoded1: super::BuybackCampaign = env
+                .storage()
+                .instance()
+                .get(&DataKey::BuybackCampaign(1))
+                .unwrap();
+            let decoded2: super::BuybackCampaign = env
+                .storage()
+                .instance()
+                .get(&DataKey::BuybackCampaign(2))
+                .unwrap();
+
             assert_eq!(decoded1, decoded2);
         });
     }
@@ -1417,7 +2003,7 @@ mod tests {
     #[test]
     fn test_campaign_storage_retrieval_by_id() {
         let (env, contract_id) = setup();
-        
+
         let campaigns = vec![
             super::BuybackCampaign {
                 id: 0,
@@ -1460,13 +2046,18 @@ mod tests {
         env.as_contract(&contract_id, || {
             // Store campaigns
             for campaign in &campaigns {
-                env.storage().instance().set(&DataKey::BuybackCampaign(campaign.id), campaign);
+                env.storage()
+                    .instance()
+                    .set(&DataKey::BuybackCampaign(campaign.id), campaign);
             }
 
             // Retrieve and verify each campaign
             for campaign in &campaigns {
-                let retrieved: super::BuybackCampaign = 
-                    env.storage().instance().get(&DataKey::BuybackCampaign(campaign.id)).unwrap();
+                let retrieved: super::BuybackCampaign = env
+                    .storage()
+                    .instance()
+                    .get(&DataKey::BuybackCampaign(campaign.id))
+                    .unwrap();
                 assert_eq!(retrieved, *campaign);
             }
         });
@@ -1479,14 +2070,32 @@ mod tests {
 
         env.as_contract(&contract_id, || {
             // Store campaign indexes for creator
-            env.storage().instance().set(&DataKey::CampaignByCreator(creator.clone(), 0), &10u64);
-            env.storage().instance().set(&DataKey::CampaignByCreator(creator.clone(), 1), &20u64);
-            env.storage().instance().set(&DataKey::CreatorCampaignCount(creator.clone()), &2u32);
+            env.storage()
+                .instance()
+                .set(&DataKey::CampaignByCreator(creator.clone(), 0), &10u64);
+            env.storage()
+                .instance()
+                .set(&DataKey::CampaignByCreator(creator.clone(), 1), &20u64);
+            env.storage()
+                .instance()
+                .set(&DataKey::CreatorCampaignCount(creator.clone()), &2u32);
 
             // Retrieve and verify
-            let campaign_id_0: u64 = env.storage().instance().get(&DataKey::CampaignByCreator(creator.clone(), 0)).unwrap();
-            let campaign_id_1: u64 = env.storage().instance().get(&DataKey::CampaignByCreator(creator.clone(), 1)).unwrap();
-            let count: u32 = env.storage().instance().get(&DataKey::CreatorCampaignCount(creator.clone())).unwrap();
+            let campaign_id_0: u64 = env
+                .storage()
+                .instance()
+                .get(&DataKey::CampaignByCreator(creator.clone(), 0))
+                .unwrap();
+            let campaign_id_1: u64 = env
+                .storage()
+                .instance()
+                .get(&DataKey::CampaignByCreator(creator.clone(), 1))
+                .unwrap();
+            let count: u32 = env
+                .storage()
+                .instance()
+                .get(&DataKey::CreatorCampaignCount(creator.clone()))
+                .unwrap();
 
             assert_eq!(campaign_id_0, 10);
             assert_eq!(campaign_id_1, 20);
@@ -1501,14 +2110,32 @@ mod tests {
 
         env.as_contract(&contract_id, || {
             // Store campaign indexes for token
-            env.storage().instance().set(&DataKey::CampaignByToken(token_index, 0), &100u64);
-            env.storage().instance().set(&DataKey::CampaignByToken(token_index, 1), &200u64);
-            env.storage().instance().set(&DataKey::TokenCampaignCount(token_index), &2u32);
+            env.storage()
+                .instance()
+                .set(&DataKey::CampaignByToken(token_index, 0), &100u64);
+            env.storage()
+                .instance()
+                .set(&DataKey::CampaignByToken(token_index, 1), &200u64);
+            env.storage()
+                .instance()
+                .set(&DataKey::TokenCampaignCount(token_index), &2u32);
 
             // Retrieve and verify
-            let campaign_id_0: u64 = env.storage().instance().get(&DataKey::CampaignByToken(token_index, 0)).unwrap();
-            let campaign_id_1: u64 = env.storage().instance().get(&DataKey::CampaignByToken(token_index, 1)).unwrap();
-            let count: u32 = env.storage().instance().get(&DataKey::TokenCampaignCount(token_index)).unwrap();
+            let campaign_id_0: u64 = env
+                .storage()
+                .instance()
+                .get(&DataKey::CampaignByToken(token_index, 0))
+                .unwrap();
+            let campaign_id_1: u64 = env
+                .storage()
+                .instance()
+                .get(&DataKey::CampaignByToken(token_index, 1))
+                .unwrap();
+            let count: u32 = env
+                .storage()
+                .instance()
+                .get(&DataKey::TokenCampaignCount(token_index))
+                .unwrap();
 
             assert_eq!(campaign_id_0, 100);
             assert_eq!(campaign_id_1, 200);
@@ -1519,7 +2146,7 @@ mod tests {
     #[test]
     fn test_campaign_status_all_variants() {
         let (env, contract_id) = setup();
-        
+
         let statuses = [
             (super::CampaignStatus::Active, "Active"),
             (super::CampaignStatus::Paused, "Paused"),
@@ -1540,7 +2167,7 @@ mod tests {
     #[test]
     fn test_campaign_with_max_values() {
         let (env, contract_id) = setup();
-        
+
         let campaign = super::BuybackCampaign {
             id: u64::MAX,
             token_index: u32::MAX,
@@ -1561,8 +2188,14 @@ mod tests {
         };
 
         env.as_contract(&contract_id, || {
-            env.storage().instance().set(&DataKey::BuybackCampaign(campaign.id), &campaign);
-            let decoded: super::BuybackCampaign = env.storage().instance().get(&DataKey::BuybackCampaign(campaign.id)).unwrap();
+            env.storage()
+                .instance()
+                .set(&DataKey::BuybackCampaign(campaign.id), &campaign);
+            let decoded: super::BuybackCampaign = env
+                .storage()
+                .instance()
+                .get(&DataKey::BuybackCampaign(campaign.id))
+                .unwrap();
             assert_eq!(decoded, campaign);
         });
     }
@@ -1570,7 +2203,7 @@ mod tests {
     #[test]
     fn test_campaign_with_min_values() {
         let (env, contract_id) = setup();
-        
+
         let campaign = super::BuybackCampaign {
             id: 0,
             token_index: 0,
@@ -1591,10 +2224,275 @@ mod tests {
         };
 
         env.as_contract(&contract_id, || {
-            env.storage().instance().set(&DataKey::BuybackCampaign(campaign.id), &campaign);
-            let decoded: super::BuybackCampaign = env.storage().instance().get(&DataKey::BuybackCampaign(campaign.id)).unwrap();
+            env.storage()
+                .instance()
+                .set(&DataKey::BuybackCampaign(campaign.id), &campaign);
+            let decoded: super::BuybackCampaign = env
+                .storage()
+                .instance()
+                .get(&DataKey::BuybackCampaign(campaign.id))
+                .unwrap();
             assert_eq!(decoded, campaign);
         });
+    }
+
+    // ─────────────────────────────────────────────────────────────────────
+    // Error-code documentation sync (#2257)
+    // ─────────────────────────────────────────────────────────────────────
+
+    /// The canonical error-code documentation table. It must stay in sync
+    /// with the `Error` associated constants; `test_error_docs_match_error_enum`
+    /// enforces this.
+    const ERROR_DOCS: &str = include_str!("../../../../docs/ERROR_CODES.md");
+
+    /// Parse the markdown table in `docs/ERROR_CODES.md` into
+    /// `(code, name)` pairs.
+    ///
+    /// Rows are expected to look like:
+    /// `| 14 | `ContractPaused` | ... | ... |`
+    fn parse_error_docs(docs: &str) -> Vec<(u32, String)> {
+        let mut entries = Vec::new();
+        for line in docs.lines() {
+            let line = line.trim();
+            if !line.starts_with('|') {
+                continue;
+            }
+            let cells: Vec<&str> = line.trim_matches('|').split('|').map(str::trim).collect();
+            if cells.len() < 2 {
+                continue;
+            }
+            let code = match cells[0].parse::<u32>() {
+                Ok(code) => code,
+                // Header / separator rows are not numeric.
+                Err(_) => continue,
+            };
+            let name = cells[1].trim_matches('`').trim().to_string();
+            entries.push((code, name));
+        }
+        entries
+    }
+
+    /// Every documented `(code, name)` pair must correspond to an `Error`
+    /// constant, and every `Error` constant must be documented.
+    #[test]
+    fn test_error_docs_match_error_enum() {
+        use super::Error;
+
+        // (code, name) for every public error constant.
+        let expected: &[(u32, &str)] = &[
+            (Error::InsufficientFee.0, "InsufficientFee"),
+            (Error::Unauthorized.0, "Unauthorized"),
+            (Error::InvalidParameters.0, "InvalidParameters"),
+            (Error::TokenNotFound.0, "TokenNotFound"),
+            (Error::MetadataAlreadySet.0, "MetadataAlreadySet"),
+            (Error::AlreadyInitialized.0, "AlreadyInitialized"),
+            (Error::InsufficientBalance.0, "InsufficientBalance"),
+            (Error::ArithmeticError.0, "ArithmeticError"),
+            (Error::BatchTooLarge.0, "BatchTooLarge"),
+            (Error::InvalidAmount.0, "InvalidAmount"),
+            (Error::ClawbackDisabled.0, "ClawbackDisabled"),
+            (Error::InvalidBurnAmount.0, "InvalidBurnAmount"),
+            (Error::BurnAmountExceedsBalance.0, "BurnAmountExceedsBalance"),
+            (Error::ContractPaused.0, "ContractPaused"),
+            (Error::InvalidTokenParams.0, "InvalidTokenParams"),
+            (Error::BatchCreationFailed.0, "BatchCreationFailed"),
+            (Error::StreamNotFound.0, "StreamNotFound"),
+            (Error::InvalidSchedule.0, "InvalidSchedule"),
+            (Error::StreamCancelled.0, "StreamCancelled"),
+            (Error::CliffNotReached.0, "CliffNotReached"),
+            (Error::NothingToClaim.0, "NothingToClaim"),
+            (Error::MissingAdmin.0, "MissingAdmin"),
+            (Error::MissingTreasury.0, "MissingTreasury"),
+            (Error::InvalidBaseFee.0, "InvalidBaseFee"),
+            (Error::InvalidMetadataFee.0, "InvalidMetadataFee"),
+            (Error::InconsistentTokenCount.0, "InconsistentTokenCount"),
+            (Error::WithdrawalCapExceeded.0, "WithdrawalCapExceeded"),
+            (Error::RecipientNotAllowed.0, "RecipientNotAllowed"),
+            (Error::TimelockNotExpired.0, "TimelockNotExpired"),
+            (Error::ChangeAlreadyExecuted.0, "ChangeAlreadyExecuted"),
+            (Error::ChangeNotFound.0, "ChangeNotFound"),
+            (Error::MaxSupplyExceeded.0, "MaxSupplyExceeded"),
+            (Error::InvalidMaxSupply.0, "InvalidMaxSupply"),
+            (Error::MintingDisabled.0, "MintingDisabled"),
+            (Error::TokenPaused.0, "TokenPaused"),
+            (Error::FreezeNotEnabled.0, "FreezeNotEnabled"),
+            (Error::AddressFrozen.0, "AddressFrozen"),
+            (Error::AddressNotFrozen.0, "AddressNotFrozen"),
+            (Error::ProposalInTerminalState.0, "ProposalInTerminalState"),
+            (Error::InvalidStateTransition.0, "InvalidStateTransition"),
+            (Error::InvalidTimeWindow.0, "InvalidTimeWindow"),
+            (Error::PayloadTooLarge.0, "PayloadTooLarge"),
+            (Error::ProposalNotFound.0, "ProposalNotFound"),
+            (Error::VotingNotStarted.0, "VotingNotStarted"),
+            (Error::VotingEnded.0, "VotingEnded"),
+            (Error::VotingClosed.0, "VotingClosed"),
+            (Error::AlreadyVoted.0, "AlreadyVoted"),
+            (Error::ProposalNotQueued.0, "ProposalNotQueued"),
+            (Error::ProposalCancelled.0, "ProposalCancelled"),
+            (Error::QuorumNotMet.0, "QuorumNotMet"),
+            (Error::CampaignNotFound.0, "CampaignNotFound"),
+            (Error::InvalidBudget.0, "InvalidBudget"),
+            (Error::InsufficientBudget.0, "InsufficientBudget"),
+            (Error::PriceTriggerNotMet.0, "PriceTriggerNotMet"),
+            (Error::CampaignExpiredError.0, "CampaignExpiredError"),
+            (Error::IntervalNotElapsed.0, "IntervalNotElapsed"),
+            (Error::AirdropNotFound.0, "AirdropNotFound"),
+            (Error::AirdropAlreadyClaimed.0, "AirdropAlreadyClaimed"),
+            (Error::InvalidMerkleProof.0, "InvalidMerkleProof"),
+            (Error::AirdropExpired.0, "AirdropExpired"),
+            (Error::AirdropNotStarted.0, "AirdropNotStarted"),
+            (Error::TemplateNotFound.0, "TemplateNotFound"),
+            (Error::UpgradeUnauthorized.0, "UpgradeUnauthorized"),
+            (Error::MigrationFailed.0, "MigrationFailed"),
+            (Error::CampaignAlreadyPaused.0, "CampaignAlreadyPaused"),
+            (Error::CampaignNotPaused.0, "CampaignNotPaused"),
+            (Error::CampaignCompleted.0, "CampaignCompleted"),
+            (Error::CampaignCancelled.0, "CampaignCancelled"),
+            (Error::DynamicQuorumDisabled.0, "DynamicQuorumDisabled"),
+            (
+                Error::InsufficientParticipationHistory.0,
+                "InsufficientParticipationHistory",
+            ),
+            (Error::InvalidQuorumBounds.0, "InvalidQuorumBounds"),
+            (Error::MultiSigNotConfigured.0, "MultiSigNotConfigured"),
+            (Error::MultiSigProposalNotFound.0, "MultiSigProposalNotFound"),
+            (Error::MultiSigAlreadyApproved.0, "MultiSigAlreadyApproved"),
+            (Error::MultiSigProposalExecuted.0, "MultiSigProposalExecuted"),
+            (Error::MultiSigProposalCancelled.0, "MultiSigProposalCancelled"),
+            (Error::MultiSigThresholdNotMet.0, "MultiSigThresholdNotMet"),
+            (Error::NotASigner.0, "NotASigner"),
+            (Error::InvalidThreshold.0, "InvalidThreshold"),
+            (Error::MetadataNotSet.0, "MetadataNotSet"),
+            (Error::BurnScheduleNotFound.0, "BurnScheduleNotFound"),
+            (Error::BurnScheduleLocked.0, "BurnScheduleLocked"),
+            (Error::StorageMigrationAlreadyRun.0, "StorageMigrationAlreadyRun"),
+            (
+                Error::StorageMigrationNotRequired.0,
+                "StorageMigrationNotRequired",
+            ),
+            (Error::DividendDistributionFailed.0, "DividendDistributionFailed"),
+            (Error::DividendZeroHolders.0, "DividendZeroHolders"),
+            (Error::DividendOverflow.0, "DividendOverflow"),
+            (Error::DividendExceedsPool.0, "DividendExceedsPool"),
+            (Error::BurnScheduleAlreadyExecuted.0, "BurnScheduleAlreadyExecuted"),
+            (Error::BurnScheduleCancelled.0, "BurnScheduleCancelled"),
+            (Error::InvalidUnlockTime.0, "InvalidUnlockTime"),
+            (Error::PartialBatchFailure.0, "PartialBatchFailure"),
+            (Error::StreamDisputed.0, "StreamDisputed"),
+            (Error::StreamNotDisputed.0, "StreamNotDisputed"),
+            (Error::DisputeAlreadyRaised.0, "DisputeAlreadyRaised"),
+            (Error::CampaignFinalizationFailed.0, "CampaignFinalizationFailed"),
+            (Error::ProposalNotCancellable.0, "ProposalNotCancellable"),
+            (Error::BurnReentrancyDetected.0, "BurnReentrancyDetected"),
+            (Error::InvalidMetadataHash.0, "InvalidMetadataHash"),
+            (Error::MetadataHashMismatch.0, "MetadataHashMismatch"),
+            (Error::MilestoneUnauthorized.0, "MilestoneUnauthorized"),
+            (Error::MilestoneAlreadyVerified.0, "MilestoneAlreadyVerified"),
+            (Error::VaultOwnerChangePending.0, "VaultOwnerChangePending"),
+            (Error::VaultOwnerChangeNotFound.0, "VaultOwnerChangeNotFound"),
+            (
+                Error::VaultOwnerChangeAlreadyApproved.0,
+                "VaultOwnerChangeAlreadyApproved",
+            ),
+            (Error::DistributionNotFound.0, "DistributionNotFound"),
+            (Error::DistributionWindowClosed.0, "DistributionWindowClosed"),
+            (Error::DistributionWindowOpen.0, "DistributionWindowOpen"),
+            (Error::DistributionAlreadyClaimed.0, "DistributionAlreadyClaimed"),
+            (
+                Error::DistributionAlreadyReclaimed.0,
+                "DistributionAlreadyReclaimed",
+            ),
+            (Error::DistributionZeroSupply.0, "DistributionZeroSupply"),
+            (Error::CommitRevealSessionNotFound.0, "CommitRevealSessionNotFound"),
+            (Error::CommitWindowClosed.0, "CommitWindowClosed"),
+            (Error::RevealWindowClosed.0, "RevealWindowClosed"),
+            (Error::RevealWindowOpen.0, "RevealWindowOpen"),
+            (Error::AlreadyCommitted.0, "AlreadyCommitted"),
+            (Error::AlreadyRevealed.0, "AlreadyRevealed"),
+            (Error::CommitmentMismatch.0, "CommitmentMismatch"),
+            (Error::NoBidderCommitment.0, "NoBidderCommitment"),
+            (Error::NoValidReveals.0, "NoValidReveals"),
+            (Error::AlreadyFinalised.0, "AlreadyFinalised"),
+            (Error::TooManyBidders.0, "TooManyBidders"),
+            (Error::ComplianceRuleExists.0, "ComplianceRuleExists"),
+            (Error::ComplianceRuleNotFound.0, "ComplianceRuleNotFound"),
+            (Error::ComplianceCheckFailed.0, "ComplianceCheckFailed"),
+            (Error::FreezeCooldownActive.0, "FreezeCooldownActive"),
+            (Error::ContinuationAlreadyPending.0, "ContinuationAlreadyPending"),
+            (Error::NoContinuationPending.0, "NoContinuationPending"),
+            (
+                Error::ContinuationNotYetEligible.0,
+                "ContinuationNotYetEligible",
+            ),
+            (Error::ReservationNotFound.0, "ReservationNotFound"),
+            (Error::ReservationNotPending.0, "ReservationNotPending"),
+            (Error::ReservationNotYetStuck.0, "ReservationNotYetStuck"),
+            (Error::InvalidProof.0, "InvalidProof"),
+            (Error::VerificationUnavailable.0, "VerificationUnavailable"),
+            (Error::ProposalNotAtQueueFront.0, "ProposalNotAtQueueFront"),
+            (Error::VaultCircuitBreakerActive.0, "VaultCircuitBreakerActive"),
+            (Error::MetadataImmutable.0, "MetadataImmutable"),
+            (Error::DuplicateSigners.0, "DuplicateSigners"),
+            (Error::StakingPoolNotFound.0, "StakingPoolNotFound"),
+            (Error::StakingNotActive.0, "StakingNotActive"),
+            (Error::InvalidRewardRate.0, "InvalidRewardRate"),
+            (Error::InsufficientStake.0, "InsufficientStake"),
+            (Error::PoolAlreadyExists.0, "PoolAlreadyExists"),
+            (Error::PoolNotFound.0, "PoolNotFound"),
+            (Error::IdenticalTokens.0, "IdenticalTokens"),
+            (Error::ZeroLiquidity.0, "ZeroLiquidity"),
+            (Error::ZeroAmountIn.0, "ZeroAmountIn"),
+            (Error::ZeroAmountOut.0, "ZeroAmountOut"),
+            (Error::ZeroShares.0, "ZeroShares"),
+            (Error::InsufficientReserves.0, "InsufficientReserves"),
+            (Error::SharesExceedBalance.0, "SharesExceedBalance"),
+        ];
+
+        let documented = parse_error_docs(ERROR_DOCS);
+        assert!(
+            !documented.is_empty(),
+            "docs/ERROR_CODES.md must contain a markdown table of error codes"
+        );
+
+        // Every documented row must match a known constant.
+        for (code, name) in &documented {
+            let found = expected
+                .iter()
+                .find(|(c, n)| c == code && n == name)
+                .unwrap_or_else(|| {
+                    panic!(
+                        "docs/ERROR_CODES.md documents `{name}` = {code}, \
+                         which does not match any Error constant"
+                    )
+                });
+            assert_eq!(found.0, *code);
+        }
+
+        // Every constant must be documented.
+        for (code, name) in expected {
+            assert!(
+                documented.iter().any(|(c, n)| c == code && n == name),
+                "Error::{name} = {code} is missing from docs/ERROR_CODES.md"
+            );
+        }
+    }
+
+    /// Every code mapped by `Error::name()` must be documented, and the
+    /// documented name must agree with `Error::name()`.
+    #[test]
+    fn test_error_name_matches_docs() {
+        use super::Error;
+
+        let documented = parse_error_docs(ERROR_DOCS);
+        for (code, name) in &documented {
+            let mapped = Error(*code).name();
+            if mapped != "UnknownError" {
+                assert_eq!(
+                    mapped, name,
+                    "Error::name() for code {code} is `{mapped}` but docs say `{name}`"
+                );
+            }
+        }
     }
 }
 // ═══════════════════════════════════════════════════════════════════════
@@ -1647,6 +2545,32 @@ pub struct FractionalizationParams {
     pub total_supply: i128,
     pub token_name: String,
     pub token_symbol: String,
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Fee Update Governance Types (#1385)
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// A governance proposal for updating the factory fee structure.
+///
+/// Must pass quorum and wait for the timelock ETA before execution.
+/// Separate from the general proposal system for simplicity.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct FeeUpdateProposal {
+    pub proposal_id: u64,
+    pub proposer: Address,
+    pub new_base_fee: Option<i128>,
+    pub new_metadata_fee: Option<i128>,
+    pub proposed_at: u64,
+    /// Earliest ledger timestamp at which the proposal may be executed
+    pub eta: u64,
+    pub executed: bool,
+    pub cancelled: bool,
+    pub yes_votes: i128,
+    pub no_votes: i128,
+    pub quorum_required: i128,
+    pub queued: bool,
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

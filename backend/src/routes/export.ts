@@ -18,7 +18,7 @@ const exportQuerySchema = z.object({
     .refine((n) => n >= 1 && n <= 10_000, {
       message: "limit must be between 1 and 10000",
     })
-    .default("1000"),
+    .default(1000),
 });
 
 // ─── CSV helpers ───────────────────────────────────────────────────────────
@@ -26,10 +26,15 @@ const exportQuerySchema = z.object({
 /**
  * Escape a single CSV cell value.
  * Wraps in double-quotes and escapes embedded double-quotes per RFC 4180.
+ * Neutralizes formula-injection characters (=, +, -, @) by prefixing with '
+ * so spreadsheet applications treat the value as literal text.
  */
 function csvCell(value: unknown): string {
   if (value === null || value === undefined) return "";
-  const str = String(value);
+  let str = String(value);
+  if (/^\s*[=+\-@]/.test(str)) {
+    str = `'${str}`;
+  }
   if (str.includes(",") || str.includes('"') || str.includes("\n")) {
     return `"${str.replace(/"/g, '""')}"`;
   }
@@ -149,7 +154,7 @@ router.get("/tokens", async (req: Request, res: Response) => {
       errorResponse({
         code: "VALIDATION_ERROR",
         message: "Invalid query parameters",
-        details: parsed.error.errors,
+        details: parsed.error.issues,
       })
     );
   }
@@ -214,7 +219,7 @@ router.get("/burn-records", async (req: Request, res: Response) => {
       errorResponse({
         code: "VALIDATION_ERROR",
         message: "Invalid query parameters",
-        details: parsed.error.errors,
+        details: parsed.error.issues,
       })
     );
   }

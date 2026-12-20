@@ -1,196 +1,415 @@
 /**
- * Dividend Distribution API Routes
+ * Pull-model dividend distribution routes (#1759).
  *
- * POST   /api/dividends/pools          - Create a new dividend pool
- * GET    /api/dividends/pools          - List pools (filterable by tokenId, status)
- * GET    /api/dividends/pools/:poolId  - Get a single pool
- * DELETE /api/dividends/pools/:poolId  - Cancel a pool (funder only)
- * POST   /api/dividends/claim          - Claim dividends for a holder
- * GET    /api/dividends/claimable      - Check claimable amount for a holder
- * GET    /api/dividends/pools/:poolId/consistency - Verify snapshot consistency for admin
+ * The backend never holds a holder's or the admin's private key, so every
+ * write endpoint here returns an *unsigned* transaction XDR for the caller's
+ * wallet to sign — matching how other on-chain write paths in this API are
+ * expected to work once wired to a real signer (see the TODO in
+ * `batchTokenDeployService.callStellarDeploy`). `/submit` relays a
+ * caller-signed envelope back to the network.
  */
 
 import { Router, Request, Response } from "express";
-import {
-  createDividendPool,
-  claimDividend,
-  getHolderClaimable,
-  listDividendPools,
-  getDividendPool,
-  cancelDividendPool,
-  verifySnapshotConsistency,
-  CreatePoolSchema,
-  ClaimSchema,
-  ListPoolsSchema,
-} from "../services/dividendService";
+import { z } from "zod";
+import { authenticateAdmin } from "../middleware/auth";
+import { successResponse, errorResponse } from "../utils/response";
+import * as dividendService from "../services/dividendService";
 
 const router = Router();
 
-// ─── POST /api/dividends/pools ─────────────────────────────────────────────
+const STELLAR_ADDRESS_RE = /^[GC][A-Z2-7]{55}$/;
+const stellarAddress = z
+  .string()
+  .regex(STELLAR_ADDRESS_RE, "Invalid Stellar address");
+const amountString = z
+  .string()
+  .regex(/^\d+$/, "Amount must be a non-negative integer string");
+
+function handleServiceError(res: Response, err: unknown) {
+  const message = err instanceof Error ? err.message : "Unexpected error";
+  const status = /not\s*found/i.test(message) ? 404 : 400;
+  res.status(status).json(errorResponse({ code: "DIVIDEND_ERROR", message }));
+}
+
+// ── Write: build unsigned transactions ──────────────────────────────────────
+
+const initiateSchema = z.object({
+  admin: stellarAddress,
+  tokenIndex: z.number().int().nonnegative(),
+  asset: stellarAddress,
+  totalAmount: amountString,
+  claimDeadlineLedger: z.number().int().positive(),
+});
 
 /**
- * Create a new dividend pool.
- * Body: CreatePoolInput (see dividendService.ts)
+ * POST /api/dividends/initiate
+ * Admin-only: build an unsigned `initiate_distribution` transaction.
  */
-router.post("/pools", async (req: Request, res: Response) => {
-  const parsed = CreatePoolSchema.safeParse(req.body);
-  if (!parsed.success) {
-    return res.status(400).json({
-      success: false,
-      error: "Validation failed",
-      details: parsed.error.errors,
-    });
+router.post(
+  "/initiate",
+  authenticateAdmin,
+  async (req: Request, res: Response) => {
+    const parsed = initiateSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json(
+        errorResponse({
+          code: "INVALID_INPUT",
+          message: "Invalid request body",
+          details: parsed.error.issues,
+        })
+      );
+    }
+    try {
+      const tx = await dividendService.buildInitiateDistributionTx(parsed.data);
+      res.json(successResponse(tx));
+    } catch (err) {
+      handleServiceError(res, err);
+    }
   }
+);
 
-  try {
-    const pool = await createDividendPool(parsed.data);
-    return res.status(201).json({ success: true, data: pool });
-  } catch (err: unknown) {
-    const message = err instanceof Error ? err.message : "Unknown error";
-    const status = message.includes("not found") ? 404 : 400;
-    return res.status(status).json({ success: false, error: message });
-  }
+const claimSchema = z.object({
+  holder: stellarAddress,
+  distributionId: z.number().int().nonnegative(),
 });
-
-// ─── GET /api/dividends/pools ──────────────────────────────────────────────
 
 /**
- * List dividend pools.
- * Query: tokenId?, status?, page?, limit?
- */
-router.get("/pools", async (req: Request, res: Response) => {
-  const parsed = ListPoolsSchema.safeParse(req.query);
-  if (!parsed.success) {
-    return res.status(400).json({
-      success: false,
-      error: "Validation failed",
-      details: parsed.error.errors,
-    });
-  }
-
-  try {
-    const result = await listDividendPools(parsed.data);
-    return res.json({ success: true, ...result });
-  } catch (err: unknown) {
-    const message = err instanceof Error ? err.message : "Unknown error";
-    return res.status(500).json({ success: false, error: message });
-  }
-});
-
-// ─── GET /api/dividends/pools/:poolId ─────────────────────────────────────
-
-router.get("/pools/:poolId", async (req: Request, res: Response) => {
-  try {
-    const pool = await getDividendPool(req.params.poolId);
-    return res.json({ success: true, data: pool });
-  } catch (err: unknown) {
-    const message = err instanceof Error ? err.message : "Unknown error";
-    const status = message.includes("not found") ? 404 : 500;
-    return res.status(status).json({ success: false, error: message });
-  }
-});
-
-// ─── DELETE /api/dividends/pools/:poolId ──────────────────────────────────
-
-/**
- * Cancel a pool. Only the original funder can cancel.
- * Body: { requestedBy: string }
- */
-router.delete("/pools/:poolId", async (req: Request, res: Response) => {
-  const { requestedBy } = req.body as { requestedBy?: string };
-  if (!requestedBy) {
-    return res
-      .status(400)
-      .json({ success: false, error: "requestedBy is required" });
-  }
-
-  try {
-    const pool = await cancelDividendPool(req.params.poolId, requestedBy);
-    return res.json({ success: true, data: pool });
-  } catch (err: unknown) {
-    const message = err instanceof Error ? err.message : "Unknown error";
-    const status = message.includes("not found")
-      ? 404
-      : message.includes("Only")
-        ? 403
-        : 400;
-    return res.status(status).json({ success: false, error: message });
-  }
-});
-
-// ─── POST /api/dividends/claim ────────────────────────────────────────────
-
-/**
- * Claim dividends for a holder.
- * Body: ClaimInput (poolId, claimant, txHash)
+ * POST /api/dividends/claim
+ * Build an unsigned `claim_dividend` transaction for `holder`.
  */
 router.post("/claim", async (req: Request, res: Response) => {
-  const parsed = ClaimSchema.safeParse(req.body);
+  const parsed = claimSchema.safeParse(req.body);
   if (!parsed.success) {
-    return res.status(400).json({
-      success: false,
-      error: "Validation failed",
-      details: parsed.error.errors,
-    });
+    return res.status(400).json(
+      errorResponse({
+        code: "INVALID_INPUT",
+        message: "Invalid request body",
+        details: parsed.error.issues,
+      })
+    );
   }
-
   try {
-    const claim = await claimDividend(parsed.data);
-    return res.status(201).json({ success: true, data: claim });
-  } catch (err: unknown) {
-    const message = err instanceof Error ? err.message : "Unknown error";
-    const status = message.includes("not found")
-      ? 404
-      : message.includes("already claimed") || message.includes("not active")
-        ? 409
-        : 400;
-    return res.status(status).json({ success: false, error: message });
+    const tx = await dividendService.buildClaimDividendTx(parsed.data);
+    res.json(successResponse(tx));
+  } catch (err) {
+    handleServiceError(res, err);
   }
 });
 
-// ─── GET /api/dividends/claimable ─────────────────────────────────────────
+const reclaimSchema = z.object({
+  admin: stellarAddress,
+  distributionId: z.number().int().nonnegative(),
+});
 
 /**
- * Check claimable amount for a holder in a pool.
- * Query: poolId, claimant
+ * POST /api/dividends/reclaim
+ * Admin-only: build an unsigned `reclaim_unclaimed` transaction.
  */
-router.get("/claimable", async (req: Request, res: Response) => {
-  const { poolId, claimant } = req.query as {
-    poolId?: string;
-    claimant?: string;
-  };
-
-  if (!poolId || !claimant) {
-    return res
-      .status(400)
-      .json({ success: false, error: "poolId and claimant are required" });
+router.post(
+  "/reclaim",
+  authenticateAdmin,
+  async (req: Request, res: Response) => {
+    const parsed = reclaimSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json(
+        errorResponse({
+          code: "INVALID_INPUT",
+          message: "Invalid request body",
+          details: parsed.error.issues,
+        })
+      );
+    }
+    try {
+      const tx = await dividendService.buildReclaimUnclaimedTx(parsed.data);
+      res.json(successResponse(tx));
+    } catch (err) {
+      handleServiceError(res, err);
+    }
   }
+);
 
-  try {
-    const info = await getHolderClaimable(poolId, claimant);
-    return res.json({ success: true, data: info });
-  } catch (err: unknown) {
-    const message = err instanceof Error ? err.message : "Unknown error";
-    const status = message.includes("No snapshot") ? 404 : 500;
-    return res.status(status).json({ success: false, error: message });
-  }
-});
-
-// ─── GET /api/dividends/pools/:poolId/consistency (admin) ─────────────────
+const submitSchema = z.object({ signedXdr: z.string().min(1) });
 
 /**
- * Verify snapshot consistency for a pool (admin endpoint).
- * Checks that holder snapshots sum to the expected total supply.
+ * POST /api/dividends/submit
+ * Relay a caller-signed transaction envelope (from any of the three
+ * build endpoints above) to the network.
  */
-router.get("/pools/:poolId/consistency", async (req: Request, res: Response) => {
+router.post("/submit", async (req: Request, res: Response) => {
+  const parsed = submitSchema.safeParse(req.body);
+  if (!parsed.success) {
+    return res.status(400).json(
+      errorResponse({
+        code: "INVALID_INPUT",
+        message: "Invalid request body",
+        details: parsed.error.issues,
+      })
+    );
+  }
   try {
-    const result = await verifySnapshotConsistency(req.params.poolId);
-    return res.json({ success: true, data: result });
-  } catch (err: unknown) {
-    const message = err instanceof Error ? err.message : "Unknown error";
-    const status = message.includes("not found") ? 404 : 500;
-    return res.status(status).json({ success: false, error: message });
+    const result = await dividendService.submitSignedDividendTx(
+      parsed.data.signedXdr
+    );
+    res.json(successResponse(result));
+  } catch (err) {
+    handleServiceError(res, err);
   }
 });
+
+// ── Read: live on-chain queries ──────────────────────────────────────────────
+
+/**
+ * GET /api/dividends
+ * Total number of distributions initiated.
+ */
+router.get("/", async (_req: Request, res: Response) => {
+  try {
+    const count = await dividendService.getDistributionCount();
+    res.json(successResponse({ count }));
+  } catch (err) {
+    handleServiceError(res, err);
+  }
+});
+
+function parseDistributionId(req: Request, res: Response): number | null {
+  const id = Number(req.params.distributionId);
+  if (!Number.isInteger(id) || id < 0) {
+    res.status(400).json(
+      errorResponse({
+        code: "INVALID_INPUT",
+        message: "Invalid distribution id",
+      })
+    );
+    return null;
+  }
+  return id;
+}
+
+/**
+ * GET /api/dividends/:distributionId
+ * Live on-chain distribution record.
+ */
+router.get("/:distributionId", async (req: Request, res: Response) => {
+  const distributionId = parseDistributionId(req, res);
+  if (distributionId === null) return;
+  try {
+    const record = await dividendService.getDistribution(distributionId);
+    res.json(successResponse(record));
+  } catch (err) {
+    handleServiceError(res, err);
+  }
+});
+
+/**
+ * GET /api/dividends/:distributionId/claimed-total
+ * Running total of amounts claimed so far.
+ */
+router.get(
+  "/:distributionId/claimed-total",
+  async (req: Request, res: Response) => {
+    const distributionId = parseDistributionId(req, res);
+    if (distributionId === null) return;
+    try {
+      const claimedTotal =
+        await dividendService.getDividendClaimedTotal(distributionId);
+      res.json(successResponse({ distributionId, claimedTotal }));
+    } catch (err) {
+      handleServiceError(res, err);
+    }
+  }
+);
+
+/**
+ * GET /api/dividends/:distributionId/claimed/:holder
+ * Whether `holder` has already claimed this distribution.
+ */
+router.get(
+  "/:distributionId/claimed/:holder",
+  async (req: Request, res: Response) => {
+    const distributionId = parseDistributionId(req, res);
+    if (distributionId === null) return;
+    const { holder } = req.params;
+    if (!STELLAR_ADDRESS_RE.test(holder)) {
+      return res.status(400).json(
+        errorResponse({
+          code: "INVALID_INPUT",
+          message: "Invalid holder address",
+        })
+      );
+    }
+    try {
+      const claimed = await dividendService.hasClaimedDividend(
+        distributionId,
+        holder
+      );
+      res.json(successResponse({ distributionId, holder, claimed }));
+    } catch (err) {
+      handleServiceError(res, err);
+    }
+  }
+);
+
+/**
+ * GET /api/dividends/:distributionId/status/:holder
+ * Claimable amount and expiry for `holder`, read from the Prisma projection
+ * so callers can check eligibility without sending a transaction (#2207).
+ *
+ * 404 when the projection has no record of the distribution. An address the
+ * projection has never seen returns 200 with `status: "UNKNOWN"` and
+ * `claimableAmount: null`, not an error (see `getDividendClaimStatus`).
+ */
+router.get(
+  "/:distributionId/status/:holder",
+  async (req: Request, res: Response) => {
+    const distributionId = parseDistributionId(req, res);
+    if (distributionId === null) return;
+    const { holder } = req.params;
+    if (!STELLAR_ADDRESS_RE.test(holder)) {
+      return res.status(400).json(
+        errorResponse({
+          code: "INVALID_INPUT",
+          message: "Invalid holder address",
+        })
+      );
+    }
+    try {
+      const status = await dividendService.getDividendClaimStatus(
+        distributionId,
+        holder
+      );
+      if (!status) {
+        return res.status(404).json(
+          errorResponse({
+            code: "DISTRIBUTION_NOT_FOUND",
+            message: `Distribution ${distributionId} not found`,
+          })
+        );
+      }
+      res.json(successResponse(status));
+    } catch (err) {
+      handleServiceError(res, err);
+    }
+  }
+);
+
+// ── Read: paginated reporting (Prisma projection) ───────────────────────────
+
+const pageQuerySchema = z.object({
+  limit: z.coerce.number().int().min(1).max(100).optional(),
+  cursor: z.string().optional(),
+});
+
+/**
+ * GET /api/dividends/:distributionId/claims?limit=25&cursor=...
+ * Paginated claim history, most recent first.
+ */
+router.get("/:distributionId/claims", async (req: Request, res: Response) => {
+  const distributionId = parseDistributionId(req, res);
+  if (distributionId === null) return;
+  const parsedQuery = pageQuerySchema.safeParse(req.query);
+  if (!parsedQuery.success) {
+    return res.status(400).json(
+      errorResponse({
+        code: "INVALID_INPUT",
+        message: "Invalid pagination params",
+      })
+    );
+  }
+  try {
+    const page = await dividendService.listClaimsForDistribution(
+      distributionId,
+      parsedQuery.data
+    );
+    res.json(successResponse(page));
+  } catch (err) {
+    handleServiceError(res, err);
+  }
+});
+
+/**
+ * GET /api/dividends/:distributionId/holders?limit=25&cursor=...
+ * Paginated per-holder claim snapshot (best-effort — see the KNOWN GAP note
+ * in dividendService.ts: this only covers holders who have claimed).
+ */
+router.get("/:distributionId/holders", async (req: Request, res: Response) => {
+  const distributionId = parseDistributionId(req, res);
+  if (distributionId === null) return;
+  const parsedQuery = pageQuerySchema.safeParse(req.query);
+  if (!parsedQuery.success) {
+    return res.status(400).json(
+      errorResponse({
+        code: "INVALID_INPUT",
+        message: "Invalid pagination params",
+      })
+    );
+  }
+  try {
+    const page = await dividendService.listHolderSnapshotsForDistribution(
+      distributionId,
+      parsedQuery.data
+    );
+    res.json(successResponse(page));
+  } catch (err) {
+    handleServiceError(res, err);
+  }
+});
+
+// ── Event ingestion (internal — mirrors POST /api/governance/events/ingest) ─
+
+const ingestSchema = z.object({
+  events: z.array(
+    z.object({
+      topic: z.string(),
+      topicValues: z.array(z.unknown()),
+      data: z.array(z.unknown()),
+      txHash: z.string(),
+      ledger: z.number(),
+      ledgerCloseTime: z.string(),
+    })
+  ),
+});
+
+/**
+ * POST /api/dividends/events/ingest
+ * Internal: ingest decoded div_ini1 / div_clm1 / div_rcl1 events into the
+ * Prisma projection.
+ */
+router.post(
+  "/events/ingest",
+  authenticateAdmin,
+  async (req: Request, res: Response) => {
+    const parsed = ingestSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json(
+        errorResponse({
+          code: "INVALID_INPUT",
+          message: "Invalid request body",
+          details: parsed.error.issues,
+        })
+      );
+    }
+
+    const results = [];
+    for (const event of parsed.data.events) {
+      try {
+        await dividendService.ingestDividendEvent(event);
+        results.push({
+          success: true,
+          topic: event.topic,
+          txHash: event.txHash,
+        });
+      } catch (err) {
+        results.push({
+          success: false,
+          topic: event.topic,
+          txHash: event.txHash,
+          error: err instanceof Error ? err.message : "Unknown error",
+        });
+      }
+    }
+
+    res.json(successResponse({ processed: results.length, results }));
+  }
+);
 
 export default router;

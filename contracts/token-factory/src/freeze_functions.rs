@@ -1,4 +1,4 @@
-use crate::{storage, types::Error};
+use crate::{events, storage, types::Error};
 use soroban_sdk::{symbol_short, Address, Env};
 
 /// Freeze an address for a specific token
@@ -44,7 +44,7 @@ pub fn freeze_address(
     let token_info = match storage::get_token_info_by_address(env, token_address) {
         Some(info) => info,
         None => {
-            events::emit_error_detail(env, Error::TokenNotFound as u32, 0);
+            events::emit_error_detail(env, Error::TokenNotFound.0, 0);
             return Err(Error::TokenNotFound);
         }
     };
@@ -61,18 +61,24 @@ pub fn freeze_address(
 
     // Verify freeze is enabled for this token
     if !token_info.freeze_enabled {
-        events::emit_error_detail(env, Error::Unauthorized as u32, token_info.token_index as i128);
+        events::emit_error_detail(env, Error::Unauthorized.0, 0);
         return Err(Error::Unauthorized);
     }
 
     // Check if address is already frozen
     if storage::is_address_frozen(env, token_address, address_to_freeze) {
-        events::emit_error_detail(env, Error::InvalidParameters as u32, 1); // 1 = already frozen
+        events::emit_error_detail(env, Error::InvalidParameters.0, 1); // 1 = already frozen
         return Err(Error::InvalidParameters);
     }
 
     // Freeze the address
     storage::set_address_frozen(env, token_address, address_to_freeze, true);
+    storage::set_freeze_timestamp(
+        env,
+        token_address,
+        address_to_freeze,
+        env.ledger().timestamp(),
+    );
 
     // Emit freeze event
     env.events().publish(
@@ -130,7 +136,7 @@ pub fn unfreeze_address(
     let token_info = match storage::get_token_info_by_address(env, token_address) {
         Some(info) => info,
         None => {
-            events::emit_error_detail(env, Error::TokenNotFound as u32, 0);
+            events::emit_error_detail(env, Error::TokenNotFound.0, 0);
             return Err(Error::TokenNotFound);
         }
     };
@@ -147,14 +153,23 @@ pub fn unfreeze_address(
 
     // Verify freeze is enabled for this token
     if !token_info.freeze_enabled {
-        events::emit_error_detail(env, Error::Unauthorized as u32, token_info.token_index as i128);
+        events::emit_error_detail(env, Error::Unauthorized.0, 0);
         return Err(Error::Unauthorized);
     }
 
     // Check if address is actually frozen
     if !storage::is_address_frozen(env, token_address, address_to_unfreeze) {
-        events::emit_error_detail(env, Error::InvalidParameters as u32, 2); // 2 = not frozen
+        events::emit_error_detail(env, Error::InvalidParameters.0, 2); // 2 = not frozen
         return Err(Error::InvalidParameters);
+    }
+
+    // Check freeze cooldown grace period
+    let cooldown = storage::get_freeze_cooldown(env, token_address);
+    if cooldown > 0 {
+        let freeze_ts = storage::get_freeze_timestamp(env, token_address, address_to_unfreeze);
+        if env.ledger().timestamp() < freeze_ts + cooldown {
+            return Err(Error::FreezeCooldownActive);
+        }
     }
 
     // Unfreeze the address
@@ -186,53 +201,32 @@ pub fn is_frozen(env: &Env, token_address: &Address, address: &Address) -> bool 
     storage::is_address_frozen(env, token_address, address)
 }
 
-/// Toggle freeze capability for a token (creator only)
-///
-/// Allows token creator to enable or disable freeze functionality.
-/// Once disabled, it can be re-enabled by the creator.
-///
-/// # Arguments
-/// * `env` - The contract environment
-/// * `token_address` - The token contract address
-/// * `admin` - The token admin address (must be token creator)
-/// * `enabled` - Whether to enable or disable freeze
-///
-/// # Errors
-/// * `ContractPaused` - If contract is paused
-/// * `Unauthorized` - If caller is not the token creator
-/// * `TokenNotFound` - If token doesn't exist
-pub fn set_freeze_enabled(
+/// Configure the unfreeze cooldown grace period for a token (creator/admin only)
+pub fn set_freeze_cooldown(
     env: &Env,
     token_address: &Address,
     admin: &Address,
-    enabled: bool,
+    cooldown_seconds: u64,
 ) -> Result<(), Error> {
-    // Check if contract is paused
     if storage::is_paused(env) {
         return Err(Error::ContractPaused);
     }
-
-    // Require admin authorization
     admin.require_auth();
-
-    // Get token info
-    let mut token_info =
+    let token_info =
         storage::get_token_info_by_address(env, token_address).ok_or(Error::TokenNotFound)?;
-
-    // Verify admin is the token creator
-    if token_info.creator != *admin {
+    let governance = storage::get_governance(env);
+    if let Some(gov_addr) = governance {
+        if *admin != gov_addr {
+            return Err(Error::Unauthorized);
+        }
+    } else if token_info.creator != *admin {
         return Err(Error::Unauthorized);
     }
-
-    // Update freeze setting
-    token_info.freeze_enabled = enabled;
-    storage::set_token_info_by_address(env, token_address, &token_info);
-
-    // Emit event
-    env.events().publish(
-        (symbol_short!("frz_set"), token_address.clone()),
-        (admin.clone(), enabled, env.ledger().timestamp()),
-    );
-
+    storage::set_freeze_cooldown(env, token_address, cooldown_seconds);
     Ok(())
+}
+
+/// Get the unfreeze cooldown grace period for a token
+pub fn get_freeze_cooldown(env: &Env, token_address: &Address) -> u64 {
+    storage::get_freeze_cooldown(env, token_address)
 }

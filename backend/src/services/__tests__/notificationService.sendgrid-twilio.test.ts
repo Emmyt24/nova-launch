@@ -312,6 +312,68 @@ describe("SendGrid email provider", () => {
     expect(htmlContent.value).toContain("Your token MYTKN is live");
     expect(htmlContent.value).toContain("GABC123");
   });
+
+  it("escapes regex metacharacters in metadata keys to prevent template injection (Issue #1978)", async () => {
+    successAxios(202);
+    const svc = makeService();
+
+    // Metadata key with regex special characters
+    const result = await svc.send({
+      targets: [{ type: "EMAIL", destination: "user@example.com" }],
+      payload: {
+        message: "Template test",
+        subject: "Test Event",
+        metadata: {
+          templateKey: "TOKEN_DEPLOYED",
+          "key(with)special*chars": "value123",
+          "bracket[test]": "content",
+          "dot.separator": "dotted",
+        },
+      },
+    });
+
+    // Should not throw and should succeed
+    expect(result[0].success).toBe(true);
+
+    // Verify the mocked template was called and rendered
+    const body = mockedPost.mock.calls[0][1] as any;
+    expect(body).toBeDefined();
+
+    // The rendered template should contain the message (original placeholder)
+    const htmlContent = body.content?.find((c: any) => c.type === "text/html");
+    expect(htmlContent?.value).toContain("Template test");
+  });
+
+  it("handles metadata keys with regex quantifiers without corrupting placeholders", async () => {
+    successAxios(202);
+    const svc = makeService();
+
+    // Test with various regex special characters
+    const result = await svc.send({
+      targets: [{ type: "EMAIL", destination: "user@example.com" }],
+      payload: {
+        message: "Important: Keep this text",
+        subject: "Security Test",
+        metadata: {
+          templateKey: "TOKEN_DEPLOYED",
+          "amount*": "100", // asterisk (quantifier)
+          "count+": "5", // plus (quantifier)
+          "id?": "abc", // question mark (optional)
+          "pattern|alt": "test", // pipe (alternation)
+          "group(a)": "value", // parens (grouping)
+          "escape\\test": "ok", // backslash
+        },
+      },
+    });
+
+    expect(result[0].success).toBe(true);
+
+    // The original message placeholder should still be intact in the output
+    const body = mockedPost.mock.calls[0][1] as any;
+    const htmlContent = body.content?.find((c: any) => c.type === "text/html");
+    // Our mocked template includes {{message}}, which should be rendered
+    expect(htmlContent?.value).toContain("Important: Keep this text");
+  });
 });
 
 // ---------------------------------------------------------------------------
@@ -603,5 +665,50 @@ describe("registerChannel duplicate guard", () => {
     expect(() => svc.registerChannel("EMAIL", vi.fn() as any)).toThrow(
       /Notification channel handler already registered for EMAIL/
     );
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Circuit breaker integration
+// ---------------------------------------------------------------------------
+
+describe("SendGrid circuit breaker", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    setEnv({
+      SENDGRID_API_KEY: "SG.fake-key-for-tests",
+      NODE_ENV: "test",
+      MAX_RETRIES: "3",
+    });
+    delete process.env.NOTIFICATION_EMAIL_API_URL;
+  });
+  afterEach(restoreEnv);
+
+  it("opens after repeated exhausted deliveries and fails fast without calling the provider", async () => {
+    failAxios(500);
+    const svc = makeService();
+
+    // Each send exhausts 3 retries (failureThreshold for this breaker is 5).
+    // Use a distinct destination per call so the rate limiter doesn't
+    // suppress these as duplicate sends.
+    for (let i = 0; i < 5; i++) {
+      const result = await svc.send({
+        targets: [{ type: "EMAIL", destination: `user${i}@example.com` }],
+        payload: { message: "trip the breaker", subject: `event-${i}` },
+      });
+      expect(result[0].success).toBe(false);
+    }
+
+    expect(mockedPost).toHaveBeenCalledTimes(15); // 5 deliveries x 3 attempts each
+
+    // The 6th delivery should fail immediately — circuit is now open.
+    const result = await svc.send({
+      targets: [{ type: "EMAIL", destination: "user-after-trip@example.com" }],
+      payload: { message: "should not reach the provider", subject: "event-trip" },
+    });
+
+    expect(result[0].success).toBe(false);
+    expect(result[0].error).toContain("Circuit breaker is open");
+    expect(mockedPost).toHaveBeenCalledTimes(15); // unchanged — no new attempt was made
   });
 });

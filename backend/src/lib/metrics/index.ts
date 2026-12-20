@@ -1,13 +1,10 @@
 /**
- * Metrics re-export shim.
+ * Real Prometheus metrics implementation for the backend.
  *
- * The canonical implementation lives in `monitoring/metrics/prometheus-config.ts`
- * (workspace root). This shim re-exports everything from there so that backend
- * source files can import from a path that stays within `src/` and is therefore
- * compatible with the TypeScript `rootDir: "./src"` constraint.
- *
- * If you ever move the monitoring package to a separate npm workspace, update
- * only this file.
+ * This is the canonical, single source of truth for application metrics.
+ * All services should import from this module — never from a stub or
+ * secondary metrics module — so their metrics actually reach the registry
+ * exposed by `createMetricsMiddleware()` / the `/metrics` endpoint.
  */
 
 // prom-client is a direct dependency of the backend (see package.json).
@@ -328,6 +325,20 @@ export const eventsProcessedTotal = new Counter({
   registers: [register],
 });
 
+/**
+ * Counts occurrences of the `campaign.event_reordered` projection event —
+ * emitted whenever the campaign event buffer (see
+ * `services/campaignEventBuffer.ts`) detects that an incoming Stellar event
+ * arrived out of ledger order for its campaign stream and had to be held
+ * back / reordered before being applied to the projection.
+ */
+export const campaignEventReorderedTotal = new Counter({
+  name: "campaign_event_reordered_total",
+  help: "Total number of campaign projection events buffered due to out-of-order ledger delivery (campaign.event_reordered)",
+  labelNames: ["event_type", "reason"],
+  registers: [register],
+});
+
 // ---------------------------------------------------------------------------
 // Webhook Metrics
 // ---------------------------------------------------------------------------
@@ -369,6 +380,49 @@ export const webhookDeliveryLatency = new Histogram({
   help: "End-to-end latency from event trigger to final delivery outcome in seconds",
   labelNames: ["outcome", "attempt_count"],
   buckets: [0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60],
+  registers: [register],
+});
+
+/**
+ * Configured concurrency of the webhook delivery worker pool
+ * (WEBHOOK_WORKER_CONCURRENCY). Reported as a gauge so it shows up
+ * alongside live queue depth even though it rarely changes at runtime.
+ */
+export const webhookDeliveryWorkerPoolSize = new Gauge({
+  name: "webhook_delivery_worker_pool_size",
+  help: "Configured concurrency of the webhook delivery worker pool",
+  registers: [register],
+});
+
+/**
+ * Number of webhook deliveries currently waiting for a free worker slot
+ * in the delivery pool (i.e. not yet dispatched).
+ */
+export const webhookDeliveryQueueDepth = new Gauge({
+  name: "webhook_delivery_queue_depth",
+  help: "Current number of queued webhook deliveries awaiting a free worker slot",
+  registers: [register],
+});
+
+/**
+ * Deliveries that exhausted all retries and were routed to the
+ * dead-letter store (see `webhookDeadLetterService`).
+ */
+export const webhookDeadLetterTotal = new Counter({
+  name: "webhook_dead_letters_total",
+  help: "Total number of webhook deliveries routed to the dead-letter store after exhausting retries",
+  labelNames: ["event_type"],
+  registers: [register],
+});
+
+// ---------------------------------------------------------------------------
+// Notification Metrics
+// ---------------------------------------------------------------------------
+
+export const notificationDeliveryTotal = new Counter({
+  name: "notification_deliveries_total",
+  help: "Total number of notification delivery attempts",
+  labelNames: ["channel", "status"],
   registers: [register],
 });
 
@@ -440,29 +494,66 @@ export class IntegrationMetrics {
     txConfirmationDuration.observe({ network, status }, durationSeconds);
   }
 
-  static recordIngestionLag(eventType: string, lagSeconds: number): void {
+  /**
+   * Accepts either a precomputed lag in seconds, or a ledger close time
+   * (ISO string / anything `Date` can parse), from which the lag is
+   * derived as `now() - ledgerCloseTime`.
+   */
+  static recordIngestionLag(eventType: string, lag: number | string): void {
+    const lagSeconds =
+      typeof lag === "number"
+        ? lag
+        : Math.max(0, (Date.now() - new Date(lag).getTime()) / 1000);
     eventIngestionLag.observe({ event_type: eventType }, lagSeconds);
   }
 
   static recordEventProcessed(
     eventType: string,
-    status: "success" | "failure"
+    status: "success" | "failure" | "error" | "unsupported"
   ): void {
     eventsProcessedTotal.inc({ event_type: eventType, status });
   }
 
-  static recordWebhookDelivery(
-    status: "success" | "failure",
+  /**
+   * Emits the `campaign.event_reordered` metric. Call this whenever the
+   * campaign event buffer holds back an out-of-order event (ledger sequence
+   * lower than the last-applied sequence for that campaign stream) so it can
+   * be replayed in the correct order, or flushes a buffer window that was
+   * never fully back in order before the buffer timeout elapsed.
+   */
+  static recordCampaignEventReordered(
     eventType: string,
-    durationSeconds: number,
-    isRetry = false
+    reason: "out_of_order" | "timeout_flush" = "out_of_order"
   ): void {
+    campaignEventReorderedTotal.inc({ event_type: eventType, reason });
+  }
+
+  static recordWebhookDelivery(
+    eventType: string,
+    outcome: "success" | "failed" | "exhausted",
+    durationMs: number,
+    retries = 0
+  ): void {
+    const status = outcome === "success" ? "success" : "failure";
     webhookDeliveryTotal.inc({ status, event_type: eventType });
     webhookDeliveryDuration.observe(
       { status, event_type: eventType },
-      durationSeconds
+      durationMs / 1000
     );
-    if (isRetry) webhookRetryTotal.inc({ event_type: eventType });
+    if (retries > 0) {
+      webhookRetryTotal.inc({ event_type: eventType }, retries);
+    }
+  }
+
+  static recordWebhookDeadLetter(eventType: string): void {
+    webhookDeadLetterTotal.inc({ event_type: eventType });
+  }
+
+  static recordNotificationDelivery(
+    channel: string,
+    status: "success" | "failed"
+  ): void {
+    notificationDeliveryTotal.inc({ channel, status });
   }
 }
 
@@ -610,6 +701,11 @@ export class MetricsCollector {
     jobQueueSize.set({ queue_name: queueName }, size);
   }
 
+  static updateWebhookWorkerPool(poolSize: number, queueDepth: number): void {
+    webhookDeliveryWorkerPoolSize.set(poolSize);
+    webhookDeliveryQueueDepth.set(queueDepth);
+  }
+
   static updateErrorRate(component: string, rate: number): void {
     errorRate.set({ component }, rate);
   }
@@ -628,9 +724,11 @@ export function createMetricsMiddleware() {
       const durationNs = process.hrtime.bigint() - start;
       const durationSeconds = Number(durationNs) / 1e9;
 
-      // Normalise route: use express matched route or fall back to path
-      const route =
-        (req.route?.path as string | undefined) ?? req.path ?? "unknown";
+      // Never use raw req.path here: path parameters create unbounded Prometheus labels.
+      const matchedRoute = req.route?.path as string | undefined;
+      const route = matchedRoute
+        ? `${req.baseUrl ?? ""}${matchedRoute}`
+        : "unmatched";
       const method = req.method ?? "UNKNOWN";
       const statusCode = res.statusCode;
 

@@ -12,6 +12,8 @@ import {
 } from './vaultEventParser';
 import { EventCursorStore } from './eventCursorStore';
 import { isRetryableError, sleep } from '../stellar-service-integration/rate-limiter';
+import { findNearestUsableSnapshotLedger, restoreAllProjectionSnapshots } from './projectionSnapshot';
+import { logger } from '../lib/logger';
 
 const _env = validateEnv();
 const HORIZON_URL = _env.STELLAR_HORIZON_URL;
@@ -25,9 +27,16 @@ interface StellarEvent {
   id: string;
   paging_token: string;
   topic: string[];
-  value: any;
+  value: unknown;
   in_successful_contract_call: boolean;
   transaction_hash: string;
+}
+
+interface HorizonEventsQueryParams {
+  limit: number;
+  order: string;
+  type: string;
+  cursor?: string;
 }
 
 interface ReplayOptions {
@@ -109,9 +118,10 @@ export class EventReplayService {
         cursor = await this.cursorStore.load();
       }
 
-      console.log(
-        `[EventReplay] Starting replay from ledger ${startLedger || 'stored cursor'}, batch size: ${batchSize}`,
-      );
+      logger.info('[EventReplay] Starting replay', {
+        startLedger: startLedger ?? 'stored cursor',
+        batchSize,
+      });
 
       let hasMore = true;
       while (hasMore) {
@@ -149,9 +159,10 @@ export class EventReplayService {
               const errorMsg = err instanceof Error ? err.message : String(err);
               errors.push({ ledger: event.ledger, error: errorMsg });
               eventsSkipped++;
-              console.warn(
-                `[EventReplay] Error processing event at ledger ${event.ledger}: ${errorMsg}`,
-              );
+              logger.warn('[EventReplay] Error processing event', {
+                ledger: event.ledger,
+                error: err instanceof Error ? err.message : String(err),
+              });
             }
           }
 
@@ -166,7 +177,10 @@ export class EventReplayService {
           }
         } catch (err) {
           const errorMsg = err instanceof Error ? err.message : String(err);
-          console.error(`[EventReplay] Batch fetch failed: ${errorMsg}`);
+          logger.error('[EventReplay] Batch fetch failed', {
+            ledger: currentLedger,
+            error: err instanceof Error ? err.message : String(err),
+          });
           errors.push({ ledger: currentLedger, error: `Batch fetch: ${errorMsg}` });
           hasMore = false;
         }
@@ -175,7 +189,7 @@ export class EventReplayService {
       // Persist cursor if not dry-run
       if (!dryRun && finalCursor) {
         await this.cursorStore.save(finalCursor);
-        console.log(`[EventReplay] Cursor persisted: ${finalCursor}`);
+        logger.info('[EventReplay] Cursor persisted', { finalCursor });
       }
 
       const duration = Date.now() - startTime;
@@ -189,15 +203,39 @@ export class EventReplayService {
         duration,
       };
 
-      console.log(
-        `[EventReplay] Completed: ${eventsProcessed} processed, ${eventsSkipped} skipped in ${duration}ms`,
-      );
+      logger.info('[EventReplay] Completed', {
+        eventsProcessed,
+        eventsSkipped,
+        duration,
+      });
 
       return result;
     } catch (err) {
       const errorMsg = err instanceof Error ? err.message : String(err);
       throw new Error(`Event replay failed: ${errorMsg}`);
     }
+  }
+
+  /**
+   * Replays up to `targetLedger`, resuming from the nearest usable
+   * cross-projection snapshot (see `projectionSnapshot.ts`) instead of
+   * always replaying from ledger zero. Falls back to a full replay from
+   * origin if no complete snapshot set exists at or before `targetLedger`.
+   */
+  async replayFromLedger(
+    targetLedger: number,
+    options: Omit<ReplayOptions, 'startLedger' | 'endLedger'> = {},
+  ): Promise<ReplayResult> {
+    const snapshotLedger = await findNearestUsableSnapshotLedger(this.prisma, targetLedger);
+
+    if (snapshotLedger !== null) {
+      logger.info('[EventReplay] Resuming from snapshot', { snapshotLedger, targetLedger });
+      await restoreAllProjectionSnapshots(this.prisma, snapshotLedger);
+      return this.replay({ ...options, startLedger: snapshotLedger + 1, endLedger: targetLedger });
+    }
+
+    logger.info('[EventReplay] No usable snapshot found, replaying from origin', { targetLedger });
+    return this.replay({ ...options, endLedger: targetLedger });
   }
 
   /**
@@ -213,7 +251,7 @@ export class EventReplayService {
 
     for (let attempt = 0; attempt <= maxRetries; attempt++) {
       try {
-        const params: any = {
+        const params: HorizonEventsQueryParams = {
           limit,
           order: 'asc',
           type: 'contract',
@@ -239,9 +277,11 @@ export class EventReplayService {
 
         if (attempt < maxRetries) {
           const delay = retryDelayMs * Math.pow(2, attempt);
-          console.warn(
-            `[EventReplay] Fetch failed (attempt ${attempt + 1}/${maxRetries + 1}), retrying in ${delay}ms`,
-          );
+          logger.warn('[EventReplay] Fetch failed, retrying', {
+            attempt: attempt + 1,
+            maxRetries: maxRetries + 1,
+            delay,
+          });
           await sleep(delay);
         }
       }
@@ -264,8 +304,16 @@ export class EventReplayService {
     const topic = event.topic[0];
 
     // Token events
-    if (topic === 'tok_reg' || topic === 'tok_burn' || topic === 'adm_burn') {
-      await this.tokenEventParser.parseEvent(event as any);
+    if (
+      topic === 'tok_reg' ||
+      topic === 'tok_burn' ||
+      topic === 'adm_burn' ||
+      topic === 'fee_chg' ||
+      topic === 'fee_chg_v2' ||
+      topic === 'allowlist' ||
+      topic === 'allowlist_v2'
+    ) {
+      await this.tokenEventParser.parseEvent(event);
       return;
     }
 
@@ -273,38 +321,39 @@ export class EventReplayService {
     if (
       topic.includes('prop_create') ||
       topic.includes('vote') ||
-      topic.includes('prop_exec')
+      topic.includes('prop_exec') ||
+      topic.includes('prop_snap')
     ) {
-      await this.governanceParser.parseEvent(event as any);
+      await this.governanceParser.parseEvent(event);
       return;
     }
 
     // Stream events
     if (topic === 'stream_create' || topic === 'stream_claim' || topic === 'stream_cancel') {
-      await this.streamEventParser.parseEvent(event as any);
+      await this.streamEventParser.parseEvent(event);
       return;
     }
 
     // Vault events
     if (topic === 'vault_created') {
-      await parseVaultCreatedEvent(this.prisma, event as any);
+      await parseVaultCreatedEvent(this.prisma, event);
       return;
     }
     if (topic === 'vault_claimed') {
-      await parseVaultClaimedEvent(this.prisma, event as any);
+      await parseVaultClaimedEvent(this.prisma, event);
       return;
     }
     if (topic === 'vault_cancelled') {
-      await parseVaultCancelledEvent(this.prisma, event as any);
+      await parseVaultCancelledEvent(this.prisma, event);
       return;
     }
     if (topic === 'vault_metadata_updated') {
-      await parseVaultMetadataUpdatedEvent(this.prisma, event as any);
+      await parseVaultMetadataUpdatedEvent(this.prisma, event);
       return;
     }
 
     // Unknown event type - log but don't fail
-    console.debug(`[EventReplay] Skipping unknown event type: ${topic}`);
+    logger.debug('[EventReplay] Skipping unknown event type', { topic });
   }
 
   /**
@@ -325,7 +374,7 @@ export class EventReplayService {
    * WARNING: Destructive operation. Use with caution.
    */
   async clearAndRebuild(options: ReplayOptions = {}): Promise<ReplayResult> {
-    console.warn('[EventReplay] Clearing all projections...');
+    logger.warn('[EventReplay] Clearing all projections');
 
     // Clear all projection tables
     await this.prisma.$transaction([
@@ -339,7 +388,7 @@ export class EventReplayService {
       this.prisma.campaignAuditTrail.deleteMany(),
     ]);
 
-    console.log('[EventReplay] Projections cleared. Starting replay...');
+    logger.info('[EventReplay] Projections cleared, starting replay');
 
     // Reset cursor to origin
     const originCursor = process.env.STELLAR_CURSOR_ORIGIN || null;

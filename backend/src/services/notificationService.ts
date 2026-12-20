@@ -8,10 +8,19 @@
  *   2. Else if NOTIFICATION_EMAIL_API_URL is set → use generic HTTP adapter (legacy)
  *   3. Else → log warning and return unconfigured error
  *
+ * Each provider reads its required env vars into locals and validates them
+ * explicitly before issuing a request. A missing credential yields a failed
+ * AttemptResult with a descriptive, non-secret error instead of proceeding
+ * with `undefined`. Credential values are never logged or echoed in errors.
+ *
  * Provider strategy (SMS):
  *   1. If TWILIO_ACCOUNT_SID + TWILIO_AUTH_TOKEN are set → use Twilio REST API
  *   2. Else if NOTIFICATION_SMS_API_URL is set → use generic HTTP adapter (legacy)
  *   3. Else → log warning and return unconfigured error
+ *
+ * Each SMS provider re-validates its required configuration at send time and
+ * returns a failed AttemptResult naming the missing variable (never its value)
+ * instead of proceeding with `undefined` credentials.
  *
  * Delivery failures are retried with exponential backoff via WebhookRetryService.
  * PII (email address / phone number) is masked in all log output.
@@ -25,7 +34,7 @@ import { readFileSync } from "fs";
 import { join } from "path";
 import webhookDeliveryService from "./webhookDeliveryService";
 import { WebhookRetryService } from "./webhookRetry";
-import type { AttemptResult } from "./webhookRetry";
+import type { AttemptResult, RetryOutcome } from "./webhookRetry";
 import {
   NotificationChannelType,
   NotificationPayload,
@@ -33,7 +42,12 @@ import {
   NotificationResult,
   NotificationTarget,
 } from "../types/notification";
-import { IntegrationMetrics } from "../monitoring/metrics/prometheus-config";
+import { IntegrationMetrics } from "../lib/metrics";
+import { escapeHtml } from "../middleware/freeTextSanitization";
+import { CircuitBreaker, CircuitBreakerOpenError, registerCircuitBreaker } from "../lib/circuitBreaker";
+import { getNotificationPreferences, isNotificationChannelEnabled } from "./notificationPreferences";
+import { getExplorerUrl, getTxUrl, getContractUrl } from "../config/explorer";
+import { logger } from "../lib/logger";
 
 // ---------------------------------------------------------------------------
 // Constants
@@ -127,7 +141,11 @@ function renderTemplate(
   }
   let html = templateCache.get(key)!;
   for (const [k, v] of Object.entries(vars)) {
-    html = html.replace(new RegExp(`\\{\\{${k}\\}\\}`, "g"), v ?? "");
+    // Values include user free text (token names, proposal titles) — escape
+    // at this HTML output boundary (#2210). A function replacement keeps `$`
+    // sequences in the value from being treated as replacement patterns.
+    const escaped = escapeHtml(v);
+    html = html.replace(new RegExp(`\\{\\{${k}\\}\\}`, "g"), () => escaped);
   }
   return html;
 }
@@ -167,9 +185,10 @@ export function isEmailEnabled(): boolean {
   const hasSendGrid = Boolean(process.env.SENDGRID_API_KEY);
   const hasLegacy = Boolean(process.env.NOTIFICATION_EMAIL_API_URL);
   if (!hasSendGrid && !hasLegacy) {
-    console.warn(
-      "[NotificationService] EMAIL channel called but no provider is configured. " +
-        "Set SENDGRID_API_KEY (recommended) or NOTIFICATION_EMAIL_API_URL."
+    logger.warn(
+      "EMAIL channel called but no provider is configured. " +
+        "Set SENDGRID_API_KEY (recommended) or NOTIFICATION_EMAIL_API_URL.",
+      { channel: "EMAIL" }
     );
     return false;
   }
@@ -183,9 +202,10 @@ export function isSmsEnabled(): boolean {
     Boolean(process.env.TWILIO_AUTH_TOKEN);
   const hasLegacy = Boolean(process.env.NOTIFICATION_SMS_API_URL);
   if (!hasTwilio && !hasLegacy) {
-    console.warn(
-      "[NotificationService] SMS channel called but no provider is configured. " +
-        "Set TWILIO_ACCOUNT_SID + TWILIO_AUTH_TOKEN (recommended) or NOTIFICATION_SMS_API_URL."
+    logger.warn(
+      "SMS channel called but no provider is configured. " +
+        "Set TWILIO_ACCOUNT_SID + TWILIO_AUTH_TOKEN (recommended) or NOTIFICATION_SMS_API_URL.",
+      { channel: "SMS" }
     );
     return false;
   }
@@ -206,7 +226,15 @@ async function sendViaSendGrid(
   textBody: string,
   htmlBody: string
 ): Promise<AttemptResult> {
-  const apiKey = process.env.SENDGRID_API_KEY!;
+  const apiKey = process.env.SENDGRID_API_KEY;
+  if (!apiKey) {
+    // Never include the credential (or its absence) beyond this message.
+    return {
+      success: false,
+      statusCode: null,
+      error: "SendGrid email channel is not configured (SENDGRID_API_KEY missing)",
+    };
+  }
   const from = process.env.NOTIFICATION_FROM_EMAIL ?? "noreply@nova-launch.app";
 
   try {
@@ -256,7 +284,14 @@ async function sendViaEmailApi(
   subject: string,
   body: string
 ): Promise<AttemptResult> {
-  const emailApiUrl = process.env.NOTIFICATION_EMAIL_API_URL!;
+  const emailApiUrl = process.env.NOTIFICATION_EMAIL_API_URL;
+  if (!emailApiUrl) {
+    return {
+      success: false,
+      statusCode: null,
+      error: "Email channel is not configured (NOTIFICATION_EMAIL_API_URL missing)",
+    };
+  }
   const emailApiKey = process.env.NOTIFICATION_EMAIL_API_KEY ?? "";
 
   try {
@@ -300,8 +335,20 @@ async function sendViaTwilio(
   to: string,
   body: string
 ): Promise<AttemptResult> {
-  const accountSid = process.env.TWILIO_ACCOUNT_SID!;
-  const authToken = process.env.TWILIO_AUTH_TOKEN!;
+  const accountSid = process.env.TWILIO_ACCOUNT_SID;
+  const authToken = process.env.TWILIO_AUTH_TOKEN;
+
+  // Guard against missing configuration: never proceed with undefined
+  // credentials. The error names the missing variables but never their values.
+  if (!accountSid || !authToken) {
+    return {
+      success: false,
+      statusCode: null,
+      error:
+        "SMS channel is not configured: TWILIO_ACCOUNT_SID/TWILIO_AUTH_TOKEN missing",
+    };
+  }
+
   const from = process.env.TWILIO_PHONE_NUMBER ?? "";
 
   try {
@@ -344,7 +391,18 @@ async function sendViaSmsApi(
   to: string,
   message: string
 ): Promise<AttemptResult> {
-  const smsApiUrl = process.env.NOTIFICATION_SMS_API_URL!;
+  const smsApiUrl = process.env.NOTIFICATION_SMS_API_URL;
+
+  // Guard against missing configuration: never proceed with an undefined URL.
+  // The error names the missing variable but never its value.
+  if (!smsApiUrl) {
+    return {
+      success: false,
+      statusCode: null,
+      error: "SMS channel is not configured: NOTIFICATION_SMS_API_URL missing",
+    };
+  }
+
   const smsApiKey = process.env.NOTIFICATION_SMS_API_KEY ?? "";
 
   try {
@@ -387,16 +445,86 @@ type NotificationHandler = (
 ) => Promise<NotificationResult>;
 
 // ---------------------------------------------------------------------------
+// Circuit breaker integration
+//
+// WebhookRetryService already retries each delivery with exponential
+// backoff (skipping non-retryable statuses); the circuit breaker sits one
+// level up and reacts to a *delivery* failing after retries are exhausted,
+// rather than to each individual HTTP attempt. When the breaker is open,
+// the provider is not called at all — the operation fails fast.
+// ---------------------------------------------------------------------------
+
+/** Carries a fully-exhausted retry outcome through a thrown error so the
+ * circuit breaker observes the failure without losing the original outcome. */
+class DeliveryAttemptsExhaustedError extends Error {
+  constructor(readonly outcome: RetryOutcome) {
+    super(outcome.lastError ?? "Delivery failed after all retry attempts");
+  }
+}
+
+async function runWithBreakerAndRetry(
+  breaker: CircuitBreaker,
+  retryService: WebhookRetryService,
+  attemptFn: (attempt: number) => Promise<AttemptResult>
+): Promise<RetryOutcome> {
+  try {
+    return await breaker.execute(async () => {
+      const outcome = await retryService.execute(attemptFn);
+      if (!outcome.success) {
+        throw new DeliveryAttemptsExhaustedError(outcome);
+      }
+      return outcome;
+    });
+  } catch (error) {
+    if (error instanceof DeliveryAttemptsExhaustedError) {
+      return error.outcome;
+    }
+    if (error instanceof CircuitBreakerOpenError) {
+      return {
+        success: false,
+        attempts: 0,
+        totalDurationMs: 0,
+        lastStatusCode: null,
+        lastError: error.message,
+      };
+    }
+    throw error;
+  }
+}
+
+// ---------------------------------------------------------------------------
 // NotificationService
 // ---------------------------------------------------------------------------
 
 export class NotificationService {
   private readonly handlers = new Map<NotificationChannelType, NotificationHandler>();
+  private readonly sendGridBreaker: CircuitBreaker;
+  private readonly twilioBreaker: CircuitBreaker;
 
+  /**
+   * SendGrid and Twilio keep provider-specific breakers because their credentials, quotas, and
+   * failure domains are independent. They do not use `OutboundHttpClient`, whose breaker is keyed
+   * for shared generic destinations; combining them would let one provider outage suppress the
+   * other. Webhook delivery likewise owns a separate per-service breaker for arbitrary tenant
+   * destinations. Every breaker is still registered in the shared observability registry.
+   */
   constructor() {
     this.registerChannel("WEBHOOK", this.sendWebhookNotification.bind(this));
     this.registerChannel("EMAIL", this.sendEmailNotification.bind(this));
     this.registerChannel("SMS", this.sendSmsNotification.bind(this));
+
+    this.sendGridBreaker = new CircuitBreaker({
+      failureThreshold: 5,
+      successThreshold: 2,
+      timeoutMs: 30000,
+    });
+    this.twilioBreaker = new CircuitBreaker({
+      failureThreshold: 5,
+      successThreshold: 2,
+      timeoutMs: 30000,
+    });
+    registerCircuitBreaker("sendgrid", this.sendGridBreaker);
+    registerCircuitBreaker("twilio", this.twilioBreaker);
   }
 
   /**
@@ -423,7 +551,7 @@ export class NotificationService {
 
     return Promise.all(
       request.targets.map((target) =>
-        this.sendToTarget(target, request.payload, request.correlationId)
+        this.sendToTarget(target, request.payload, request.correlationId, request.userId)
       )
     );
   }
@@ -431,8 +559,23 @@ export class NotificationService {
   private async sendToTarget(
     target: NotificationTarget,
     payload: NotificationPayload,
-    correlationId?: string
+    correlationId?: string,
+    userId?: string
   ): Promise<NotificationResult> {
+    if (userId) {
+      const preferences = await getNotificationPreferences(userId);
+      if (!isNotificationChannelEnabled(preferences, target.type)) {
+        IntegrationMetrics.recordNotificationDelivery(target.type, "failed");
+        return {
+          channel: target.type,
+          target,
+          provider: target.provider ?? "preference",
+          success: false,
+          error: "Notification channel disabled by user preference",
+        };
+      }
+    }
+
     const handler = this.handlers.get(target.type);
     if (!handler) {
       return {
@@ -520,9 +663,11 @@ export class NotificationService {
     // Rate-limit guard
     const eventKey = String(payload.event ?? payload.subject ?? "generic");
     if (isRateLimited(target.destination, eventKey)) {
-      console.info(
-        `[NotificationService] EMAIL rate-limited for ${maskDestination(target.destination)} event=${eventKey}`
-      );
+      logger.info("EMAIL notification rate-limited", {
+        channel: "EMAIL",
+        destination: maskDestination(target.destination),
+        event: eventKey,
+      });
       return {
         channel: "EMAIL",
         target,
@@ -541,6 +686,18 @@ export class NotificationService {
       actionUrl: "https://nova-launch.app",
       ...(payload.metadata as Record<string, string> | undefined ?? {}),
     };
+
+    // Build explorer links through the centralized explorer configuration so
+    // templates never hardcode a block explorer host or URL shape.
+    const network = payload.network ?? process.env.STELLAR_NETWORK;
+    const explorerBaseUrl = getExplorerUrl(network);
+    templateVars.explorerUrl = explorerBaseUrl;
+    if (payload.tokenAddress) {
+      templateVars.contractUrl = getContractUrl(payload.tokenAddress, network);
+    }
+    if (payload.txHash) {
+      templateVars.txUrl = getTxUrl(payload.txHash, network);
+    }
     const htmlBody = templateKey
       ? renderTemplate(templateKey, templateVars)
       : payload.message;
@@ -553,8 +710,33 @@ export class NotificationService {
         : undefined
     );
 
-    const useSendGrid = Boolean(process.env.SENDGRID_API_KEY);
-    const outcome = await retryService.execute(async () => {
+    const sendgridApiKey = process.env.SENDGRID_API_KEY;
+    const emailApiUrl = process.env.NOTIFICATION_EMAIL_API_URL;
+    const useSendGrid = Boolean(sendgridApiKey);
+
+    // Guard missing configuration before entering the retry/breaker loop so a
+    // misconfiguration fails fast with a clear, non-secret error.
+    if (useSendGrid) {
+      if (!sendgridApiKey) {
+        return {
+          channel: "EMAIL",
+          target,
+          provider: "sendgrid",
+          success: false,
+          error: "SendGrid email channel is not configured (SENDGRID_API_KEY missing)",
+        };
+      }
+    } else if (!emailApiUrl) {
+      return {
+        channel: "EMAIL",
+        target,
+        provider: "email",
+        success: false,
+        error: "Email channel is not configured (NOTIFICATION_EMAIL_API_URL missing)",
+      };
+    }
+
+    const outcome = await runWithBreakerAndRetry(this.sendGridBreaker, retryService, async () => {
       if (useSendGrid) {
         return sendViaSendGrid(target.destination!, subject, payload.message, htmlBody);
       }
@@ -563,15 +745,22 @@ export class NotificationService {
 
     if (outcome.success) {
       recordDelivery(target.destination, eventKey);
-      console.info(
-        `[NotificationService] EMAIL delivered to ${maskDestination(target.destination)} ` +
-          `event=${eventKey} attempts=${outcome.attempts}`
-      );
+      logger.info("EMAIL notification delivered", {
+        channel: "EMAIL",
+        provider: useSendGrid ? "sendgrid" : "email",
+        destination: maskDestination(target.destination),
+        event: eventKey,
+        attempts: outcome.attempts,
+      });
     } else {
-      console.warn(
-        `[NotificationService] EMAIL delivery failed for ${maskDestination(target.destination)} ` +
-          `event=${eventKey} attempts=${outcome.attempts} error=${outcome.lastError}`
-      );
+      logger.warn("EMAIL notification delivery failed", {
+        channel: "EMAIL",
+        provider: useSendGrid ? "sendgrid" : "email",
+        destination: maskDestination(target.destination),
+        event: eventKey,
+        attempts: outcome.attempts,
+        error: outcome.lastError ?? "Unknown email error",
+      });
     }
 
     return {
@@ -612,9 +801,11 @@ export class NotificationService {
     // Rate-limit guard
     const eventKey = String(payload.event ?? payload.subject ?? "generic");
     if (isRateLimited(target.destination, eventKey)) {
-      console.info(
-        `[NotificationService] SMS rate-limited for ${maskDestination(target.destination)} event=${eventKey}`
-      );
+      logger.info("SMS notification rate-limited", {
+        channel: "SMS",
+        destination: maskDestination(target.destination),
+        event: eventKey,
+      });
       return {
         channel: "SMS",
         target,
@@ -633,7 +824,7 @@ export class NotificationService {
       Boolean(process.env.TWILIO_ACCOUNT_SID) &&
       Boolean(process.env.TWILIO_AUTH_TOKEN);
 
-    const outcome = await retryService.execute(async () => {
+    const outcome = await runWithBreakerAndRetry(this.twilioBreaker, retryService, async () => {
       if (useTwilio) {
         return sendViaTwilio(target.destination!, payload.message);
       }
@@ -642,15 +833,22 @@ export class NotificationService {
 
     if (outcome.success) {
       recordDelivery(target.destination, eventKey);
-      console.info(
-        `[NotificationService] SMS delivered to ${maskDestination(target.destination)} ` +
-          `event=${eventKey} attempts=${outcome.attempts}`
-      );
+      logger.info("SMS notification delivered", {
+        channel: "SMS",
+        provider: useTwilio ? "twilio" : "sms",
+        destination: maskDestination(target.destination),
+        event: eventKey,
+        attempts: outcome.attempts,
+      });
     } else {
-      console.warn(
-        `[NotificationService] SMS delivery failed for ${maskDestination(target.destination)} ` +
-          `event=${eventKey} attempts=${outcome.attempts} error=${outcome.lastError}`
-      );
+      logger.warn("SMS notification delivery failed", {
+        channel: "SMS",
+        provider: useTwilio ? "twilio" : "sms",
+        destination: maskDestination(target.destination),
+        event: eventKey,
+        attempts: outcome.attempts,
+        error: outcome.lastError ?? "Unknown SMS error",
+      });
     }
 
     return {

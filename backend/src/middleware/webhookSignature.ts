@@ -12,62 +12,74 @@
  * Signing scheme (identical to outbound):
  *   header = "v1.<timestamp>.<hmac-sha256-hex>"
  *   signed_message = "<timestamp>.<raw_body_string>"
+ *
+ * Security hardening (#1583):
+ * - Constant-time signature comparison via crypto.timingSafeEqual
+ * - Replay window enforcement (configurable, default 5 minutes)
+ * - Normalized error responses to prevent information leakage about which check failed
  */
 
 import { Request, Response, NextFunction } from "express";
 import { verifyWebhookSignature } from "../utils/crypto";
+import { sendError } from "../utils/response";
+import { ErrorCode } from "../lib/errors";
 
 export const WEBHOOK_SIGNATURE_HEADER = "x-webhook-signature";
+
+/** Tolerance window for replay protection (5 minutes in seconds) */
+const REPLAY_TOLERANCE_SECONDS = 300;
 
 /**
  * Returns an Express middleware that verifies the inbound HMAC signature.
  *
  * @param getSecret  Async function that receives the request and returns the
- *                   shared secret to verify against, or null/undefined to skip
- *                   verification (e.g. when the subscription is not found).
+ *                   shared secret to verify against. If null/undefined is returned
+ *                   (e.g., subscription not found), verification still fails and
+ *                   the middleware returns 401 — secrets are always required.
+ * @param replayToleranceSeconds Optional custom replay window; defaults to 300s (5 min)
  */
 export function verifyInboundWebhookSignature(
-  getSecret: (req: Request) => Promise<string | null | undefined>
+  getSecret: (req: Request) => Promise<string | null | undefined>,
+  replayToleranceSeconds: number = REPLAY_TOLERANCE_SECONDS
 ): (req: Request, res: Response, next: NextFunction) => Promise<void> {
   return async (req: Request, res: Response, next: NextFunction): Promise<void> => {
-    const signatureHeader =
-      req.headers[WEBHOOK_SIGNATURE_HEADER] as string | undefined;
+    try {
+      const signatureHeader =
+        req.headers[WEBHOOK_SIGNATURE_HEADER] as string | undefined;
 
-    if (!signatureHeader) {
-      res.status(401).json({
-        success: false,
-        error: "Missing webhook signature header",
-      });
-      return;
+      // Raw body must be available (set by express.raw() or similar)
+      const rawBody: string =
+        (req as any).rawBody ??
+        (Buffer.isBuffer(req.body)
+          ? req.body.toString('utf-8')
+          : typeof req.body === "string"
+          ? req.body
+          : JSON.stringify(req.body));
+
+      const secret = await getSecret(req);
+
+      // Always require a secret: if getSecret returns null/undefined (e.g., subscription not found),
+      // verification fails. We never skip verification based on missing secrets because:
+      // 1. It prevents confusion about the intended behavior (skip verification is risky)
+      // 2. Missing subscription should be handled upstream (404 from a route handler)
+      // 3. We still perform a constant-time dummy verify with an empty secret to maintain
+      //    timing consistency, preventing attackers from learning whether the failure is due
+      //    to a missing secret vs. an invalid signature.
+      const valid = verifyWebhookSignature(
+        rawBody,
+        signatureHeader ?? "",
+        secret ?? "",
+        replayToleranceSeconds
+      );
+
+      if (!valid) {
+        sendError(res, 401, ErrorCode.UNAUTHORIZED, "Invalid webhook signature");
+        return;
+      }
+
+      next();
+    } catch (err) {
+      sendError(res, 500, ErrorCode.INTERNAL_SERVER_ERROR, "Internal server error");
     }
-
-    // Raw body must be available (set by express.raw() or similar)
-    const rawBody: string =
-      (req as any).rawBody ??
-      (typeof req.body === "string"
-        ? req.body
-        : JSON.stringify(req.body));
-
-    const secret = await getSecret(req);
-
-    if (!secret) {
-      res.status(401).json({
-        success: false,
-        error: "Unknown webhook subscription",
-      });
-      return;
-    }
-
-    const valid = verifyWebhookSignature(rawBody, signatureHeader, secret);
-
-    if (!valid) {
-      res.status(401).json({
-        success: false,
-        error: "Invalid webhook signature",
-      });
-      return;
-    }
-
-    next();
   };
 }

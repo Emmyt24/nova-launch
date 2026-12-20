@@ -22,10 +22,14 @@ vi.mock("../lib/prisma", () => ({
     token: { findUnique: vi.fn(), findMany: vi.fn() },
     burnRecord: { findMany: vi.fn() },
     stream: { findUnique: vi.fn(), findMany: vi.fn() },
-    proposal: { findUnique: vi.fn(), findMany: vi.fn() },
+    proposal: { findUnique: vi.fn(), findMany: vi.fn(), count: vi.fn() },
     vote: { findMany: vi.fn() },
     campaign: { findUnique: vi.fn(), findMany: vi.fn() },
   },
+}));
+
+vi.mock("../lib/logger", () => ({
+  logger: { error: vi.fn(), info: vi.fn(), warn: vi.fn(), debug: vi.fn() },
 }));
 
 async function getPrisma() {
@@ -400,6 +404,91 @@ describe("Query.campaigns", () => {
 });
 
 // ---------------------------------------------------------------------------
+// Query.governanceQueue
+// ---------------------------------------------------------------------------
+
+describe("Query.governanceQueue", () => {
+  it("orders the queue by createdAt ascending and scopes to QUEUED status", async () => {
+    const p = await getPrisma();
+    vi.mocked(p.proposal.findMany).mockResolvedValue([]);
+
+    await resolvers.Query.governanceQueue(undefined, {});
+
+    expect(p.proposal.findMany).toHaveBeenCalledWith({
+      where: { status: "QUEUED" },
+      orderBy: { createdAt: "asc" },
+    });
+  });
+
+  it("filters by proposalType when provided", async () => {
+    const p = await getPrisma();
+    vi.mocked(p.proposal.findMany).mockResolvedValue([]);
+
+    await resolvers.Query.governanceQueue(undefined, { proposalType: "CUSTOM" });
+
+    expect(p.proposal.findMany).toHaveBeenCalledWith({
+      where: { status: "QUEUED", proposalType: "CUSTOM" },
+      orderBy: { createdAt: "asc" },
+    });
+  });
+
+  it("returns proposals across multiple types when unfiltered, in createdAt order", async () => {
+    const p = await getPrisma();
+    const rows = [
+      makeProposal({
+        proposalId: 1,
+        proposalType: "CUSTOM",
+        status: "QUEUED",
+        createdAt: new Date("2026-01-01T00:00:00Z"),
+      }),
+      makeProposal({
+        proposalId: 2,
+        proposalType: "MINT",
+        status: "QUEUED",
+        createdAt: new Date("2026-01-01T00:00:05Z"),
+      }),
+      makeProposal({
+        proposalId: 3,
+        proposalType: "CUSTOM",
+        status: "QUEUED",
+        createdAt: new Date("2026-01-01T00:00:10Z"),
+      }),
+    ];
+    vi.mocked(p.proposal.findMany).mockResolvedValue(rows as any);
+
+    const result = (await resolvers.Query.governanceQueue(undefined, {})) as any[];
+
+    expect(result.map((r) => r.proposalId)).toEqual([1, 2, 3]);
+  });
+
+  it("returns only same-type proposals when filtered by proposalType", async () => {
+    const p = await getPrisma();
+    const rows = [
+      makeProposal({
+        proposalId: 1,
+        proposalType: "CUSTOM",
+        status: "QUEUED",
+        createdAt: new Date("2026-01-01T00:00:00Z"),
+      }),
+      makeProposal({
+        proposalId: 3,
+        proposalType: "CUSTOM",
+        status: "QUEUED",
+        createdAt: new Date("2026-01-01T00:00:10Z"),
+      }),
+    ];
+    vi.mocked(p.proposal.findMany).mockResolvedValue(rows as any);
+
+    const result = (await resolvers.Query.governanceQueue(undefined, {
+      proposalType: "CUSTOM",
+    })) as any[];
+
+    expect(result.map((r) => r.proposalId)).toEqual([1, 3]);
+    expect(result.every((r) => r.proposalType === "CUSTOM")).toBe(true);
+  });
+});
+
+// ---------------------------------------------------------------------------
 // Field resolvers
 // ---------------------------------------------------------------------------
 
@@ -448,6 +537,59 @@ describe("Proposal.votes", () => {
     )) as any[];
     expect(result).toHaveLength(1);
     expect(result[0].weight).toBe("50");
+  });
+});
+
+describe("Proposal.queuePosition", () => {
+  it("returns null when the proposal is not QUEUED", async () => {
+    const p = await getPrisma();
+
+    const result = await resolvers.Proposal.queuePosition({
+      status: "ACTIVE",
+      proposalType: "CUSTOM",
+      createdAt: new Date("2026-01-01"),
+    });
+
+    expect(result).toBeNull();
+    expect(p.proposal.count).not.toHaveBeenCalled();
+  });
+
+  it("returns the 0-based count of same-type QUEUED proposals created before it", async () => {
+    const p = await getPrisma();
+    vi.mocked(p.proposal.count).mockResolvedValue(2);
+
+    const createdAt = new Date("2026-01-01T00:00:10Z");
+    const result = await resolvers.Proposal.queuePosition({
+      status: "QUEUED",
+      proposalType: "CUSTOM",
+      createdAt,
+    });
+
+    expect(result).toBe(2);
+    expect(p.proposal.count).toHaveBeenCalledWith({
+      where: {
+        status: "QUEUED",
+        proposalType: "CUSTOM",
+        createdAt: { lt: createdAt },
+      },
+    });
+  });
+
+  it("only counts proposals of the same proposalType, not all queued proposals", async () => {
+    const p = await getPrisma();
+    vi.mocked(p.proposal.count).mockResolvedValue(0);
+
+    await resolvers.Proposal.queuePosition({
+      status: "QUEUED",
+      proposalType: "MINT",
+      createdAt: new Date("2026-01-01T00:00:10Z"),
+    });
+
+    expect(p.proposal.count).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: expect.objectContaining({ proposalType: "MINT" }),
+      })
+    );
   });
 });
 
@@ -614,6 +756,157 @@ describe("schema", () => {
     const periodArg = args.find((a) => a.name === "period");
     expect(typeArg?.defaultValue).toBe("MOST_BURNED");
     expect(periodArg?.defaultValue).toBe("7d");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Query resolver error handling
+// ---------------------------------------------------------------------------
+
+describe("Query resolver error handling", () => {
+  it("token: sanitizes a database error as GraphQLError", async () => {
+    const p = await getPrisma();
+    vi.mocked(p.token.findUnique).mockRejectedValue(
+      new Error("connection refused: DB is down")
+    );
+
+    await expect(
+      resolvers.Query.token(undefined, { address: "CTOKEN" })
+    ).rejects.toMatchObject({ message: "Internal server error" });
+  });
+
+  it("tokens: sanitizes a database error as GraphQLError", async () => {
+    const p = await getPrisma();
+    vi.mocked(p.token.findMany).mockRejectedValue(new Error("DB timeout"));
+
+    await expect(
+      resolvers.Query.tokens(undefined, {})
+    ).rejects.toMatchObject({ message: "Internal server error" });
+  });
+
+  it("stream: sanitizes a database error as GraphQLError", async () => {
+    const p = await getPrisma();
+    vi.mocked(p.stream.findUnique).mockRejectedValue(new Error("DB timeout"));
+
+    await expect(
+      resolvers.Query.stream(undefined, { streamId: 1 })
+    ).rejects.toMatchObject({ message: "Internal server error" });
+  });
+
+  it("streams: sanitizes a database error as GraphQLError", async () => {
+    const p = await getPrisma();
+    vi.mocked(p.stream.findMany).mockRejectedValue(new Error("DB timeout"));
+
+    await expect(
+      resolvers.Query.streams(undefined, {})
+    ).rejects.toMatchObject({ message: "Internal server error" });
+  });
+
+  it("proposal: sanitizes a database error as GraphQLError", async () => {
+    const p = await getPrisma();
+    vi.mocked(p.proposal.findUnique).mockRejectedValue(new Error("DB timeout"));
+
+    await expect(
+      resolvers.Query.proposal(undefined, { proposalId: 1 })
+    ).rejects.toMatchObject({ message: "Internal server error" });
+  });
+
+  it("proposals: sanitizes a database error as GraphQLError", async () => {
+    const p = await getPrisma();
+    vi.mocked(p.proposal.findMany).mockRejectedValue(new Error("DB timeout"));
+
+    await expect(
+      resolvers.Query.proposals(undefined, {})
+    ).rejects.toMatchObject({ message: "Internal server error" });
+  });
+
+  it("governanceQueue: sanitizes a database error as GraphQLError", async () => {
+    const p = await getPrisma();
+    vi.mocked(p.proposal.findMany).mockRejectedValue(new Error("DB timeout"));
+
+    await expect(
+      resolvers.Query.governanceQueue(undefined, {})
+    ).rejects.toMatchObject({ message: "Internal server error" });
+  });
+
+  it("campaign: sanitizes a database error as GraphQLError", async () => {
+    const p = await getPrisma();
+    vi.mocked(p.campaign.findUnique).mockRejectedValue(new Error("DB timeout"));
+
+    await expect(
+      resolvers.Query.campaign(undefined, { campaignId: 1 })
+    ).rejects.toMatchObject({ message: "Internal server error" });
+  });
+
+  it("campaigns: sanitizes a database error as GraphQLError", async () => {
+    const p = await getPrisma();
+    vi.mocked(p.campaign.findMany).mockRejectedValue(new Error("DB timeout"));
+
+    await expect(
+      resolvers.Query.campaigns(undefined, {})
+    ).rejects.toMatchObject({ message: "Internal server error" });
+  });
+
+  it("does not expose raw error message to client", async () => {
+    const p = await getPrisma();
+    const rawMsg = "PrismaClientKnownRequestError: table users does not exist";
+    vi.mocked(p.token.findUnique).mockRejectedValue(new Error(rawMsg));
+
+    const rejection = await resolvers.Query.token(undefined, { address: "X" }).catch(
+      (e) => e
+    );
+    expect(rejection.message).not.toContain("PrismaClientKnownRequestError");
+    expect(rejection.message).toBe("Internal server error");
+  });
+
+  it("token: logs the original error before sanitizing", async () => {
+    const { logger } = await import("../lib/logger");
+    const p = await getPrisma();
+    vi.mocked(p.token.findUnique).mockRejectedValue(new Error("raw db error"));
+
+    await resolvers.Query.token(undefined, { address: "X" }).catch(() => {});
+
+    expect(logger.error).toHaveBeenCalledWith(
+      expect.stringContaining("token"),
+      expect.objectContaining({ error: "raw db error" })
+    );
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Field resolver error handling
+// ---------------------------------------------------------------------------
+
+describe("Field resolver error handling", () => {
+  it("Token.burnRecords: sanitizes a database error as GraphQLError", async () => {
+    const p = await getPrisma();
+    vi.mocked(p.burnRecord.findMany).mockRejectedValue(new Error("DB timeout"));
+
+    await expect(
+      resolvers.Token.burnRecords({ id: "tok-1" }, {})
+    ).rejects.toMatchObject({ message: "Internal server error" });
+  });
+
+  it("Proposal.votes: sanitizes a database error as GraphQLError", async () => {
+    const p = await getPrisma();
+    vi.mocked(p.vote.findMany).mockRejectedValue(new Error("DB timeout"));
+
+    await expect(
+      resolvers.Proposal.votes({ id: "prop-1" }, {})
+    ).rejects.toMatchObject({ message: "Internal server error" });
+  });
+
+  it("Proposal.queuePosition: sanitizes a database error as GraphQLError", async () => {
+    const p = await getPrisma();
+    vi.mocked(p.proposal.count).mockRejectedValue(new Error("DB timeout"));
+
+    await expect(
+      resolvers.Proposal.queuePosition({
+        status: "QUEUED",
+        proposalType: "CUSTOM",
+        createdAt: new Date("2026-01-01"),
+      })
+    ).rejects.toMatchObject({ message: "Internal server error" });
   });
 });
 

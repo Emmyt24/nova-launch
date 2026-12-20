@@ -14,15 +14,30 @@
  *    flag so callers cannot trigger a restore accidentally.
  */
 
-import { execFile } from "child_process";
+import { execFile, ExecFileOptions } from "child_process";
 import { promisify } from "util";
 import path from "path";
 import fs from "fs/promises";
+import { Database } from "../config/database";
 
 const execFileAsync = promisify(execFile);
 
 /** Absolute path to the scripts directory. */
 const SCRIPTS_DIR = path.resolve(__dirname, "../../../scripts");
+
+/**
+ * Options accepted by `execFileAsync` when a value is piped to the child's
+ * stdin. `input` is supported by the promisified `execFile` implementation
+ * but is not part of the base `ExecFileOptions` type.
+ */
+interface ExecFileWithInputOptions extends ExecFileOptions {
+  input?: string;
+}
+
+/** Extracts a human-readable message from an unknown thrown value. */
+function errorMessage(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
+}
 
 export interface BackupStatus {
   /** ISO-8601 timestamp of the most recent base backup, or null if none. */
@@ -66,6 +81,30 @@ export interface RestoreResult {
   durationMs: number;
 }
 
+export interface AuditArchiveResult {
+  success: boolean;
+  /** Number of records written to the archive file. */
+  archived: number;
+  /** Storage tier the records were written to. */
+  tier: "warm" | "cold";
+  /** Absolute path to the NDJSON archive file that was created. */
+  path: string;
+  /** Duration of the archive operation in milliseconds. */
+  durationMs: number;
+  /** Present only on failure. */
+  error?: string;
+}
+
+export interface AuditArchiveCheckpointData {
+  id: string;
+  lastArchivedAt: Date;
+  tier: "warm" | "cold";
+  totalArchived: number;
+  inProgress: boolean;
+  startedAt: Date;
+  completedAt?: Date;
+}
+
 export class BackupService {
   private readonly storagePath: string;
   private readonly scriptsDir: string;
@@ -103,10 +142,10 @@ export class BackupService {
         backupLabel,
         durationMs: Date.now() - start,
       };
-    } catch (err: any) {
+    } catch (err: unknown) {
       return {
         success: false,
-        message: `Base backup failed: ${err.message ?? String(err)}`,
+        message: `Base backup failed: ${errorMessage(err)}`,
         durationMs: Date.now() - start,
       };
     }
@@ -177,14 +216,16 @@ export class BackupService {
     if (options.baseLabel) args.push("--base", options.baseLabel);
     if (!options.confirmed) args.push("--dry-run");
 
+    const execOptions: ExecFileWithInputOptions = {
+      env: { ...process.env },
+      timeout: 60 * 60 * 1000, // 1 hour max
+      // Pipe "yes\n" to stdin so the confirmation prompt is answered
+      // automatically when confirmed=true.
+      input: options.confirmed ? "yes\n" : undefined,
+    };
+
     try {
-      await execFileAsync("bash", [script, ...args], {
-        env: { ...process.env },
-        timeout: 60 * 60 * 1000, // 1 hour max
-        // Pipe "yes\n" to stdin so the confirmation prompt is answered
-        // automatically when confirmed=true.
-        input: options.confirmed ? "yes\n" : undefined,
-      } as any);
+      await execFileAsync("bash", [script, ...args], execOptions);
 
       return {
         success: true,
@@ -194,12 +235,71 @@ export class BackupService {
         dryRun: !options.confirmed,
         durationMs: Date.now() - start,
       };
-    } catch (err: any) {
+    } catch (err: unknown) {
       return {
         success: false,
-        message: `Restore failed: ${err.message ?? String(err)}`,
+        message: `Restore failed: ${errorMessage(err)}`,
         dryRun: !options.confirmed,
         durationMs: Date.now() - start,
+      };
+    }
+  }
+
+  /**
+   * Archive audit log records older than `olderThan` to the specified tier.
+   *
+   * - warm: records 91-365 days old  → <storagePath>/audit/warm/audit-<ts>.ndjson
+   * - cold: records >365 days old    → <storagePath>/audit/cold/audit-<ts>.ndjson
+   *         (in production this would upload to S3; here we write locally)
+   *
+   * Records are serialised as NDJSON (newline-delimited JSON) so the file can
+   * be streamed line-by-line without loading the whole archive into memory.
+   */
+  async archiveAuditRecords(
+    olderThan: Date,
+    tier: "warm" | "cold" = "cold"
+  ): Promise<AuditArchiveResult> {
+    const start = Date.now();
+    const tierDir = path.join(this.storagePath, "audit", tier);
+    const timestamp = new Date().toISOString().replace(/[:.]/g, "-");
+    const filePath = path.join(tierDir, `audit-${timestamp}.ndjson`);
+
+    try {
+      const allLogs = await Database.getAuditLogs();
+      const records = allLogs.filter((l) => l.timestamp < olderThan);
+
+      if (records.length === 0) {
+        return {
+          success: true,
+          archived: 0,
+          tier,
+          path: filePath,
+          durationMs: Date.now() - start,
+        };
+      }
+
+      await fs.mkdir(tierDir, { recursive: true });
+
+      const ndjson = records
+        .map((r) => JSON.stringify(r))
+        .join("\n");
+      await fs.writeFile(filePath, ndjson + "\n", "utf-8");
+
+      return {
+        success: true,
+        archived: records.length,
+        tier,
+        path: filePath,
+        durationMs: Date.now() - start,
+      };
+    } catch (err: unknown) {
+      return {
+        success: false,
+        archived: 0,
+        tier,
+        path: filePath,
+        durationMs: Date.now() - start,
+        error: errorMessage(err),
       };
     }
   }

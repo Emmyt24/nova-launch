@@ -28,6 +28,31 @@ fn test_initialize() {
 }
 
 #[test]
+fn test_initialize_sets_storage_version() {
+    let env = Env::default();
+    let contract_id = env.register_contract(None, TokenFactory);
+    let client = TokenFactoryClient::new(&env, &contract_id);
+    env.mock_all_auths();
+
+    let admin = Address::generate(&env);
+    let treasury = Address::generate(&env);
+    let base_fee = 70_000_000;
+    let metadata_fee = 30_000_000;
+
+    // Before initialize, contract should have default version (1)
+    let version_before = storage_migration::get_storage_version(&env);
+    assert_eq!(version_before, 1);
+
+    // Initialize factory
+    client.initialize(&admin, &treasury, &base_fee, &metadata_fee);
+
+    // After initialize, storage version should be set to CURRENT_SCHEMA_VERSION
+    let version_after = storage_migration::get_storage_version(&env);
+    assert!(version_after > 1, "initialize() should set storage version to current");
+    assert!(!storage_migration::is_migration_required(&env), "fresh contract should not require migration");
+}
+
+#[test]
 #[should_panic(expected = "Error(Contract, #3)")]
 fn test_negative_base_fee_rejected() {
     let env = Env::default();
@@ -961,6 +986,348 @@ fn test_burn_batch_single_address() {
     assert_eq!(info.total_burned, 1_000_000);
 }
 
+// ============================================================================
+// Zero-Address and Self-Referential Parameter Tests - Issue #2253
+// ============================================================================
+
+#[test]
+#[should_panic(expected = "Error(Contract, #3)")]
+fn test_burn_zero_address_token_rejected() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let admin = Address::generate(&env);
+    let treasury = Address::generate(&env);
+    let user = Address::generate(&env);
+
+    let factory = TokenFactoryClient::new(&env, &env.register_contract(None, TokenFactory));
+    factory.initialize(&admin, &treasury, &70_000_000, &30_000_000);
+
+    // Zero-address token parameter must be rejected
+    let zero_token = Address::from_string(&String::from_str(
+        &env,
+        "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF",
+    ));
+    factory.burn(&zero_token, &user, &100_000);
+}
+
+#[test]
+#[should_panic(expected = "Error(Contract, #3)")]
+fn test_burn_zero_address_user_rejected() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let admin = Address::generate(&env);
+    let treasury = Address::generate(&env);
+    let creator = Address::generate(&env);
+
+    let factory = TokenFactoryClient::new(&env, &env.register_contract(None, TokenFactory));
+    factory.initialize(&admin, &treasury, &70_000_000, &30_000_000);
+
+    let token_address = factory.create_token(
+        &creator,
+        &String::from_str(&env, "Zero User"),
+        &String::from_str(&env, "ZUSR"),
+        &7,
+        &1_000_000,
+        &None,
+        &70_000_000,
+    );
+
+    // Zero-address user parameter must be rejected
+    let zero_user = Address::from_string(&String::from_str(
+        &env,
+        "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF",
+    ));
+    factory.burn(&token_address, &zero_user, &100_000);
+}
+
+#[test]
+#[should_panic(expected = "Error(Contract, #3)")]
+fn test_admin_burn_zero_address_token_rejected() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let admin = Address::generate(&env);
+    let treasury = Address::generate(&env);
+    let creator = Address::generate(&env);
+    let user = Address::generate(&env);
+
+    let factory = TokenFactoryClient::new(&env, &env.register_contract(None, TokenFactory));
+    factory.initialize(&admin, &treasury, &70_000_000, &30_000_000);
+
+    let zero_token = Address::from_string(&String::from_str(
+        &env,
+        "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF",
+    ));
+    factory.admin_burn(&zero_token, &creator, &user, &100_000);
+}
+
+#[test]
+#[should_panic(expected = "Error(Contract, #3)")]
+fn test_admin_burn_zero_address_from_rejected() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let admin = Address::generate(&env);
+    let treasury = Address::generate(&env);
+    let creator = Address::generate(&env);
+    let user = Address::generate(&env);
+
+    let factory = TokenFactoryClient::new(&env, &env.register_contract(None, TokenFactory));
+    factory.initialize(&admin, &treasury, &70_000_000, &30_000_000);
+
+    let token_address = factory.create_token(
+        &creator,
+        &String::from_str(&env, "Zero From"),
+        &String::from_str(&env, "ZFRM"),
+        &7,
+        &1_000_000,
+        &None,
+        &70_000_000,
+    );
+
+    let zero_from = Address::from_string(&String::from_str(
+        &env,
+        "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF",
+    ));
+    factory.admin_burn(&token_address, &zero_from, &user, &100_000);
+}
+
+#[test]
+#[should_panic(expected = "Error(Contract, #3)")]
+fn test_admin_burn_zero_address_user_rejected() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let admin = Address::generate(&env);
+    let treasury = Address::generate(&env);
+    let creator = Address::generate(&env);
+
+    let factory = TokenFactoryClient::new(&env, &env.register_contract(None, TokenFactory));
+    factory.initialize(&admin, &treasury, &70_000_000, &30_000_000);
+
+    let token_address = factory.create_token(
+        &creator,
+        &String::from_str(&env, "Zero Admin User"),
+        &String::from_str(&env, "ZAUS"),
+        &7,
+        &1_000_000,
+        &None,
+        &70_000_000,
+    );
+
+    let zero_user = Address::from_string(&String::from_str(
+        &env,
+        "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF",
+    ));
+    factory.admin_burn(&token_address, &creator, &zero_user, &100_000);
+}
+
+#[test]
+#[should_panic(expected = "Error(Contract, #3)")]
+fn test_burn_batch_zero_address_user_rejected() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let admin = Address::generate(&env);
+    let treasury = Address::generate(&env);
+    let creator = Address::generate(&env);
+    let user = Address::generate(&env);
+
+    let factory = TokenFactoryClient::new(&env, &env.register_contract(None, TokenFactory));
+    factory.initialize(&admin, &treasury, &70_000_000, &30_000_000);
+
+    let token_address = factory.create_token(
+        &creator,
+        &String::from_str(&env, "Zero Batch"),
+        &String::from_str(&env, "ZBAT"),
+        &7,
+        &10_000_000,
+        &None,
+        &70_000_000,
+    );
+
+    let zero_user = Address::from_string(&String::from_str(
+        &env,
+        "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF",
+    ));
+    let burns = soroban_sdk::vec![&env, (user.clone(), 100_000), (zero_user, 100_000)];
+
+    factory.burn_batch(&token_address, &burns);
+}
+
+#[test]
+#[should_panic(expected = "Error(Contract, #3)")]
+fn test_burn_batch_zero_address_token_rejected() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let admin = Address::generate(&env);
+    let treasury = Address::generate(&env);
+    let user = Address::generate(&env);
+
+    let factory = TokenFactoryClient::new(&env, &env.register_contract(None, TokenFactory));
+    factory.initialize(&admin, &treasury, &70_000_000, &30_000_000);
+
+    let zero_token = Address::from_string(&String::from_str(
+        &env,
+        "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF",
+    ));
+    let burns = soroban_sdk::vec![&env, (user.clone(), 100_000)];
+
+    factory.burn_batch(&zero_token, &burns);
+}
+
+#[test]
+#[should_panic(expected = "Error(Contract, #3)")]
+fn test_transfer_admin_zero_address_rejected() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let admin = Address::generate(&env);
+    let treasury = Address::generate(&env);
+
+    let factory = TokenFactoryClient::new(&env, &env.register_contract(None, TokenFactory));
+    factory.initialize(&admin, &treasury, &70_000_000, &30_000_000);
+
+    let zero_admin = Address::from_string(&String::from_str(
+        &env,
+        "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF",
+    ));
+    factory.transfer_admin(&admin, &zero_admin);
+}
+
+#[test]
+#[should_panic(expected = "Error(Contract, #3)")]
+fn test_transfer_admin_self_referential_rejected() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let admin = Address::generate(&env);
+    let treasury = Address::generate(&env);
+
+    let factory = TokenFactoryClient::new(&env, &env.register_contract(None, TokenFactory));
+    factory.initialize(&admin, &treasury, &70_000_000, &30_000_000);
+
+    // Transferring admin to the current admin is a no-op and must be rejected
+    factory.transfer_admin(&admin, &admin);
+}
+
+#[test]
+#[should_panic(expected = "Error(Contract, #3)")]
+fn test_initialize_zero_address_admin_rejected() {
+    let env = Env::default();
+    let contract_id = env.register_contract(None, TokenFactory);
+    let client = TokenFactoryClient::new(&env, &contract_id);
+
+    let treasury = Address::generate(&env);
+    let zero_admin = Address::from_string(&String::from_str(
+        &env,
+        "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF",
+    ));
+
+    client.initialize(&zero_admin, &treasury, &70_000_000, &30_000_000);
+}
+
+#[test]
+#[should_panic(expected = "Error(Contract, #3)")]
+fn test_initialize_zero_address_treasury_rejected() {
+    let env = Env::default();
+    let contract_id = env.register_contract(None, TokenFactory);
+    let client = TokenFactoryClient::new(&env, &contract_id);
+
+    let admin = Address::generate(&env);
+    let zero_treasury = Address::from_string(&String::from_str(
+        &env,
+        "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF",
+    ));
+
+    client.initialize(&admin, &zero_treasury, &70_000_000, &30_000_000);
+}
+
+#[test]
+#[should_panic(expected = "Error(Contract, #3)")]
+fn test_initialize_self_referential_admin_treasury_rejected() {
+    let env = Env::default();
+    let contract_id = env.register_contract(None, TokenFactory);
+    let client = TokenFactoryClient::new(&env, &contract_id);
+
+    let admin = Address::generate(&env);
+
+    // Admin and treasury must not be the same address
+    client.initialize(&admin, &admin, &70_000_000, &30_000_000);
+}
+
+#[test]
+#[should_panic(expected = "Error(Contract, #3)")]
+fn test_create_token_zero_address_creator_rejected() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let admin = Address::generate(&env);
+    let treasury = Address::generate(&env);
+
+    let factory = TokenFactoryClient::new(&env, &env.register_contract(None, TokenFactory));
+    factory.initialize(&admin, &treasury, &70_000_000, &30_000_000);
+
+    let zero_creator = Address::from_string(&String::from_str(
+        &env,
+        "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF",
+    ));
+    factory.create_token(
+        &zero_creator,
+        &String::from_str(&env, "Zero Creator"),
+        &String::from_str(&env, "ZCRT"),
+        &7,
+        &1_000_000,
+        &None,
+        &70_000_000,
+    );
+// Storage Key Layout Tests - Issue #2256
+// ============================================================================
+
+/// Collects every `DataKey` variant used by the token-factory storage layer and
+/// asserts that no two variants serialize to the same storage key. This guards
+/// against storage key collisions when new variants are added.
+#[test]
+fn test_storage_keys_are_unique() {
+    let env = Env::default();
+
+    let admin = Address::generate(&env);
+    let token = Address::generate(&env);
+
+    let keys: std::vec::Vec<DataKey> = std::vec![
+        DataKey::Admin,
+        DataKey::Treasury,
+        DataKey::BaseFee,
+        DataKey::MetadataFee,
+        DataKey::TokenCount,
+        DataKey::TokenInfo(0),
+        DataKey::TokenInfo(1),
+        DataKey::TokenInfo(u32::MAX),
+        DataKey::TokenInfoByAddress(token.clone()),
+        DataKey::Balance(token.clone(), admin.clone()),
+        DataKey::Allowance(token.clone(), admin.clone(), token.clone()),
+        DataKey::StorageVersion,
+    ];
+
+    let mut serialized: std::vec::Vec<std::vec::Vec<u8>> = std::vec::Vec::new();
+    for key in keys.iter() {
+        let bytes = env.to_storage_val(key);
+        let raw: std::vec::Vec<u8> = bytes.into();
+        assert!(
+            !serialized.contains(&raw),
+            "duplicate storage key detected: {:?}",
+            key
+        );
+        serialized.push(raw);
+    }
+
+    // Sanity check: distinct variants must produce distinct encodings.
+    assert_eq!(serialized.len(), keys.len());
+}
+
 // Governance type serialization tests
 #[test]
 fn test_proposal_action_type_serialization() {
@@ -1062,6 +1429,331 @@ fn test_governance_proposal_all_action_types() {
         
         assert_eq!(restored.action_type, action_type);
     }
+}
+
+// ============================================================================
+// TTL Extension Tests - Issue #2242
+// ============================================================================
+
+#[test]
+fn test_ttl_bump_on_access() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let contract_id = env.register_contract(None, TokenFactory);
+    let client = TokenFactoryClient::new(&env, &contract_id);
+
+    let admin = Address::generate(&env);
+    let treasury = Address::generate(&env);
+    client.initialize(&admin, &treasury, &70_000_000, &30_000_000);
+
+    // Advance ledger time significantly
+    env.ledger().with_mut(|li| {
+        li.sequence_number += 10_000;
+        li.timestamp += 10_000;
+    });
+
+    // Accessing state should bump TTL without error
+    let state = client.get_state();
+    assert_eq!(state.admin, admin);
+
+    // Accessing again after further advancement should still succeed
+    env.ledger().with_mut(|li| {
+        li.sequence_number += 10_000;
+        li.timestamp += 10_000;
+    });
+    let state2 = client.get_state();
+    assert_eq!(state2.treasury, treasury);
+}
+
+#[test]
+fn test_admin_bump_ttl() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let contract_id = env.register_contract(None, TokenFactory);
+    let client = TokenFactoryClient::new(&env, &contract_id);
+
+    let admin = Address::generate(&env);
+    let treasury = Address::generate(&env);
+    client.initialize(&admin, &treasury, &70_000_000, &30_000_000);
+
+    // Advance ledger time
+    env.ledger().with_mut(|li| {
+        li.sequence_number += 5_000;
+        li.timestamp += 5_000;
+    });
+
+    // Admin bump should succeed
+    client.bump_ttl(&admin);
+
+    // State remains intact after bump
+    let state = client.get_state();
+    assert_eq!(state.admin, admin);
+}
+
+#[test]
+#[should_panic(expected = "Error(Contract, #2)")]
+fn test_admin_bump_ttl_unauthorized() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let contract_id = env.register_contract(None, TokenFactory);
+    let client = TokenFactoryClient::new(&env, &contract_id);
+
+    let admin = Address::generate(&env);
+    let treasury = Address::generate(&env);
+    let non_admin = Address::generate(&env);
+    client.initialize(&admin, &treasury, &70_000_000, &30_000_000);
+
+    client.bump_ttl(&non_admin);
+}
+
+// ============================================================================
+// Fee Change Event Tests - Issue #2243
+// ============================================================================
+
+#[test]
+fn test_fee_update_event_v1_payload() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let contract_id = env.register_contract(None, TokenFactory);
+    let client = TokenFactoryClient::new(&env, &contract_id);
+
+    let admin = Address::generate(&env);
+    let treasury = Address::generate(&env);
+    client.initialize(&admin, &treasury, &70_000_000, &30_000_000);
+
+    // Update fees; event should be emitted with old and new values
+    client.update_fees(&admin, &Some(100_000_000), &Some(50_000_000));
+
+    let state = client.get_state();
+    assert_eq!(state.base_fee, 100_000_000);
+    assert_eq!(state.metadata_fee, 50_000_000);
+}
+
+#[test]
+fn test_fee_update_event_v2_payload_parsing() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let contract_id = env.register_contract(None, TokenFactory);
+    let client = TokenFactoryClient::new(&env, &contract_id);
+
+    let admin = Address::generate(&env);
+    let treasury = Address::generate(&env);
+    client.initialize(&admin, &treasury, &70_000_000, &30_000_000);
+
+    // Partial update: only base fee changes
+    client.update_fees(&admin, &Some(90_000_000), &None);
+    let state = client.get_state();
+    assert_eq!(state.base_fee, 90_000_000);
+    assert_eq!(state.metadata_fee, 30_000_000);
+
+    // Partial update: only metadata fee changes
+    client.update_fees(&admin, &None, &Some(40_000_000));
+    let state = client.get_state();
+    assert_eq!(state.base_fee, 90_000_000);
+    assert_eq!(state.metadata_fee, 40_000_000);
+}
+
+// ============================================================================
+// Fee Quote Equivalence Tests - Issue #2244
+// ============================================================================
+
+#[test]
+fn test_fee_quote_without_metadata() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let contract_id = env.register_contract(None, TokenFactory);
+    let client = TokenFactoryClient::new(&env, &contract_id);
+
+    let admin = Address::generate(&env);
+    let treasury = Address::generate(&env);
+    let creator = Address::generate(&env);
+    let base_fee = 70_000_000;
+    let metadata_fee = 30_000_000;
+    client.initialize(&admin, &treasury, &base_fee, &metadata_fee);
+
+    let quote = client.quote_creation_fee(&false);
+    assert_eq!(quote, base_fee);
+
+    // Actual charge should match quote
+    let token_address = client.create_token(
+        &creator,
+        &String::from_str(&env, "Quote Test"),
+        &String::from_str(&env, "QTST"),
+        &7,
+        &1_000_000,
+        &None,
+        &quote,
+    );
+    let info = client.get_token_info_by_address(&token_address);
+    assert_eq!(info.creator, creator);
+}
+
+#[test]
+fn test_fee_quote_with_metadata() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let contract_id = env.register_contract(None, TokenFactory);
+    let client = TokenFactoryClient::new(&env, &contract_id);
+
+    let admin = Address::generate(&env);
+    let treasury = Address::generate(&env);
+    let creator = Address::generate(&env);
+    let base_fee = 70_000_000;
+    let metadata_fee = 30_000_000;
+    client.initialize(&admin, &treasury, &base_fee, &metadata_fee);
+
+    let quote = client.quote_creation_fee(&true);
+    assert_eq!(quote, base_fee + metadata_fee);
+
+    // Actual charge should match quote
+    let token_address = client.create_token(
+        &creator,
+        &String::from_str(&env, "Quote Meta"),
+        &String::from_str(&env, "QMT"),
+        &7,
+        &1_000_000,
+        &Some(String::from_str(&env, "ipfs://QmQuote")),
+        &quote,
+    );
+    let info = client.get_token_info_by_address(&token_address);
+    assert_eq!(info.creator, creator);
+}
+
+#[test]
+fn test_fee_quote_reflects_updates() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let contract_id = env.register_contract(None, TokenFactory);
+    let client = TokenFactoryClient::new(&env, &contract_id);
+
+    let admin = Address::generate(&env);
+    let treasury = Address::generate(&env);
+    client.initialize(&admin, &treasury, &70_000_000, &30_000_000);
+
+    assert_eq!(client.quote_creation_fee(&false), 70_000_000);
+    assert_eq!(client.quote_creation_fee(&true), 100_000_000);
+
+    client.update_fees(&admin, &Some(120_000_000), &Some(80_000_000));
+
+    assert_eq!(client.quote_creation_fee(&false), 120_000_000);
+    assert_eq!(client.quote_creation_fee(&true), 200_000_000);
+}
+
+// ============================================================================
+// Allowlist Mode Tests - Issue #2245
+// ============================================================================
+
+#[test]
+fn test_allowlist_mode_transfer_enforcement() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let contract_id = env.register_contract(None, TokenFactory);
+    let client = TokenFactoryClient::new(&env, &contract_id);
+
+    let admin = Address::generate(&env);
+    let treasury = Address::generate(&env);
+    let creator = Address::generate(&env);
+    let allowed = Address::generate(&env);
+    let blocked = Address::generate(&env);
+    client.initialize(&admin, &treasury, &70_000_000, &30_000_000);
+
+    let token_address = client.create_token(
+        &creator,
+        &String::from_str(&env, "Allow Token"),
+        &String::from_str(&env, "ALW"),
+        &7,
+        &1_000_000,
+        &None,
+        &70_000_000,
+    );
+
+    // Enable allowlist mode
+    client.set_allowlist_mode(&admin, &token_address, &true);
+    assert!(client.is_allowlist_mode(&token_address));
+
+    // Add allowed address
+    client.add_to_allowlist(&admin, &token_address, &allowed);
+    assert!(client.is_allowlisted(&token_address, &allowed));
+    assert!(!client.is_allowlisted(&token_address, &blocked));
+
+    // Transfer to allowed address succeeds
+    client.transfer(&token_address, &creator, &allowed, &100_000);
+
+    // Remove from allowlist
+    client.remove_from_allowlist(&admin, &token_address, &allowed);
+    assert!(!client.is_allowlisted(&token_address, &allowed));
+}
+
+#[test]
+#[should_panic(expected = "Error(Contract, #2)")]
+fn test_allowlist_management_unauthorized() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let contract_id = env.register_contract(None, TokenFactory);
+    let client = TokenFactoryClient::new(&env, &contract_id);
+
+    let admin = Address::generate(&env);
+    let treasury = Address::generate(&env);
+    let creator = Address::generate(&env);
+    let non_admin = Address::generate(&env);
+    let target = Address::generate(&env);
+    client.initialize(&admin, &treasury, &70_000_000, &30_000_000);
+
+    let token_address = client.create_token(
+        &creator,
+        &String::from_str(&env, "Unauth Allow"),
+        &String::from_str(&env, "UALW"),
+        &7,
+        &1_000_000,
+        &None,
+        &70_000_000,
+    );
+
+    client.add_to_allowlist(&non_admin, &token_address, &target);
+}
+
+#[test]
+fn test_allowlist_mode_mint_enforcement() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let contract_id = env.register_contract(None, TokenFactory);
+    let client = TokenFactoryClient::new(&env, &contract_id);
+
+    let admin = Address::generate(&env);
+    let treasury = Address::generate(&env);
+    let creator = Address::generate(&env);
+    let recipient = Address::generate(&env);
+    client.initialize(&admin, &treasury, &70_000_000, &30_000_000);
+
+    let token_address = client.create_token(
+        &creator,
+        &String::from_str(&env, "Mint Allow"),
+        &String::from_str(&env, "MALW"),
+        &7,
+        &1_000_000,
+        &None,
+        &70_000_000,
+    );
+
+    client.set_allowlist_mode(&admin, &token_address, &true);
+    client.add_to_allowlist(&admin, &token_address, &recipient);
+
+    // Mint to allowlisted recipient succeeds
+    client.mint_tokens(&admin, &token_address, &recipient, &500_000);
+
+    let info = client.get_token_info_by_address(&token_address);
+    assert_eq!(info.total_supply, 1_500_000);
 }
 
 #[test]

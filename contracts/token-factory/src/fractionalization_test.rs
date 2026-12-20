@@ -1,336 +1,294 @@
-#[cfg(test)]
-mod token_fractionalization_test {
-    use super::*;
-    use soroban_sdk::{
-        testutils::{Address as _, AuthorizedFunction, AuthorizedInvocation},
-        Address, BytesN, Env, String,
-    };
+//! Fractionalization Entry Point Tests
+//!
+//! Covers `fractionalize` / `redeem_fractional_asset` / status queries at
+//! the contract entry-point level (via `TokenFactoryClient`), matching the
+//! acceptance criteria: fractionalize/redeem happy path, double
+//! fractionalization rejection, unauthorized redemption, asset-uniqueness
+//! enforcement, and partial-shares redemption rejection.
+//!
+//! The locked "unique asset" is a real Stellar Asset Contract instance
+//! registered via `Env::register_stellar_asset_contract_v2`, exercised
+//! through the standard `soroban_sdk::token` client — the same mechanism
+//! this crate already uses for real token custody in `vault.rs`.
 
-    fn setup() -> (Env, Address, Address, Address) {
-        let env = Env::default();
-        env.mock_all_auths();
+#![cfg(test)]
 
-        let contract_id = env.register_contract(None, TokenFactory);
-        let admin = Address::generate(&env);
-        let treasury = Address::generate(&env);
-        let owner = Address::generate(&env);
+use crate::types::{Error, FractionalStatus, FractionalizationParams};
+use crate::{TokenFactory, TokenFactoryClient};
+use soroban_sdk::testutils::Address as _;
+use soroban_sdk::{token, Address, BytesN, Env, String};
 
-        // Initialize factory
-        let factory = TokenFactoryClient::new(&env, &contract_id);
-        factory.initialize(&admin, &treasury, &1_000_000, &500_000);
+const BASE_FEE: i128 = 70_000_000;
+const METADATA_FEE: i128 = 30_000_000;
 
-        (env, contract_id, admin, owner)
+struct TestCtx {
+    env: Env,
+    contract_id: Address,
+    owner: Address,
+    asset_contract: Address,
+    asset_id: BytesN<32>,
+}
+
+impl TestCtx {
+    fn client(&self) -> TokenFactoryClient<'_> {
+        TokenFactoryClient::new(&self.env, &self.contract_id)
     }
 
-    #[test]
-    fn test_fractionalize_asset_success() {
-        let (env, contract_id, _admin, owner) = setup();
-        let factory = TokenFactoryClient::new(&env, &contract_id);
-
-        let asset_id = BytesN::from_array(&env, &[1u8; 32]);
-        let asset_contract = Address::generate(&env);
-        let total_supply = 1_000_000_0000000; // 1M tokens with 7 decimals
-        let token_name = String::from_str(&env, "Fractional Art");
-        let token_symbol = String::from_str(&env, "FART");
-
-        // Test successful fractionalization
-        let result = factory.fractionalize_asset(
-            &owner,
-            &asset_id,
-            &asset_contract,
-            &total_supply,
-            &token_name,
-            &token_symbol,
-        );
-
-        assert!(result.is_ok());
-        let (vault_id, fractional_token) = result.unwrap();
-        assert_eq!(vault_id, 1);
-
-        // Verify vault was created
-        let vault = factory.get_fractional_vault(&vault_id).unwrap();
-        assert_eq!(vault.asset_id, asset_id);
-        assert_eq!(vault.owner, owner);
-        assert_eq!(vault.total_supply, total_supply);
-        assert_eq!(vault.status, types::FractionalStatus::Active);
-
-        // Verify asset is marked as fractionalized
-        assert!(factory.is_asset_fractionalized(&asset_id));
-
-        // Verify authorization was required
-        assert_eq!(
-            env.auths(),
-            std::vec![(
-                owner.clone(),
-                AuthorizedInvocation {
-                    function: AuthorizedFunction::Contract((
-                        contract_id.clone(),
-                        symbol_short!("frac_ast"),
-                        (
-                            owner.clone(),
-                            asset_id.clone(),
-                            asset_contract.clone(),
-                            total_supply,
-                            token_name.clone(),
-                            token_symbol.clone(),
-                        ).into_val(&env)
-                    )),
-                    sub_invocations: std::vec![]
-                }
-            )]
-        );
+    fn params(&self, total_supply: i128) -> FractionalizationParams {
+        FractionalizationParams {
+            asset_id: self.asset_id.clone(),
+            asset_contract: self.asset_contract.clone(),
+            total_supply,
+            token_name: String::from_str(&self.env, "Fractional Shares"),
+            token_symbol: String::from_str(&self.env, "FRAC"),
+        }
     }
+}
 
-    #[test]
-    fn test_fractionalize_asset_already_fractionalized() {
-        let (env, contract_id, _admin, owner) = setup();
-        let factory = TokenFactoryClient::new(&env, &contract_id);
+/// Deploys and initializes the factory, registers a real Stellar Asset
+/// Contract to stand in for the unique external asset, and mints exactly
+/// one unit of it to a fresh `owner`.
+fn setup() -> TestCtx {
+    let env = Env::default();
+    env.mock_all_auths();
 
-        let asset_id = BytesN::from_array(&env, &[1u8; 32]);
-        let asset_contract = Address::generate(&env);
-        let total_supply = 1_000_000_0000000;
-        let token_name = String::from_str(&env, "Fractional Art");
-        let token_symbol = String::from_str(&env, "FART");
+    let contract_id = env.register_contract(None, TokenFactory);
+    let client = TokenFactoryClient::new(&env, &contract_id);
 
-        // First fractionalization should succeed
-        factory.fractionalize_asset(
-            &owner,
-            &asset_id,
-            &asset_contract,
-            &total_supply,
-            &token_name,
-            &token_symbol,
-        ).unwrap();
+    let admin = Address::generate(&env);
+    let treasury = Address::generate(&env);
+    client.initialize(&admin, &treasury, &BASE_FEE, &METADATA_FEE);
 
-        // Second fractionalization should fail
-        let result = factory.fractionalize_asset(
-            &owner,
-            &asset_id,
-            &asset_contract,
-            &total_supply,
-            &token_name,
-            &token_symbol,
-        );
+    let asset_admin = Address::generate(&env);
+    let asset = env.register_stellar_asset_contract_v2(asset_admin.clone());
+    let asset_contract = asset.address();
 
-        assert_eq!(result, Err(Ok(Error::AssetAlreadyFractionalized)));
+    let owner = Address::generate(&env);
+    token::StellarAssetClient::new(&env, &asset_contract).mint(&owner, &1);
+
+    let asset_id = BytesN::from_array(&env, &[7u8; 32]);
+
+    TestCtx {
+        env,
+        contract_id,
+        owner,
+        asset_contract,
+        asset_id,
     }
+}
 
-    #[test]
-    fn test_fractionalize_asset_invalid_parameters() {
-        let (env, contract_id, _admin, owner) = setup();
-        let factory = TokenFactoryClient::new(&env, &contract_id);
+// ════════════════════════════════════════════════════════════════════════
+// Happy path
+// ════════════════════════════════════════════════════════════════════════
 
-        let asset_id = BytesN::from_array(&env, &[1u8; 32]);
-        let asset_contract = Address::generate(&env);
-        let token_name = String::from_str(&env, "Fractional Art");
-        let token_symbol = String::from_str(&env, "FART");
+#[test]
+fn test_fractionalize_and_redeem_happy_path() {
+    let ctx = setup();
+    let client = ctx.client();
+    let asset_token = token::Client::new(&ctx.env, &ctx.asset_contract);
 
-        // Test with zero supply
-        let result = factory.fractionalize_asset(
-            &owner,
-            &asset_id,
-            &asset_contract,
-            &0,
-            &token_name,
-            &token_symbol,
-        );
+    let vault_id = client.fractionalize(&ctx.owner, &ctx.params(1_000));
 
-        assert_eq!(result, Err(Ok(Error::InvalidParameters)));
+    // Asset locked away from the owner into the contract's custody.
+    assert_eq!(asset_token.balance(&ctx.owner), 0);
+    assert_eq!(asset_token.balance(&ctx.contract_id), 1);
 
-        // Test with negative supply
-        let result = factory.fractionalize_asset(
-            &owner,
-            &asset_id,
-            &asset_contract,
-            &(-1000),
-            &token_name,
-            &token_symbol,
-        );
+    // Shares minted entirely to owner.
+    assert_eq!(
+        client.get_fractional_share_balance(&vault_id, &ctx.owner),
+        1_000
+    );
+    assert!(client.is_asset_fractionalized(&vault_id));
 
-        assert_eq!(result, Err(Ok(Error::InvalidParameters)));
-    }
+    let vault = client.get_fractional_vault(&vault_id).unwrap();
+    assert_eq!(vault.id, vault_id);
+    assert_eq!(vault.asset_contract, ctx.asset_contract);
+    assert_eq!(vault.asset_id, ctx.asset_id);
+    assert_eq!(vault.owner, ctx.owner);
+    assert_eq!(vault.total_supply, 1_000);
+    assert_eq!(vault.status, FractionalStatus::Active);
 
-    #[test]
-    fn test_redeem_asset_success() {
-        let (env, contract_id, _admin, owner) = setup();
-        let factory = TokenFactoryClient::new(&env, &contract_id);
+    // Redeem: owner holds 100% of shares.
+    client.redeem_fractional_asset(&ctx.owner, &vault_id);
 
-        let asset_id = BytesN::from_array(&env, &[1u8; 32]);
-        let asset_contract = Address::generate(&env);
-        let total_supply = 1_000_000_0000000;
-        let token_name = String::from_str(&env, "Fractional Art");
-        let token_symbol = String::from_str(&env, "FART");
+    assert_eq!(asset_token.balance(&ctx.owner), 1);
+    assert_eq!(asset_token.balance(&ctx.contract_id), 0);
+    assert_eq!(
+        client.get_fractional_share_balance(&vault_id, &ctx.owner),
+        0
+    );
+    assert!(!client.is_asset_fractionalized(&vault_id));
 
-        // Fractionalize asset
-        let (vault_id, fractional_token) = factory.fractionalize_asset(
-            &owner,
-            &asset_id,
-            &asset_contract,
-            &total_supply,
-            &token_name,
-            &token_symbol,
-        ).unwrap();
+    let vault = client.get_fractional_vault(&vault_id).unwrap();
+    assert_eq!(vault.status, FractionalStatus::Redeemed);
+}
 
-        // Owner should have all fractional tokens
-        let token_client = soroban_sdk::token::Client::new(&env, &fractional_token);
-        let balance = token_client.balance(&owner);
-        assert_eq!(balance, total_supply);
+#[test]
+fn test_transferred_shares_can_reaccumulate_for_redemption() {
+    let ctx = setup();
+    let client = ctx.client();
+    let asset_token = token::Client::new(&ctx.env, &ctx.asset_contract);
+    let vault_id = client.fractionalize(&ctx.owner, &ctx.params(1_000));
+    let second_holder = Address::generate(&ctx.env);
 
-        // Test successful redemption
-        let result = factory.redeem_asset(&owner, &vault_id);
-        assert!(result.is_ok());
+    client.transfer_fractional_shares(&vault_id, &ctx.owner, &second_holder, &400);
+    assert_eq!(
+        client.get_fractional_share_balance(&vault_id, &ctx.owner),
+        600
+    );
+    assert_eq!(
+        client.get_fractional_share_balance(&vault_id, &second_holder),
+        400
+    );
 
-        // Verify vault status changed
-        let vault = factory.get_fractional_vault(&vault_id).unwrap();
-        assert_eq!(vault.status, types::FractionalStatus::Redeemed);
+    client.transfer_fractional_shares(&vault_id, &second_holder, &ctx.owner, &400);
+    assert_eq!(
+        client.get_fractional_share_balance(&vault_id, &ctx.owner),
+        1_000
+    );
+    client.redeem_fractional_asset(&ctx.owner, &vault_id);
 
-        // Verify asset is no longer marked as fractionalized
-        assert!(!factory.is_asset_fractionalized(&asset_id));
+    assert_eq!(asset_token.balance(&ctx.owner), 1);
+    assert_eq!(
+        client.get_fractional_share_balance(&vault_id, &ctx.owner),
+        0
+    );
+}
 
-        // Verify tokens were burned
-        let balance_after = token_client.balance(&owner);
-        assert_eq!(balance_after, 0);
-    }
+// ════════════════════════════════════════════════════════════════════════
+// Double-fractionalization rejection
+// ════════════════════════════════════════════════════════════════════════
 
-    #[test]
-    fn test_redeem_asset_insufficient_tokens() {
-        let (env, contract_id, _admin, owner) = setup();
-        let factory = TokenFactoryClient::new(&env, &contract_id);
+#[test]
+fn test_double_fractionalization_rejected() {
+    let ctx = setup();
+    let client = ctx.client();
 
-        let asset_id = BytesN::from_array(&env, &[1u8; 32]);
-        let asset_contract = Address::generate(&env);
-        let total_supply = 1_000_000_0000000;
-        let token_name = String::from_str(&env, "Fractional Art");
-        let token_symbol = String::from_str(&env, "FART");
+    client.fractionalize(&ctx.owner, &ctx.params(1_000));
 
-        // Fractionalize asset
-        let (vault_id, fractional_token) = factory.fractionalize_asset(
-            &owner,
-            &asset_id,
-            &asset_contract,
-            &total_supply,
-            &token_name,
-            &token_symbol,
-        ).unwrap();
+    // Same (asset_contract, asset_id) pair, still active — must be rejected
+    // even though the owner no longer holds a spendable unit of the asset.
+    let result = client.try_fractionalize(&ctx.owner, &ctx.params(500));
+    assert_eq!(result, Err(Ok(Error::AssetAlreadyFractionalized)));
+}
 
-        // Transfer some tokens to another user
-        let other_user = Address::generate(&env);
-        let token_client = soroban_sdk::token::Client::new(&env, &fractional_token);
-        token_client.transfer(&owner, &other_user, &(total_supply / 2));
+#[test]
+fn test_refractionalize_after_redeem_succeeds() {
+    let ctx = setup();
+    let client = ctx.client();
 
-        // Owner no longer has 100% of tokens, redemption should fail
-        let result = factory.redeem_asset(&owner, &vault_id);
-        assert_eq!(result, Err(Ok(Error::InsufficientFractionalTokens)));
+    let vault_id = client.fractionalize(&ctx.owner, &ctx.params(1_000));
+    client.redeem_fractional_asset(&ctx.owner, &vault_id);
 
-        // Other user also doesn't have 100%, should fail
-        let result = factory.redeem_asset(&other_user, &vault_id);
-        assert_eq!(result, Err(Ok(Error::InsufficientFractionalTokens)));
-    }
+    // Asset is back with owner as a whole unit; fractionalizing again must succeed.
+    let result = client.try_fractionalize(&ctx.owner, &ctx.params(250));
+    assert!(result.is_ok());
+}
 
-    #[test]
-    fn test_redeem_asset_not_found() {
-        let (env, contract_id, _admin, owner) = setup();
-        let factory = TokenFactoryClient::new(&env, &contract_id);
+// ════════════════════════════════════════════════════════════════════════
+// Unauthorized redemption
+// ════════════════════════════════════════════════════════════════════════
 
-        // Try to redeem non-existent vault
-        let result = factory.redeem_asset(&owner, &999);
-        assert_eq!(result, Err(Ok(Error::FractionalVaultNotFound)));
-    }
+#[test]
+fn test_unauthorized_redemption_rejected() {
+    let ctx = setup();
+    let client = ctx.client();
 
-    #[test]
-    fn test_redeem_asset_already_redeemed() {
-        let (env, contract_id, _admin, owner) = setup();
-        let factory = TokenFactoryClient::new(&env, &contract_id);
+    let vault_id = client.fractionalize(&ctx.owner, &ctx.params(1_000));
 
-        let asset_id = BytesN::from_array(&env, &[1u8; 32]);
-        let asset_contract = Address::generate(&env);
-        let total_supply = 1_000_000_0000000;
-        let token_name = String::from_str(&env, "Fractional Art");
-        let token_symbol = String::from_str(&env, "FART");
+    // Attacker holds zero shares and never locked the asset.
+    let attacker = Address::generate(&ctx.env);
+    let result = client.try_redeem_fractional_asset(&attacker, &vault_id);
+    assert_eq!(result, Err(Ok(Error::InsufficientShares)));
+}
 
-        // Fractionalize and redeem asset
-        let (vault_id, _) = factory.fractionalize_asset(
-            &owner,
-            &asset_id,
-            &asset_contract,
-            &total_supply,
-            &token_name,
-            &token_symbol,
-        ).unwrap();
+// ════════════════════════════════════════════════════════════════════════
+// Asset-uniqueness enforcement
+// ════════════════════════════════════════════════════════════════════════
 
-        factory.redeem_asset(&owner, &vault_id).unwrap();
+#[test]
+fn test_asset_uniqueness_enforced_across_owners() {
+    let ctx = setup();
+    let client = ctx.client();
 
-        // Try to redeem again
-        let result = factory.redeem_asset(&owner, &vault_id);
-        assert_eq!(result, Err(Ok(Error::AssetAlreadyRedeemed)));
-    }
+    client.fractionalize(&ctx.owner, &ctx.params(1_000));
 
-    #[test]
-    fn test_get_fractional_vault() {
-        let (env, contract_id, _admin, owner) = setup();
-        let factory = TokenFactoryClient::new(&env, &contract_id);
+    // A different address cannot fractionalize the same (asset_contract,
+    // asset_id) identity while it is actively locked, even with a fresh
+    // FractionalizationParams — uniqueness of the underlying asset is
+    // enforced regardless of who calls.
+    let second_owner = Address::generate(&ctx.env);
+    let mut params = ctx.params(1_000);
+    params.total_supply = 42;
+    let result = client.try_fractionalize(&second_owner, &params);
+    assert_eq!(result, Err(Ok(Error::AssetAlreadyFractionalized)));
+}
 
-        let asset_id = BytesN::from_array(&env, &[1u8; 32]);
-        let asset_contract = Address::generate(&env);
-        let total_supply = 1_000_000_0000000;
-        let token_name = String::from_str(&env, "Fractional Art");
-        let token_symbol = String::from_str(&env, "FART");
+#[test]
+fn test_fractionalize_zero_or_negative_supply_rejected() {
+    let ctx = setup();
+    let client = ctx.client();
 
-        // Fractionalize asset
-        let (vault_id, fractional_token) = factory.fractionalize_asset(
-            &owner,
-            &asset_id,
-            &asset_contract,
-            &total_supply,
-            &token_name,
-            &token_symbol,
-        ).unwrap();
+    let result = client.try_fractionalize(&ctx.owner, &ctx.params(0));
+    assert_eq!(result, Err(Ok(Error::InvalidAmount)));
 
-        // Get vault info
-        let vault = factory.get_fractional_vault(&vault_id).unwrap();
-        assert_eq!(vault.id, vault_id);
-        assert_eq!(vault.asset_id, asset_id);
-        assert_eq!(vault.asset_contract, asset_contract);
-        assert_eq!(vault.owner, owner);
-        assert_eq!(vault.fractional_token, fractional_token);
-        assert_eq!(vault.total_supply, total_supply);
-        assert_eq!(vault.status, types::FractionalStatus::Active);
-        assert!(vault.created_at > 0);
+    let result = client.try_fractionalize(&ctx.owner, &ctx.params(-1));
+    assert_eq!(result, Err(Ok(Error::InvalidAmount)));
+}
 
-        // Test non-existent vault
-        let result = factory.get_fractional_vault(&999);
-        assert_eq!(result, Err(Ok(Error::FractionalVaultNotFound)));
-    }
+// ════════════════════════════════════════════════════════════════════════
+// Partial-shares redemption rejection
+// ════════════════════════════════════════════════════════════════════════
 
-    #[test]
-    fn test_is_asset_fractionalized() {
-        let (env, contract_id, _admin, owner) = setup();
-        let factory = TokenFactoryClient::new(&env, &contract_id);
+#[test]
+fn test_partial_shares_redemption_rejected() {
+    let ctx = setup();
+    let client = ctx.client();
 
-        let asset_id = BytesN::from_array(&env, &[1u8; 32]);
-        let asset_contract = Address::generate(&env);
-        let total_supply = 1_000_000_0000000;
-        let token_name = String::from_str(&env, "Fractional Art");
-        let token_symbol = String::from_str(&env, "FART");
+    let vault_id = client.fractionalize(&ctx.owner, &ctx.params(1_000));
 
-        // Initially not fractionalized
-        assert!(!factory.is_asset_fractionalized(&asset_id));
+    let other_holder = Address::generate(&ctx.env);
+    client.transfer_fractional_shares(&vault_id, &ctx.owner, &other_holder, &400);
 
-        // Fractionalize asset
-        let (vault_id, _) = factory.fractionalize_asset(
-            &owner,
-            &asset_id,
-            &asset_contract,
-            &total_supply,
-            &token_name,
-            &token_symbol,
-        ).unwrap();
+    let result = client.try_redeem_fractional_asset(&ctx.owner, &vault_id);
+    assert_eq!(result, Err(Ok(Error::InsufficientShares)));
 
-        // Now should be fractionalized
-        assert!(factory.is_asset_fractionalized(&asset_id));
+    // The other holder alone doesn't have 100% either.
+    let result = client.try_redeem_fractional_asset(&other_holder, &vault_id);
+    assert_eq!(result, Err(Ok(Error::InsufficientShares)));
+}
 
-        // After redemption, should not be fractionalized
-        factory.redeem_asset(&owner, &vault_id).unwrap();
-        assert!(!factory.is_asset_fractionalized(&asset_id));
-    }
+// ════════════════════════════════════════════════════════════════════════
+// Misc coverage
+// ════════════════════════════════════════════════════════════════════════
+
+#[test]
+fn test_redeem_nonexistent_vault_rejected() {
+    let ctx = setup();
+    let client = ctx.client();
+    let caller = Address::generate(&ctx.env);
+
+    let result = client.try_redeem_fractional_asset(&caller, &9999_u64);
+    assert_eq!(result, Err(Ok(Error::FractionalVaultNotFound)));
+}
+
+#[test]
+fn test_redeem_already_redeemed_vault_rejected() {
+    let ctx = setup();
+    let client = ctx.client();
+
+    let vault_id = client.fractionalize(&ctx.owner, &ctx.params(1_000));
+    client.redeem_fractional_asset(&ctx.owner, &vault_id);
+
+    let result = client.try_redeem_fractional_asset(&ctx.owner, &vault_id);
+    assert_eq!(result, Err(Ok(Error::FractionalVaultNotFound)));
+}
+
+#[test]
+fn test_get_fractional_vault_none_for_unknown_id() {
+    let ctx = setup();
+    let client = ctx.client();
+
+    assert!(client.get_fractional_vault(&9999_u64).is_none());
+    assert!(!client.is_asset_fractionalized(&9999_u64));
 }

@@ -11,6 +11,15 @@ import { ConfigService } from "@nestjs/config";
 import { Reflector } from "@nestjs/core";
 import * as crypto from "crypto";
 
+/**
+ * Request guard for deployment-configured API keys and route scopes.
+ *
+ * This guard intentionally does not delegate to `ApiKeyManager` in `apiKey.ts`: it validates the
+ * static `API_KEYS_CONFIG`/legacy `API_KEYS` credentials used at the HTTP boundary, while the
+ * manager owns lifecycle operations for dynamically issued `nlk_` keys. The kebab-case filename
+ * follows Nest's `*.guard.ts` convention; the older manager keeps its camelCase public filename.
+ */
+
 export const REQUIRED_SCOPES = "required_scopes";
 
 export interface ApiKeyConfig {
@@ -34,22 +43,29 @@ export class ApiKeyGuard implements CanActivate {
     const raw = this.configService.get<string>("API_KEYS_CONFIG", "");
     if (!raw) return;
 
+    // Guard against malformed/corrupt API_KEYS_CONFIG: a JSON.parse failure must never
+    // bubble up as an unhandled error. On failure we log a sanitized warning (never the
+    // raw value, which may contain secrets) and fall back to legacy API_KEYS parsing.
     try {
       const config = JSON.parse(raw) as ApiKeyConfig[];
       config.forEach((cfg) => {
         if (cfg.key) {
-          this.apiKeys.set(cfg.key, cfg);
+          const digest = this.hashKey(cfg.key);
+          this.apiKeys.set(digest, cfg);
         }
       });
-    } catch (e) {
-      this.logger.warn("Failed to parse API_KEYS_CONFIG, using legacy mode");
+    } catch {
+      this.logger.warn(
+        "Failed to parse API_KEYS_CONFIG (invalid JSON); falling back to legacy API_KEYS"
+      );
       const legacyRaw = this.configService.get<string>("API_KEYS", "");
       legacyRaw
         .split(",")
         .map((k) => k.trim())
         .filter(Boolean)
         .forEach((key) => {
-          this.apiKeys.set(key, { key, scopes: [] });
+          const digest = this.hashKey(key);
+          this.apiKeys.set(digest, { key, scopes: [] });
         });
     }
   }
@@ -94,17 +110,12 @@ export class ApiKeyGuard implements CanActivate {
   }
 
   private findKeyConfig(apiKey: string): ApiKeyConfig | null {
-    for (const [key, config] of this.apiKeys) {
-      if (this.safeCompare(apiKey, key)) {
-        return config;
-      }
-    }
-    return null;
+    const digest = this.hashKey(apiKey);
+    return this.apiKeys.get(digest) || null;
   }
 
-  private safeCompare(a: string, b: string): boolean {
-    if (a.length !== b.length) return false;
-    return crypto.timingSafeEqual(Buffer.from(a), Buffer.from(b));
+  private hashKey(apiKey: string): string {
+    return crypto.createHash("sha256").update(apiKey).digest("hex");
   }
 }
 

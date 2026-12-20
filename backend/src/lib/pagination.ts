@@ -1,123 +1,64 @@
-import { Buffer } from 'buffer';
+/**
+ * Shared helpers for parsing numeric pagination query parameters.
+ *
+ * All helpers parse with an explicit radix of 10 and guard against `NaN`
+ * so that malformed input (e.g. `?limit=abc`) falls back to a safe default
+ * instead of propagating `NaN` into downstream queries.
+ */
 
-export interface PaginationParams {
-  cursor?: string;
-  limit?: number;
-  direction?: 'forward' | 'backward';
+/**
+ * Parse a `limit`-style query parameter.
+ *
+ * - Parses with radix 10.
+ * - Returns `defaultValue` when the input is `undefined`, empty, or `NaN`.
+ * - Rejects negatives by falling back to `defaultValue`.
+ * - Caps the result at `max` via `Math.min`.
+ *
+ * @param value Raw query parameter value.
+ * @param defaultValue Fallback used for missing/invalid/negative input.
+ * @param max Upper bound applied to the parsed value.
+ */
+export function parseLimit(
+  value: unknown,
+  defaultValue: number,
+  max: number,
+): number {
+  if (value === undefined || value === null || value === '') {
+    return defaultValue;
+  }
+
+  const parsed = parseInt(String(value), 10);
+
+  if (Number.isNaN(parsed) || parsed < 0) {
+    return defaultValue;
+  }
+
+  return Math.min(parsed, max);
 }
 
-export interface PaginatedResult<T> {
-  items: T[];
-  nextCursor?: string;
-  prevCursor?: string;
-  hasMore: boolean;
-  total?: number;
-}
-
-export class CursorPagination {
-  private static readonly DEFAULT_LIMIT = 20;
-  private static readonly MAX_LIMIT = 100;
-
-  static encodeCursor(value: string | number): string {
-    return Buffer.from(String(value)).toString('base64');
+/**
+ * Parse a non-negative integer query parameter (e.g. `offset`).
+ *
+ * - Parses with radix 10.
+ * - Returns `defaultValue` when the input is `undefined`, empty, or `NaN`.
+ * - Clamps negatives to `0`.
+ *
+ * @param value Raw query parameter value.
+ * @param defaultValue Fallback used for missing/invalid input.
+ */
+export function parseNonNegativeInt(
+  value: unknown,
+  defaultValue: number,
+): number {
+  if (value === undefined || value === null || value === '') {
+    return defaultValue;
   }
 
-  static decodeCursor(cursor: string): string {
-    try {
-      return Buffer.from(cursor, 'base64').toString('utf-8');
-    } catch {
-      throw new Error('Invalid cursor format');
-    }
+  const parsed = parseInt(String(value), 10);
+
+  if (Number.isNaN(parsed)) {
+    return defaultValue;
   }
 
-  static validateLimit(limit?: number): number {
-    if (!limit) return this.DEFAULT_LIMIT;
-    if (limit < 1) return this.DEFAULT_LIMIT;
-    if (limit > this.MAX_LIMIT) return this.MAX_LIMIT;
-    return limit;
-  }
-
-  static parsePaginationParams(params: PaginationParams) {
-    const limit = this.validateLimit(params.limit);
-    const direction = params.direction || 'forward';
-    let decodedCursor: string | null = null;
-
-    if (params.cursor) {
-      try {
-        decodedCursor = this.decodeCursor(params.cursor);
-      } catch {
-        throw new Error('Invalid cursor');
-      }
-    }
-
-    return { limit, direction, cursor: decodedCursor };
-  }
-
-  static paginate<T extends { id: string | number }>(
-    items: T[],
-    params: PaginationParams
-  ): PaginatedResult<T> {
-    const { limit, direction, cursor } = this.parsePaginationParams(params);
-
-    let startIndex = 0;
-    if (cursor) {
-      startIndex = items.findIndex(item => String(item.id) === cursor);
-      if (startIndex === -1) {
-        throw new Error('Cursor not found');
-      }
-      startIndex = direction === 'forward' ? startIndex + 1 : Math.max(0, startIndex - limit - 1);
-    }
-
-    const endIndex = startIndex + limit;
-    const paginatedItems = items.slice(startIndex, endIndex);
-
-    const nextCursor =
-      endIndex < items.length
-        ? this.encodeCursor(String(paginatedItems[paginatedItems.length - 1]?.id))
-        : undefined;
-
-    const prevCursor =
-      startIndex > 0
-        ? this.encodeCursor(String(paginatedItems[0]?.id))
-        : undefined;
-
-    return {
-      items: paginatedItems,
-      nextCursor,
-      prevCursor,
-      hasMore: endIndex < items.length,
-      total: items.length,
-    };
-  }
-
-  static async paginateAsync<T extends { id: string | number }>(
-    fetchFn: (offset: number, limit: number) => Promise<T[]>,
-    params: PaginationParams
-  ): Promise<PaginatedResult<T>> {
-    const { limit } = this.parsePaginationParams(params);
-
-    let offset = 0;
-    if (params.cursor) {
-      offset = parseInt(this.decodeCursor(params.cursor), 10);
-    }
-
-    const items = await fetchFn(offset, limit + 1);
-    const hasMore = items.length > limit;
-    const paginatedItems = items.slice(0, limit);
-
-    const nextCursor = hasMore
-      ? this.encodeCursor(String(offset + limit))
-      : undefined;
-
-    const prevCursor = offset > 0
-      ? this.encodeCursor(String(Math.max(0, offset - limit)))
-      : undefined;
-
-    return {
-      items: paginatedItems,
-      nextCursor,
-      prevCursor,
-      hasMore,
-    };
-  }
+  return Math.max(parsed, 0);
 }

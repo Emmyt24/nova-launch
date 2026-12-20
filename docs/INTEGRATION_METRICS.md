@@ -1,47 +1,47 @@
 # Integration Metrics
 
-Production metrics for the Nova Launch integration pipeline. All metrics are registered in `monitoring/metrics/prometheus-config.ts` under the `nova_launch_` prefix.
+Production metrics for the Nova Launch integration pipeline. All metrics are registered in `monitoring/metrics/prometheus-config.ts`.
 
 ---
 
 ## Wallet Submission
 
-### `nova_launch_wallet_submission_total`
+### `wallet_submissions_total`
 **Type:** Counter  
-**Labels:** `action`, `outcome`
+**Labels:** `network`, `status`
 
 Counts every wallet transaction submission attempt.
 
 | Label | Values |
 |-------|--------|
-| `action` | `deploy`, `burn`, `propose`, `vote` |
-| `outcome` | `success`, `simulation_failed`, `wallet_rejected`, `network_error` |
+| `network` | `mainnet`, `testnet`, `futurenet` |
+| `status` | `success`, `failure` |
 
-**Alert suggestion:** `rate(nova_launch_wallet_submission_total{outcome="simulation_failed"}[5m]) / rate(nova_launch_wallet_submission_total[5m]) > 0.1` — simulation failure rate above 10%.
+**Alert suggestion:** `rate(wallet_submissions_total{status="failure"}[5m]) / rate(wallet_submissions_total[5m]) > 0.1` — submission failure rate above 10%.
 
 ---
 
-### `nova_launch_tx_confirmation_duration_seconds`
+### `tx_confirmation_duration_seconds`
 **Type:** Histogram  
-**Labels:** `action`, `outcome`  
-**Buckets:** 1, 3, 5, 10, 20, 30, 60, 120 seconds
+**Labels:** `network`, `status`  
+**Buckets:** 1, 5, 10, 30, 60, 120, 300 seconds
 
 Time from wallet submission to on-chain confirmation.
 
-**Alert suggestion:** `histogram_quantile(0.95, nova_launch_tx_confirmation_duration_seconds_bucket{outcome="success"}) > 30` — p95 confirmation latency above 30 s.
+**Alert suggestion:** `histogram_quantile(0.95, tx_confirmation_duration_seconds_bucket{status="confirmed"}) > 30` — p95 confirmation latency above 30 s.
 
 ---
 
 ## Event Ingestion
 
-### `nova_launch_event_ingestion_lag_seconds`
+### `event_ingestion_lag_seconds`
 **Type:** Histogram  
-**Labels:** `event_kind`  
-**Buckets:** 1, 2, 5, 10, 30, 60, 120, 300 seconds
+**Labels:** `event_type`  
+**Buckets:** 0.5, 1, 2, 5, 10, 30, 60 seconds
 
 Lag between ledger close time and the moment the backend finishes processing the event. Emitted in `StellarEventListener.processEvent()`.
 
-| `event_kind` examples | Description |
+| `event_type` examples | Description |
 |-----------------------|-------------|
 | `token_created` | New token deployed |
 | `token_burned` | Self-burn |
@@ -50,53 +50,88 @@ Lag between ledger close time and the moment the backend finishes processing the
 | `vault_created` | Vault opened |
 | `campaign_created` | Buyback campaign |
 
-**Alert suggestion:** `histogram_quantile(0.99, nova_launch_event_ingestion_lag_seconds_bucket[10m]) > 60` — p99 ingestion lag above 60 s.
+**Alert suggestion:** `histogram_quantile(0.99, event_ingestion_lag_seconds_bucket[10m]) > 60` — p99 ingestion lag above 60 s.
 
 ---
 
-### `nova_launch_events_processed_total`
+### `events_processed_total`
 **Type:** Counter  
-**Labels:** `event_kind`, `outcome`
+**Labels:** `event_type`, `status`
 
-| `outcome` | Meaning |
-|-----------|---------|
+| `status` | Meaning |
+|----------|---------|
 | `success` | Event fully processed and projected |
-| `error` | Processing threw an exception |
+| `failure` | Processing threw an exception |
 
-**Alert suggestion:** `rate(nova_launch_events_processed_total{outcome="error"}[5m]) > 0` — any processing errors.
+A `failure` does not advance the event cursor: the cursor is committed only after an
+event's projection writes succeed, so the failed event is retried on the next poll
+rather than skipped.
+
+**Alert suggestion:** `rate(events_processed_total{status="failure"}[5m]) > 0` — any processing errors.
+
+---
+
+### Listener ledger lag (chain head vs processed ledger)
+
+Source: `backend/src/lib/metrics/listenerLagMetrics.ts`. The listener looks up
+the chain head (`core_latest_ledger` from Horizon) at most once every
+`LISTENER_HEAD_REFRESH_MS` (default `15000`) during polling, and once more during
+the reconnect catchup check. It records the processed ledger after each event's
+cursor is saved.
+
+| Metric | Type | Meaning |
+|--------|------|---------|
+| `stellar_listener_latest_ledger` | Gauge | Latest ledger reported by Horizon |
+| `stellar_listener_processed_ledger` | Gauge | Ledger of the last processed event |
+| `stellar_listener_ledger_lag` | Gauge | `latest_ledger - processed_ledger`, floored at 0 |
+| `stellar_listener_head_last_updated_timestamp_seconds` | Gauge | Unix time of the last successful head lookup |
+| `stellar_listener_ledgers_processed_total` | Counter | Total ledgers the processed ledger has advanced |
+| `stellar_listener_head_fetch_failures_total` | Counter | Failed or empty head lookups |
+
+The head never moves backwards. If a processed event's ledger is beyond the last
+known head, the head is raised to match it, so lag is never negative.
+
+`StellarEventListener#getLedgerLag()` returns the same values as
+`{ latestLedger, processedLedger, lag }`.
+
+**Alert rules:** see `monitoring/prometheus/alerts/listener-lag.yml`. It defines:
+
+- `EventListenerLagWarning`: lag above 60 ledgers for 5 minutes
+- `EventListenerLagCritical`: lag above 720 ledgers for 5 minutes
+- `EventListenerStalled`: lag with no progress
+- `EventListenerHeadStale`: head not refreshed for more than 5 minutes
 
 ---
 
 ## Webhook Reliability
 
-### `nova_launch_webhook_delivery_total`
+### `webhook_deliveries_total`
 **Type:** Counter  
-**Labels:** `event_type`, `outcome`
+**Labels:** `status`, `event_type`
 
-| `outcome` | Meaning |
-|-----------|---------|
+| `status` | Meaning |
+|----------|---------|
 | `success` | Delivered on first or subsequent attempt |
-| `failed` | Non-retryable 4xx response |
-| `exhausted` | All retries consumed without success |
+| `failure` | Non-retryable error or retries exhausted |
 
-**Alert suggestion:** `rate(nova_launch_webhook_delivery_total{outcome="exhausted"}[5m]) > 0` — any exhausted deliveries.
+**Alert suggestion:** `rate(webhook_deliveries_total{status="failure"}[5m]) > 0` — any failed deliveries.
 
 ---
 
-### `nova_launch_webhook_retry_total`
+### `webhook_retries_total`
 **Type:** Counter  
 **Labels:** `event_type`
 
 Counts retry attempts beyond the first. A rising rate indicates persistent endpoint instability.
 
-**Alert suggestion:** `rate(nova_launch_webhook_retry_total[5m]) > 1` — sustained retry pressure.
+**Alert suggestion:** `rate(webhook_retries_total[5m]) > 1` — sustained retry pressure.
 
 ---
 
-### `nova_launch_webhook_delivery_duration_seconds`
+### `webhook_delivery_duration_seconds`
 **Type:** Histogram  
-**Labels:** `event_type`, `outcome`  
-**Buckets:** 0.1, 0.5, 1, 2, 5, 10, 30 seconds
+**Labels:** `status`, `event_type`  
+**Buckets:** 0.1, 0.5, 1, 2, 5, 10 seconds
 
 Time from first delivery attempt to final outcome (success or exhaustion).
 
@@ -124,16 +159,20 @@ All events carry an `action` property (`deploy`, `burn`, `propose`, `vote`) for 
 
 ```promql
 # Wallet submission success rate (5 min window)
-sum(rate(nova_launch_wallet_submission_total{outcome="success"}[5m]))
-/ sum(rate(nova_launch_wallet_submission_total[5m]))
+sum(rate(wallet_submissions_total{status="success"}[5m]))
+/ sum(rate(wallet_submissions_total[5m]))
 
 # p95 confirmation latency
-histogram_quantile(0.95, sum by (le) (rate(nova_launch_tx_confirmation_duration_seconds_bucket[5m])))
+histogram_quantile(0.95, sum by (le) (rate(tx_confirmation_duration_seconds_bucket[5m])))
+
+# Listener ledger lag
+max(stellar_listener_ledger_lag)
 
 # p99 ingestion lag
-histogram_quantile(0.99, sum by (le, event_kind) (rate(nova_launch_event_ingestion_lag_seconds_bucket[10m])))
+histogram_quantile(0.99, sum by (le, event_type) (rate(event_ingestion_lag_seconds_bucket[10m])))
 
 # Webhook success rate
-sum(rate(nova_launch_webhook_delivery_total{outcome="success"}[5m]))
-/ sum(rate(nova_launch_webhook_delivery_total[5m]))
+sum(rate(webhook_deliveries_total{status="success"}[5m]))
+/ sum(rate(webhook_deliveries_total[5m]))
 ```
+

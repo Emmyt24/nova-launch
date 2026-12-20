@@ -15,14 +15,15 @@ import type {
   AppError, 
   BurnTokenParams, 
   BurnResult,
+  DeployProgressEvent,
 } from '../types';
 import { ErrorCode } from '../types';
 import { FACTORY_METHODS } from '../contracts/factoryAbi';
 import { mappers } from '../contracts/mappers';
 import { WalletService } from './wallet';
 import type { ProposalParams, VoteParams } from '../types/governance';
-import type { OnChainBuybackCampaign } from '../types/campaign';
-import { decodeSimulationError } from './stellarErrors';
+import { estimateResourceCost } from './resourceCost';
+import { requestCostConfirmation } from './costConfirmation';
 import { SequenceNumberCache } from './sequenceNumberCache';
 
 export interface TransactionDetails {
@@ -136,171 +137,6 @@ export class StellarService {
     };
   }
 
-  async createBuybackCampaign(params: {
-    creatorAddress: string;
-    tokenIndex: number;
-    budget: bigint;
-    startTime: number;
-    endTime: number;
-    minInterval: number;
-    maxSlippageBps: number;
-    sourceToken: string;
-    targetToken: string;
-  }): Promise<{ txHash: string; campaignId: string }> {
-    if (!this.contractClient) {
-      throw this.createError(ErrorCode.CONTRACT_ERROR, 'Contract client not initialized');
-    }
-
-    const walletService = new WalletService();
-    const account = await this.server.getAccount(params.creatorAddress);
-
-    const operation = this.contractClient.call(
-      'create_buyback_campaign',
-      nativeToScVal(params.creatorAddress, { type: 'address' }),
-      nativeToScVal(params.tokenIndex, { type: 'u32' }),
-      nativeToScVal(params.budget, { type: 'i128' }),
-      nativeToScVal(params.startTime, { type: 'u64' }),
-      nativeToScVal(params.endTime, { type: 'u64' }),
-      nativeToScVal(params.minInterval, { type: 'u64' }),
-      nativeToScVal(params.maxSlippageBps, { type: 'u32' }),
-      nativeToScVal(params.sourceToken, { type: 'address' }),
-      nativeToScVal(params.targetToken, { type: 'address' })
-    );
-
-    const transaction = new TransactionBuilder(account, {
-      fee: BASE_FEE,
-      networkPassphrase: this.networkPassphrase,
-    })
-      .addOperation(operation)
-      .setTimeout(180)
-      .build();
-
-    const preparedTx = await this.server.prepareTransaction(transaction);
-    const signedXdr = await walletService.signTransaction(preparedTx.toXDR());
-    const signedTx = TransactionBuilder.fromXDR(signedXdr, this.networkPassphrase) as Transaction;
-
-    const response = await this.server.sendTransaction(signedTx);
-    if (response.status === 'ERROR') {
-      throw this.createError(ErrorCode.TRANSACTION_FAILED, 'Transaction submission failed');
-    }
-
-    const confirmed = await this.waitForTransaction(response.hash);
-    const campaignId: string =
-      confirmed.returnValue ? scValToNative(confirmed.returnValue).toString() : '0';
-
-    return { txHash: response.hash, campaignId };
-  }
-
-  async executeBuybackStep(
-    campaignId: number,
-    executorAddress: string
-  ): Promise<{ txHash: string }> {
-    if (!this.contractClient) {
-      throw this.createError(
-        ErrorCode.CONTRACT_ERROR,
-        'Contract client not initialized'
-      );
-    }
-
-    try {
-      const walletService = new WalletService();
-      const account = await this.server.getAccount(executorAddress);
-
-      const operation = this.contractClient.call(
-        FACTORY_METHODS.create_buyback_campaign,
-        ...mappers.createBuybackCampaign({
-          creator: executorAddress,
-          token_index: campaignId,
-          budget: BigInt(0),
-          start_time: BigInt(0),
-          end_time: BigInt(0),
-          min_interval: BigInt(0),
-          max_slippage_bps: 0,
-          source_token: executorAddress,
-          target_token: executorAddress,
-        })
-      );
-
-      const transaction = new TransactionBuilder(account, {
-        fee: BASE_FEE,
-        networkPassphrase: this.networkPassphrase,
-      })
-        .addOperation(operation)
-        .setTimeout(180)
-        .build();
-
-      const preparedTx = await this.server.prepareTransaction(transaction);
-      const signedXdr = await walletService.signTransaction(preparedTx.toXDR());
-      const signedTx = TransactionBuilder.fromXDR(
-        signedXdr,
-        this.networkPassphrase
-      );
-
-      const response = await this.server.sendTransaction(signedTx);
-
-      if (response.status === 'ERROR') {
-        throw new Error('Transaction failed');
-      }
-
-      let txResponse = await this.server.getTransaction(response.hash);
-      while (txResponse.status === 'NOT_FOUND') {
-        await new Promise((resolve) => setTimeout(resolve, 1000));
-        txResponse = await this.server.getTransaction(response.hash);
-      }
-
-      if (txResponse.status === 'FAILED') {
-        throw new Error('Transaction failed on network');
-      }
-
-      return { txHash: response.hash };
-    } catch (error) {
-      throw this.createError(
-        ErrorCode.TRANSACTION_FAILED,
-        'Failed to execute buyback step',
-        error instanceof Error ? error.message : undefined
-      );
-    }
-  }
-
-  async getBuybackCampaign(campaignId: number): Promise<OnChainBuybackCampaign> {
-    if (!this.contractClient) {
-      throw this.createError(
-        ErrorCode.CONTRACT_ERROR,
-        'Contract client not initialized'
-      );
-    }
-
-    try {
-      const operation = this.contractClient.call(
-        'get_buyback_campaign',
-        nativeToScVal(campaignId, { type: 'u64' })
-      );
-
-      const account = await this.server.getAccount(Keypair.random().publicKey());
-      const transaction = new TransactionBuilder(account, {
-        fee: BASE_FEE,
-        networkPassphrase: this.networkPassphrase,
-      })
-        .addOperation(operation)
-        .setTimeout(180)
-        .build();
-
-      const simulated = await this.server.simulateTransaction(transaction);
-
-      if (Soroban.Api.isSimulationSuccess(simulated)) {
-        const raw = scValToNative(simulated.result!.retval) as OnChainBuybackCampaign;
-        return raw;
-      }
-
-      throw new Error('Simulation failed');
-    } catch (error) {
-      throw this.createError(
-        ErrorCode.CONTRACT_ERROR,
-        'Failed to get buyback campaign',
-        error instanceof Error ? error.message : undefined
-      );
-    }
-  }
 
   /**
    * Check if factory contract is paused
@@ -470,21 +306,28 @@ export class StellarService {
   }
 
   /**
-   * Simulate a transaction before wallet signing.
-   * Throws a user-friendly AppError if simulation fails, so the wallet prompt is never shown.
+   * Simulate a transaction before wallet signing and show the estimated
+   * fee/resource cost for the user to confirm.
+   * @param action - Human-readable label for the call, shown in the preview
+   * Throws a user-friendly AppError if simulation fails or the user declines,
+   * so the wallet prompt is never shown.
    */
-  private async simulateBeforeSigning(tx: Transaction): Promise<void> {
-    const sim = await this.server.simulateTransaction(tx);
-    if (Soroban.Api.isSimulationError(sim)) {
-      const decoded = decodeSimulationError(sim);
+  private async simulateBeforeSigning(tx: Transaction, action: string): Promise<void> {
+    const result = await estimateResourceCost(this.server, tx);
+    if (!result.ok) {
       const err: AppError = {
-        code: decoded.code,
-        message: decoded.userMessage,
-        details: decoded.retrySuggestion,
+        code: result.error.code,
+        message: result.error.message,
+        details: result.error.suggestion,
       };
       // Attach debug detail without leaking it into the user-facing message
-      (err as any).debugDetail = decoded.debugDetail;
+      (err as any).debugDetail = result.error.debugDetail;
       throw err;
+    }
+
+    const confirmed = await requestCostConfirmation({ action, estimate: result.estimate });
+    if (!confirmed) {
+      throw this.createError(ErrorCode.WALLET_REJECTED, 'Transaction cancelled before signing');
     }
   }
 
@@ -536,10 +379,17 @@ export class StellarService {
     return args;
   }
 
+  /**
+   * @param onProgress Optional callback fired as the deployment moves through
+   *   build → sign → submit → confirm. `confirm` carries the transaction hash
+   *   so callers can start monitoring before this promise resolves.
+   */
   async deployToken(
-    params: TokenDeploymentParams
+    params: TokenDeploymentParams,
+    onProgress?: (event: DeployProgressEvent) => void
   ): Promise<TokenDeploymentResult> {
     try {
+      onProgress?.({ step: 'build' });
       const { creatorAddress, feePayment } = params;
       const sourceAccount = await this.server.getAccount(creatorAddress);
       const contract = new Contract(STELLAR_CONFIG.factoryContractId);
@@ -568,11 +418,14 @@ export class StellarService {
         .build();
 
       const prepared = await this.server.prepareTransaction(tx);
-      await this.simulateBeforeSigning(prepared as Transaction);
+      await this.simulateBeforeSigning(prepared as Transaction, 'Deploy token');
+      onProgress?.({ step: 'sign' });
       const signedXdr = await this.signWithWallet(prepared.toXDR());
       const signedTx = TransactionBuilder.fromXDR(signedXdr, this.networkPassphrase) as Transaction;
 
+      onProgress?.({ step: 'submit' });
       const response = await this.server.sendTransaction(signedTx);
+      onProgress?.({ step: 'confirm', txHash: response.hash });
       const result = await this.waitForTransaction(response.hash);
 
       const tokenAddress = result.returnValue ? scValToNative(result.returnValue) : '';
@@ -703,7 +556,7 @@ export class StellarService {
         .build();
 
       const prepared = await this.server.prepareTransaction(tx);
-      await this.simulateBeforeSigning(prepared as Transaction);
+      await this.simulateBeforeSigning(prepared as Transaction, 'Burn tokens');
       const signedXdr = await this.signWithWallet(prepared.toXDR());
       const signedTx = TransactionBuilder.fromXDR(signedXdr, this.networkPassphrase) as Transaction;
       
@@ -748,7 +601,7 @@ export class StellarService {
         .build();
 
       const prepared = await this.server.prepareTransaction(tx);
-      await this.simulateBeforeSigning(prepared as Transaction);
+      await this.simulateBeforeSigning(prepared as Transaction, 'Create proposal');
       const signedXdr = await this.signWithWallet(prepared.toXDR());
       const signedTx = TransactionBuilder.fromXDR(signedXdr, this.networkPassphrase) as Transaction;
       
@@ -786,7 +639,7 @@ export class StellarService {
         .build();
 
       const prepared = await this.server.prepareTransaction(tx);
-      await this.simulateBeforeSigning(prepared as Transaction);
+      await this.simulateBeforeSigning(prepared as Transaction, 'Vote on proposal');
       const signedXdr = await this.signWithWallet(prepared.toXDR());
       const signedTx = TransactionBuilder.fromXDR(signedXdr, this.networkPassphrase) as Transaction;
       
@@ -829,6 +682,7 @@ export class StellarService {
         .build();
 
       const prepared = await this.server.prepareTransaction(tx);
+      await this.simulateBeforeSigning(prepared as Transaction, method.replace(/_/g, ' '));
       const signedXdr = await this.signWithWallet(prepared.toXDR());
       const signedTx = TransactionBuilder.fromXDR(signedXdr, this.networkPassphrase) as Transaction;
       

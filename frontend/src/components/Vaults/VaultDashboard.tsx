@@ -1,5 +1,6 @@
 import React, { useEffect, useState, useCallback } from 'react';
 import { useWallet } from '../../hooks/useWallet';
+import { useVaultBalanceSubscription } from '../../hooks/useVaultBalanceSubscription';
 import { vaultsApi, fetchCurrentLedger } from '../../services/vaultsApi';
 import { VaultCard } from './VaultCard';
 import type { VaultProjection } from '../../types';
@@ -16,7 +17,11 @@ export const VaultDashboard: React.FC = () => {
   const [error, setError] = useState<string | null>(null);
 
   const load = useCallback(async () => {
-    if (!address) return;
+    if (!address) {
+      setVaults([]);
+      setCurrentLedger(0);
+      return;
+    }
     setLoading(true);
     setError(null);
     try {
@@ -33,6 +38,21 @@ export const VaultDashboard: React.FC = () => {
     }
   }, [address]);
 
+  const handleBalanceChanged = useCallback(
+    (vaultId: number, newBalance: string) => {
+      setVaults((prev) =>
+        prev.map((v) =>
+          v.streamId === vaultId ? { ...v, amount: newBalance } : v
+        )
+      );
+    },
+    []
+  );
+
+  const vaultIds = vaults.map((v) => v.streamId);
+  const { isConnected: subscriptionConnected, error: subscriptionError } =
+    useVaultBalanceSubscription(vaultIds, handleBalanceChanged);
+
   useEffect(() => {
     load();
   }, [load]);
@@ -45,7 +65,7 @@ export const VaultDashboard: React.FC = () => {
 
   if (!address) {
     return (
-      <div className="p-8 text-center" role="status">
+      <div className="p-8 text-center" role="status" aria-live="polite">
         <h2 className="text-xl font-semibold mb-4">Vaults Dashboard</h2>
         <p className="text-gray-600">Connect your wallet to view your vesting schedules.</p>
       </div>
@@ -68,9 +88,15 @@ export const VaultDashboard: React.FC = () => {
         </button>
       </div>
 
-      {error && (
+      {(error || subscriptionError) && (
         <p className="mb-4 text-sm text-red-600" role="alert">
-          {error}
+          {error || subscriptionError}
+        </p>
+      )}
+
+      {subscriptionConnected && (
+        <p className="mb-4 text-sm text-green-600" role="status">
+          ✓ Real-time balance updates enabled
         </p>
       )}
 
@@ -84,8 +110,16 @@ export const VaultDashboard: React.FC = () => {
             className="lg:col-span-3 bg-white rounded-xl border border-dashed border-gray-300 p-12 text-center"
             role="status"
             aria-live="polite"
+            aria-label="No vesting vaults"
           >
-            <p className="text-gray-500">You have no vesting vaults yet.</p>
+            <h2 className="text-lg font-semibold text-gray-800 mb-2">
+              No vesting vaults found
+            </h2>
+            <p className="text-gray-500">
+              The connected wallet has no vesting schedules. Once a vault is
+              created for this address, it will appear here with its unlock
+              progress and claim status.
+            </p>
           </div>
         ) : (
           vaults.map((vault) => (
@@ -96,6 +130,7 @@ export const VaultDashboard: React.FC = () => {
               currentLedger={currentLedger}
               network={network}
               onClaimed={handleClaimed}
+              onFetchWithdrawals={vaultsApi.getWithdrawalHistory}
             />
           ))
         )}

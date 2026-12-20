@@ -1,9 +1,15 @@
 import { NextRequest, NextResponse } from "next/server";
-import { prisma } from "@/lib/prisma";
 import { searchTokensSchema, type SearchTokensQuery } from "./schema";
+import {
+  cacheSearchResults,
+  getCachedSearchResults,
+  recordQueryFrequency,
+} from "./cache";
+import { executeTokenSearch } from "./searchTokens";
+import type { TokenSearchErrorResponse } from "./types";
+import "./cacheInvalidation";
 import { buildTokenSearchQuery, buildPhoneticSearchQuery, phoneticSearch } from "./query-builder";
-import { cacheSearchResults, getCachedSearchResults } from "./cache";
-import type { TokenSearchResponse, TokenSearchErrorResponse } from "./types";
+import type { TokenSearchResponse } from "./types";
 
 const TOKEN_SELECT = {
   id: true,
@@ -63,76 +69,13 @@ export async function GET(request: NextRequest) {
       return NextResponse.json(cached);
     }
 
-    // Calculate pagination
-    const page = parseInt(validatedParams.page);
-    const limit = parseInt(validatedParams.limit);
-    const skip = (page - 1) * limit;
+    recordQueryFrequency(validatedParams.q);
 
-    let tokens: any[];
-    let total: number;
+    const response = await executeTokenSearch(validatedParams);
 
-    if (validatedParams.fuzzy === "true" && validatedParams.q) {
-      // Fetch a broad result set without the q filter, then apply phonetic post-filtering
-      const { where, orderBy } = buildPhoneticSearchQuery(validatedParams);
-
-      const allTokens = await prisma.token.findMany({
-        where,
-        orderBy,
-        select: TOKEN_SELECT,
-      });
-
-      const matched = phoneticSearch(allTokens, validatedParams.q);
-      total = matched.length;
-      tokens = matched.slice(skip, skip + limit);
-    } else {
-      // Standard exact/partial match search
-      const { where, orderBy } = buildTokenSearchQuery(validatedParams);
-
-      [tokens, total] = await Promise.all([
-        prisma.token.findMany({
-          where,
-          orderBy,
-          skip,
-          take: limit,
-          select: TOKEN_SELECT,
-        }),
-        prisma.token.count({ where }),
-      ]);
-    }
-
-    // Format response
-    const response: TokenSearchResponse = {
-      success: true,
-      data: tokens.map((token): any => ({
-        ...token,
-        totalSupply: token.totalSupply.toString(),
-        initialSupply: token.initialSupply.toString(),
-        totalBurned: token.totalBurned.toString(),
-      })),
-      pagination: {
-        page,
-        limit,
-        total,
-        totalPages: Math.ceil(total / limit),
-        hasNext: page < Math.ceil(total / limit),
-        hasPrev: page > 1,
-      },
-      filters: {
-        q: validatedParams.q,
-        creator: validatedParams.creator,
-        startDate: validatedParams.startDate,
-        endDate: validatedParams.endDate,
-        minSupply: validatedParams.minSupply,
-        maxSupply: validatedParams.maxSupply,
-        hasBurns: validatedParams.hasBurns,
-        fuzzy: validatedParams.fuzzy,
-        sortBy: validatedParams.sortBy,
-        sortOrder: validatedParams.sortOrder,
-      },
-    };
-
-    // Cache the results
-    await cacheSearchResults(cacheKey, response);
+    // Cache the results, tagged by search term so a new token deployment
+    // only needs to invalidate the buckets it could actually affect.
+    await cacheSearchResults(cacheKey, response, validatedParams.q);
 
     return NextResponse.json(response);
   } catch (error) {

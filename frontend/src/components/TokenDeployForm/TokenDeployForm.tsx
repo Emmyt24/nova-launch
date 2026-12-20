@@ -16,6 +16,8 @@ import { useErrorContext } from '../../providers/ErrorContextProvider';
 import { ACTIVE_NETWORK } from '../../config/stellar';
 import { deriveDeploySteps } from '../../utils/deploySteps';
 import { DeploymentProgressStepper } from './DeploymentProgressStepper';
+import { DeploymentRecoveryBanner } from './DeploymentRecoveryBanner';
+import type { DeploymentCheckpoint } from '../../services/DeploymentRecoveryStorage';
 
 interface TokenDeployFormProps {
     wallet: WalletState;
@@ -49,6 +51,8 @@ export function TokenDeployForm({
     const [metadataImage, setMetadataImage] = useState<File | null>(null);
     const [localError, setLocalError] = useState<string | null>(null);
     const [result, setResult] = useState<DeploymentResult | null>(null);
+    const [recoveryMetadataUri, setRecoveryMetadataUri] = useState<string | null>(null);
+    const [showRecoveryBanner, setShowRecoveryBanner] = useState(true);
     const [draft, setDraft] = useState<SafeDraft | null>(loadDraft);
 
     useEffect(() => {
@@ -68,6 +72,7 @@ export function TokenDeployForm({
     const {
         deploy,
         reset,
+        resume,
         status,
         isDeploying,
         error,
@@ -98,18 +103,53 @@ export function TokenDeployForm({
     const { isPaused, loading: pauseLoading, error: pauseError, refresh: refreshPauseState } = 
         useFactoryState({ network: wallet.network, pollingInterval: 30000 });
 
-    const hasMetadataInput = Boolean(metadataDescription.trim() || metadataImage);
+    const hasNewMetadataInput = Boolean(metadataDescription.trim() || metadataImage);
+    const hasMetadataInput = hasNewMetadataInput || Boolean(recoveryMetadataUri);
     const hasNetworkMismatch = wallet.connected && wallet.network !== ACTIVE_NETWORK;
+    const isRecoveredTxInProgress = Boolean(txHash) && status !== 'error' && !result;
     const feeBreakdown = useMemo(
         () => getDeploymentFeeBreakdown(hasMetadataInput, baseFee, metadataFee),
         [hasMetadataInput, baseFee, metadataFee]
     );
 
     const handleBasicNext = (data: BasicInfoData) => {
+        if (
+            recoveryMetadataUri &&
+            basicInfo &&
+            (basicInfo.name !== data.name ||
+                basicInfo.symbol !== data.symbol ||
+                basicInfo.decimals !== data.decimals ||
+                basicInfo.initialSupply !== data.initialSupply ||
+                basicInfo.adminWallet !== data.adminWallet)
+        ) {
+            setRecoveryMetadataUri(null);
+        }
         setBasicInfo(data);
         setStep('review');
         setResult(null);
         setLocalError(null);
+        reset();
+    };
+
+    const handleRecoveryResume = (checkpoint: DeploymentCheckpoint) => {
+        setShowRecoveryBanner(false);
+        setBasicInfo({ ...checkpoint.formData });
+        setSelectedTemplate(null);
+        setTemplateDefaults(null);
+        setMetadataDescription('');
+        setMetadataImage(null);
+        setRecoveryMetadataUri(
+            checkpoint.ipfsCid ? `ipfs://${checkpoint.ipfsCid}` : null
+        );
+        setLocalError(null);
+        setResult(null);
+        setStep('review');
+        resume?.(checkpoint);
+    };
+
+    const handleRecoveryDiscard = () => {
+        setShowRecoveryBanner(false);
+        setRecoveryMetadataUri(null);
         reset();
     };
 
@@ -128,7 +168,7 @@ export function TokenDeployForm({
             return;
         }
 
-        if (hasMetadataInput && (!metadataImage || !metadataDescription.trim())) {
+        if (hasNewMetadataInput && (!metadataImage || !metadataDescription.trim())) {
             setLocalError('Provide both metadata image and description, or leave both empty.');
             return;
         }
@@ -137,12 +177,16 @@ export function TokenDeployForm({
 
         const params: TokenDeployParams = {
             ...basicInfo,
-            metadata: hasMetadataInput
+            metadata: hasNewMetadataInput
                 ? {
                     image: metadataImage as File,
                     description: metadataDescription.trim(),
                 }
                 : undefined,
+            metadataUri:
+                !hasNewMetadataInput && recoveryMetadataUri
+                    ? recoveryMetadataUri
+                    : undefined,
         };
 
         // So a render error during the deploy confirmation step is reported
@@ -183,6 +227,7 @@ export function TokenDeployForm({
         setTemplateDefaults(null);
         setMetadataDescription('');
         setMetadataImage(null);
+        setRecoveryMetadataUri(null);
         setLocalError(null);
         setResult(null);
         reset();
@@ -252,6 +297,12 @@ export function TokenDeployForm({
     if (step === 'template') {
         return (
             <div data-tutorial="token-form">
+                {showRecoveryBanner && (
+                    <DeploymentRecoveryBanner
+                        onResume={handleRecoveryResume}
+                        onDiscard={handleRecoveryDiscard}
+                    />
+                )}
                 {draft && (
                     <div className="mb-4 rounded-lg border border-amber-300 bg-amber-50 p-4 text-sm text-amber-900">
                         <p>A saved deployment draft is available.</p>
@@ -292,6 +343,12 @@ export function TokenDeployForm({
 
         return (
             <div data-tutorial="token-form">
+                {showRecoveryBanner && (
+                    <DeploymentRecoveryBanner
+                        onResume={handleRecoveryResume}
+                        onDiscard={handleRecoveryDiscard}
+                    />
+                )}
                 {selectedTemplate && (
                     <div className="mb-4 flex items-center justify-between rounded-lg bg-blue-50 border border-blue-200 px-3 py-2 text-sm">
                         <span className="text-blue-700">
@@ -318,6 +375,12 @@ export function TokenDeployForm({
 
     return (
         <div className="space-y-6">
+            {showRecoveryBanner && (
+                <DeploymentRecoveryBanner
+                    onResume={handleRecoveryResume}
+                    onDiscard={handleRecoveryDiscard}
+                />
+            )}
             <div className="rounded-lg border border-gray-200 bg-gray-50 p-4">
                 <h3 className="text-base font-semibold text-gray-900">Review & Deploy</h3>
                 <p className="mt-2 text-sm text-gray-600">
@@ -396,6 +459,11 @@ export function TokenDeployForm({
 
             <div className="space-y-4 rounded-lg border border-gray-200 p-4">
                 <h4 className="font-medium text-gray-900">Optional Metadata</h4>
+                {recoveryMetadataUri && !hasNewMetadataInput ? (
+                    <p className="rounded border border-blue-200 bg-blue-50 px-3 py-2 text-xs text-blue-800">
+                        Previously uploaded metadata will be reused for this deployment.
+                    </p>
+                ) : null}
                 <Input
                     value={metadataDescription}
                     onChange={(event) => {
@@ -437,7 +505,7 @@ export function TokenDeployForm({
                 onRetry={refreshFees}
             />
 
-            {(isDeploying || showStepFailure) ? (
+            {(isDeploying || showStepFailure || isRecoveredTxInProgress) ? (
                 <DeploymentProgressStepper
                     steps={deploySteps}
                     network={wallet.network}
@@ -472,7 +540,7 @@ export function TokenDeployForm({
                     variant="outline" 
                     onClick={() => setStep('basic')} 
                     className="w-full"
-                    disabled={isDeploying}
+                    disabled={isDeploying || isRecoveredTxInProgress}
                 >
                     Back
                 </Button>
@@ -481,7 +549,13 @@ export function TokenDeployForm({
                     loading={isDeploying}
                     loadingText={status === 'uploading' ? 'Uploading...' : 'Deploying...'}
                     className="w-full"
-                    disabled={!wallet.connected || isPaused || pauseLoading || hasNetworkMismatch}
+                    disabled={
+                        !wallet.connected ||
+                        isPaused ||
+                        pauseLoading ||
+                        hasNetworkMismatch ||
+                        isRecoveredTxInProgress
+                    }
                     data-tutorial="deploy-button"
                     title={hasNetworkMismatch ? 'Switch the wallet to the app network' : isPaused ? 'Protocol is paused for maintenance' : undefined}
                 >

@@ -11,8 +11,99 @@
 use soroban_sdk::{Address, Env, String, Vec};
 
 use crate::stream_types::{MAX_BATCH_SIZE, MAX_MILESTONES_PER_STREAM};
-use crate::types::{Error, Milestone, StreamInfo, StreamParams};
+use crate::types::{Error, Milestone, ProposalState, StreamInfo, StreamParams};
 use crate::{events, storage, vesting};
+
+/// Maximum number of stream records inspected by an account balance view.
+pub const MAX_ACCOUNT_BALANCE_STREAMS: u32 = 100;
+
+/// Return the direct registered-token balance for one account.
+///
+/// This is a read-only view; it does not require authentication and does not
+/// mutate storage or emit events.
+pub fn get_account_token_balance(env: &Env, account: &Address, token_index: u32) -> i128 {
+    storage::get_balance(env, token_index, account)
+}
+
+/// Return an account's remaining stream value for a token, bounded by `limit`.
+///
+/// Cancelled streams and streams belonging to another recipient are ignored.
+/// The limit is clamped to [`MAX_ACCOUNT_BALANCE_STREAMS`] to keep the view
+/// resource-bounded.
+pub fn get_account_stream_balance(
+    env: &Env,
+    account: &Address,
+    token_index: u32,
+    limit: u32,
+) -> Result<i128, Error> {
+    if limit == 0 {
+        return Err(Error::InvalidParameters);
+    }
+
+    let bounded_limit = limit.min(MAX_ACCOUNT_BALANCE_STREAMS);
+    let stream_ids = storage::get_token_streams(env, token_index);
+    let mut balance = 0_i128;
+
+    for i in 0..bounded_limit.min(stream_ids.len()) {
+        let stream_id = stream_ids.get(i).ok_or(Error::StreamNotFound)?;
+        let stream = match storage::get_stream(env, stream_id as u64) {
+            Some(stream) => stream,
+            None => continue,
+        };
+        if stream.cancelled || stream.recipient != *account {
+            continue;
+        }
+        let remaining = stream
+            .total_amount
+            .checked_sub(stream.claimed_amount)
+            .ok_or(Error::ArithmeticError)?
+            .max(0);
+        balance = balance
+            .checked_add(remaining)
+            .ok_or(Error::ArithmeticError)?;
+    }
+
+    Ok(balance)
+}
+
+/// Compatibility name for the bounded account stream balance view.
+pub fn get_account_token_stream_balance(
+    env: &Env,
+    account: &Address,
+    token_index: u32,
+    limit: u32,
+) -> Result<i128, Error> {
+    get_account_stream_balance(env, account, token_index, limit)
+}
+
+/// Read-only governance eligibility for changing an existing vote.
+///
+/// Vote changes are currently not supported: only an active, in-window
+/// proposal and a voter whose existing vote can be replaced would be eligible.
+/// This query deliberately performs no auth and emits no events.
+pub fn can_change_governance_vote(
+    env: &Env,
+    proposal_id: u64,
+    voter: &Address,
+) -> bool {
+    let proposal = match storage::get_proposal(env, proposal_id) {
+        Some(proposal) => proposal,
+        None => return false,
+    };
+    if proposal.state != ProposalState::Active {
+        return false;
+    }
+    let now = env.ledger().timestamp();
+    if now < proposal.start_time || now >= proposal.end_time {
+        return false;
+    }
+    storage::has_voted(env, proposal_id, voter)
+}
+
+/// Compatibility alias for the governance vote-change eligibility query.
+pub fn can_change_vote(env: &Env, proposal_id: u64, voter: &Address) -> bool {
+    can_change_governance_vote(env, proposal_id, voter)
+}
 
 fn validate_params(env: &Env, params: &StreamParams, milestones_len: u32) -> Result<(), Error> {
     if params.total_amount <= 0 {
@@ -818,6 +909,62 @@ mod tests {
             let oracle = Address::generate(&env);
             let result = verify_stream_milestone(&env, &oracle, id, 0);
             assert_eq!(result, Err(Error::MilestoneNotFound));
+        });
+    }
+
+    #[test]
+    fn account_stream_balance_is_bounded_and_recipient_scoped() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let contract_id = env.register_contract(None, crate::TokenFactory);
+        env.as_contract(&contract_id, || {
+            let (_, token_index) = setup(&env);
+            let creator = Address::generate(&env);
+            let recipient = Address::generate(&env);
+            let other = Address::generate(&env);
+
+            let recipient_params = params(&env, &recipient, token_index);
+            create_stream(&env, &creator, &recipient_params, None, Vec::new(&env)).unwrap();
+            create_stream(
+                &env,
+                &creator,
+                &params(&env, &recipient, token_index),
+                None,
+                Vec::new(&env),
+            ).unwrap();
+            create_stream(
+                &env,
+                &creator,
+                &params(&env, &other, token_index),
+                None,
+                Vec::new(&env),
+            ).unwrap();
+
+            assert_eq!(
+                get_account_stream_balance(&env, &recipient, token_index, 100).unwrap(),
+                2_000
+            );
+            assert_eq!(
+                get_account_stream_balance(&env, &recipient, token_index, 1).unwrap(),
+                1_000
+            );
+            assert_eq!(
+                get_account_stream_balance(&env, &recipient, token_index, 0),
+                Err(Error::InvalidParameters)
+            );
+        });
+    }
+
+    #[test]
+    fn account_token_balance_is_read_only() {
+        let env = Env::default();
+        let contract_id = env.register_contract(None, crate::TokenFactory);
+        env.as_contract(&contract_id, || {
+            let (admin, token_index) = setup(&env);
+            let account = Address::generate(&env);
+            storage::set_balance(&env, token_index, &account, 345);
+            assert_eq!(get_account_token_balance(&env, &account, token_index), 345);
+            assert_eq!(get_account_token_balance(&env, &admin, token_index), 0);
         });
     }
 }

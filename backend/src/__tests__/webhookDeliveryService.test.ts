@@ -276,7 +276,7 @@ describe("WebhookDeliveryService — dead-letter handoff on retry exhaustion", (
     expect(deadLetterSvc.storeDeadLetter).not.toHaveBeenCalled();
   });
 
-  it("still logs the delivery even when dead-letter store throws", async () => {
+  it("still logs the delivery but rejects when dead-letter store throws", async () => {
     nock(BASE_URL).post("/hook").times(MAX_RETRIES).reply(500);
 
     vi.mocked(deadLetterSvc.storeDeadLetter).mockRejectedValueOnce(
@@ -284,13 +284,27 @@ describe("WebhookDeliveryService — dead-letter handoff on retry exhaustion", (
     );
 
     const sub = makeSubscription("/hook");
-    // Should not throw even if storeDeadLetter fails
+    // A failed dead-letter write must not be swallowed: the job must not be
+    // acknowledged as if the terminal failure had been recorded.
     await expect(
       service.deliverWebhook(sub, WebhookEventType.TOKEN_CREATED, eventData)
-    ).resolves.not.toThrow();
+    ).rejects.toThrow("DB connection lost");
 
-    // Delivery was still logged
+    // Delivery was still logged before the dead-letter write was attempted
     expect(webhookSvc.logDelivery).toHaveBeenCalledTimes(1);
+  });
+
+  it("records the dead-letter before the delivery resolves on exhaustion", async () => {
+    nock(BASE_URL).post("/hook").times(MAX_RETRIES).reply(500);
+
+    const sub = makeSubscription("/hook");
+    await service.deliverWebhook(sub, WebhookEventType.TOKEN_CREATED, eventData);
+
+    // storeDeadLetter must have completed (not merely been invoked) by the
+    // time deliverWebhook resolves.
+    expect(deadLetterSvc.storeDeadLetter).toHaveBeenCalledTimes(1);
+    const result = vi.mocked(deadLetterSvc.storeDeadLetter).mock.results[0];
+    await expect(result.value).resolves.toBe("dl-test-id");
   });
 });
 
@@ -348,5 +362,39 @@ describe("WebhookDeliveryService — timeout handling", () => {
     expect(success).toBe(true);
     expect(attempts).toBe(2);
     expect(deadLetterSvc.storeDeadLetter).not.toHaveBeenCalled();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 5. Dispatch-level failure reporting
+// ---------------------------------------------------------------------------
+
+describe("WebhookDeliveryService — triggerEvent surfaces unrecorded failures", () => {
+  it("logs an operator-visible error when a terminal failure could not be recorded", async () => {
+    const sub = makeSubscription("/hook");
+    vi.spyOn(webhookSvc, "findMatchingSubscriptions").mockResolvedValue([sub]);
+    nock(BASE_URL).post("/hook").times(MAX_RETRIES).reply(500);
+    vi.mocked(deadLetterSvc.storeDeadLetter).mockRejectedValueOnce(
+      new Error("DB connection lost")
+    );
+    const { default: logger } = await import("../lib/logger");
+    const errorSpy = vi.spyOn(logger, "error");
+
+    // Dispatch itself does not throw; the failure is reported via logs.
+    await expect(
+      service.triggerEvent(WebhookEventType.TOKEN_CREATED, eventData, undefined, "cid-1")
+    ).resolves.toBeUndefined();
+
+    const reported = errorSpy.mock.calls.find(
+      ([event]) => event === "webhook.dispatch.unrecorded_failure"
+    );
+    expect(reported).toBeDefined();
+    expect(reported?.[1]).toMatchObject({
+      correlationId: "cid-1",
+      subscriptionId: sub.id,
+      error: "DB connection lost",
+    });
+    // Secrets must never be logged
+    expect(JSON.stringify(reported)).not.toContain("test-secret");
   });
 });

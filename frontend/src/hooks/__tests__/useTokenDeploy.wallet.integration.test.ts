@@ -6,6 +6,7 @@ import { renderHook, act } from '@testing-library/react';
 
 const mockDeployToken = vi.fn();
 const mockAddToken = vi.fn();
+const mockGetDeploymentStatus = vi.fn();
 
 vi.mock('../../services/stellar.service', () => ({
   StellarService: vi.fn().mockImplementation(function(this: any) {
@@ -23,6 +24,11 @@ vi.mock('../../services/IPFSService', () => ({
   IPFSService: vi.fn().mockImplementation(function(this: any) {
     this.uploadMetadata = vi.fn();
   }),
+}));
+
+vi.mock('../../services/deploymentStatusApi', () => ({
+  getDeploymentStatus: (...args: unknown[]) => mockGetDeploymentStatus(...args),
+  getConfirmationStep: vi.fn().mockResolvedValue({ step: 'pending', totalConfirmations: 7 }),
 }));
 
 vi.mock('../../services/analytics', () => ({
@@ -47,6 +53,7 @@ describe('useTokenDeploy — wallet-signed flow', () => {
   beforeEach(() => {
     vi.clearAllMocks();
     mockDeployToken.mockResolvedValue(serviceResult);
+    mockGetDeploymentStatus.mockResolvedValue({ status: 'PENDING' });
   });
 
   it('rejects deploy when adminWallet is missing', async () => {
@@ -92,6 +99,46 @@ describe('useTokenDeploy — wallet-signed flow', () => {
     expect(typeof deployment.totalFee).toBe('string');
   });
 
+  it('uses the selected network for fee lookup and transaction service after a network switch', async () => {
+    const fetchMock = vi.fn().mockResolvedValue({ ok: false });
+    vi.stubGlobal('fetch', fetchMock);
+    const { result, rerender } = renderHook(
+      ({ network }) => useTokenDeploy({ connected: true, address: WALLET, network }),
+      { initialProps: { network: 'testnet' as const } },
+    );
+
+    rerender({ network: 'mainnet' });
+    await act(async () => { await result.current.deploy(validParams); });
+
+    expect(fetchMock).toHaveBeenCalledWith('/api/stellar/fee-estimate');
+    expect(mockDeployToken).toHaveBeenCalledTimes(1);
+  });
+
+  it('retains deployment recovery checkpoint when wallet signing is cancelled', async () => {
+    const { DeploymentRecoveryStorage } = await import('../../services/DeploymentRecoveryStorage');
+    const checkpoint = {
+      step: 'ipfs_uploaded' as const,
+      createdAt: new Date().toISOString(),
+      formData: validParams,
+      ipfsCid: 'QmRecoverable',
+      network: 'testnet' as const,
+      walletAddress: WALLET,
+    };
+    DeploymentRecoveryStorage.saveCheckpoint(checkpoint);
+    mockDeployToken.mockRejectedValueOnce(new Error('User rejected signing'));
+    const { result } = renderHook(() => useTokenDeploy('testnet'));
+
+    await act(async () => {
+      try { await result.current.deploy({ ...validParams, metadataUri: 'ipfs://QmRecoverable' }); }
+      catch {}
+    });
+
+    expect(result.current.error).toMatchObject({ code: 'WALLET_REJECTED' });
+    expect(DeploymentRecoveryStorage.loadCheckpoint()).toMatchObject({
+      step: 'ipfs_uploaded', ipfsCid: 'QmRecoverable', walletAddress: WALLET,
+    });
+  });
+
   it('retry reuses lastParams without regenerating stale values', async () => {
     mockDeployToken.mockRejectedValueOnce(new Error('network error'));
     mockDeployToken.mockResolvedValueOnce(serviceResult);
@@ -111,5 +158,32 @@ describe('useTokenDeploy — wallet-signed flow', () => {
     const { result } = renderHook(() => useTokenDeploy('testnet'));
     await act(async () => { await result.current.deploy(validParams); });
     expect(result.current.status).toBe('success');
+  });
+
+  it('returns the deployment result but clears active deployment status when the wallet disconnects', async () => {
+    const { result, rerender } = renderHook(
+      ({ connected, address }) => useTokenDeploy({ connected, address, network: 'testnet', walletType: 'freighter' } as any),
+      { initialProps: { connected: true, address: WALLET } },
+    );
+
+    await act(async () => { await result.current.deploy(validParams); });
+    expect(result.current.status).toBe('success');
+
+    rerender({ connected: false, address: null });
+
+    expect(result.current.status).toBe('idle');
+    expect(result.current.error).toBeNull();
+  });
+
+  it('exposes the confirmed token address through the deployment result after recovery polling confirms', async () => {
+    mockGetDeploymentStatus.mockResolvedValueOnce({ status: 'CONFIRMED' });
+    const { result } = renderHook(() => useTokenDeploy({ connected: true, address: WALLET, network: 'testnet' } as any));
+    let deployment: any;
+
+    await act(async () => { deployment = await result.current.deploy(validParams); });
+
+    expect(result.current.indexStatus).toBe('indexed');
+    expect(deployment.tokenAddress).toBe('CTOKEN');
+    expect(result.current.txHash).toBe('txhash123');
   });
 });

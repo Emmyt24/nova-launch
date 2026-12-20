@@ -617,6 +617,28 @@ describe('useTokenDeploy state machine (#1081)', () => {
   });
 
   describe('8. No duplicate submissions', () => {
+    it('does not submit a second transaction while the first wallet prompt is pending', async () => {
+      let resolvePrompt!: (value: typeof mockDeployResult) => void;
+      vi.mocked(StellarService.prototype.deployToken).mockImplementation(
+        () => new Promise((resolve) => { resolvePrompt = resolve; })
+      );
+      const { result } = renderHook(() => useTokenDeploy(WALLET));
+
+      let firstAttempt!: Promise<unknown>;
+      act(() => { firstAttempt = result.current.deploy(VALID_PARAMS); });
+      await waitFor(() => expect(result.current.status).toBe('deploying'));
+      let secondError: unknown;
+      await act(async () => {
+        try { await result.current.deploy({ ...VALID_PARAMS, name: 'Second' }); }
+        catch (error) { secondError = error; }
+      });
+
+      expect(secondError).toBeDefined();
+      expect(StellarService.prototype.deployToken).toHaveBeenCalledTimes(1);
+      resolvePrompt(DEPLOY_RESULT);
+      await act(async () => { await firstAttempt; });
+    });
+
     it('canRetry is false while a deploy is in-flight (status=deploying)', async () => {
       vi.mocked(StellarService.prototype.deployToken).mockImplementation(
         () => new Promise((resolve) => setTimeout(() => resolve(DEPLOY_RESULT), 100))

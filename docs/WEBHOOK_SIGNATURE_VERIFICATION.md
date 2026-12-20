@@ -84,6 +84,21 @@ A reference implementation lives in
 
 Both use a constant-time comparison and a 300-second replay window by default.
 
+## Inbound verification middleware
+
+The backend's inbound middleware
+(`backend/src/middleware/webhookSignature.ts`,
+`verifyInboundWebhookSignature`) applies the same rules to deliveries Nova
+receives:
+
+- Payloads shaped `{ event, timestamp, data }` are canonicalized to that
+  object (the top-level `signature` field is excluded) before verification.
+- Other JSON or non-JSON payload shapes fall back to raw-body verification,
+  preserving compatibility with existing senders.
+- Missing, invalid, replayed, malformed, or truncated signatures are rejected
+  with `401 Unauthorized`; malformed signatures never surface as `500`
+  errors. Secret values and signed payloads are not echoed in responses.
+
 ## Test vectors
 
 [`docs/webhooks/signature-test-vectors.json`](webhooks/signature-test-vectors.json)
@@ -117,3 +132,18 @@ time. An **unverified** result usually means:
 The badge also shows the last 8 characters of the signing key
 (`keyId`) so you can confirm whether a mismatch lines up with a known key
 rotation.
+
+## End-to-end verification
+
+The backend regression test
+`backend/src/__tests__/integration/webhookDeliverySignatures.integration.test.ts`
+delivers real signed payloads (uncompressed and gzip) through the outbound
+`WebhookDeliveryService` to a local Express receiver guarded by
+`verifyInboundWebhookSignature`. It also covers tampering, wrong secrets,
+missing headers, malformed/truncated signatures, the 300-second replay
+boundary, legacy raw-body payloads, and checks that secrets are not logged.
+
+```bash
+cd backend
+npx vitest run src/__tests__/integration/webhookDeliverySignatures.integration.test.ts
+```

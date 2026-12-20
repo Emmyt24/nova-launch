@@ -71,6 +71,10 @@ export class TokenEventParser {
       },
       update: {}, // idempotent — do not overwrite on replay
     });
+
+    // Notify subscribers (e.g. the token info cache) that this token now
+    // exists on-chain so any cached view of it is dropped.
+    this.publishTokenEvent("token.created", event);
   }
 
   private async handleBurn(
@@ -146,6 +150,33 @@ export class TokenEventParser {
       where: { address: event.tokenAddress },
       data: { metadataUri: event.metadataUri ?? null },
     });
+
+    // Cached token info embeds the metadata URI, so it must be invalidated.
+    this.publishTokenEvent("token.metadata.updated", event);
+  }
+
+  /**
+   * Fire-and-forget publish of a token state change. Emission failures are
+   * logged but never fail (or roll back) the projection that already landed.
+   */
+  private publishTokenEvent(
+    type: "token.created" | "token.metadata.updated",
+    event: RawTokenEvent
+  ): void {
+    eventBus
+      .publish(type, {
+        tokenAddress: event.tokenAddress,
+        transactionHash: event.transactionHash,
+        ledger: event.ledger,
+      })
+      .catch((err) =>
+        logger.error("[TokenEventParser] event emission failed", {
+          event: type,
+          tokenAddress: event.tokenAddress,
+          transactionHash: event.transactionHash,
+          error: err instanceof Error ? err.message : String(err),
+        })
+      );
   }
 
   private async handleFeeChange(event: RawTokenEvent): Promise<void> {

@@ -51,6 +51,14 @@ This script verifies:
 - [ ] Any new event fields have a corresponding migration: `npx prisma migrate dev --name <description>`
 - [ ] Schema evolution tests pass: `cd backend && npm test -- schemaEvolution`
 
+### Webhook Delivery Signatures
+
+- [ ] Outbound deliveries still carry `X-Webhook-Signature: v1.<timestamp>.<hex>` and a matching `signature` body field
+- [ ] The signed payload remains the canonical `{event,timestamp,data}` JSON with `signature` excluded (also after gzip decompression)
+- [ ] Inbound verification accepts genuine Nova deliveries and rejects tampered, replayed, malformed, or truncated signatures with `401` (not `500`)
+- [ ] Signature docs and vectors are current: `docs/WEBHOOK_SIGNATURE_VERIFICATION.md`, `docs/webhooks/signature-test-vectors.json`
+- [ ] Regression tests pass: `cd backend && npx vitest run src/__tests__/integration/webhookDeliverySignatures.integration.test.ts src/__tests__/webhookSignatureVectors.test.ts`
+
 ### Network Configuration (Testnet)
 
 - [ ] Run the compatibility check with `testnet` as the network (the default) and confirm the configured Soroban RPC endpoint and wallet are both for testnet
@@ -101,6 +109,28 @@ Then re-run `./scripts/check-upgrade-compatibility.sh` against the restored cont
 4. Add the normalized shape to the `NormalizedEvent` union type
 5. Add a Prisma migration if the event needs to be persisted
 6. Run `./scripts/check-upgrade-compatibility.sh <new_contract_id>`
+
+---
+
+## Shared Contract Event Fixtures
+
+Canonical event fixtures live in `fixtures/contract-events/`. Rust tests load them with `include_str!("../../../fixtures/contract-events/stream_lifecycle.json")`; TypeScript tests import the same JSON. When an event topic or payload changes, update the fixture first so both sides fail together. Fixtures must contain testnet/isolated values only.
+
+## Replay-Safe Stream Lifecycle Coverage
+
+Stream lifecycle events (create → claim → cancel) must be idempotent when replayed. Integration coverage must ingest `stream_lifecycle.json` twice and assert projections are unchanged after the second pass; events are deduplicated by `(txHash, topic)`. Out-of-order replays must be rejected or reordered by `ledger`, never double-applied.
+
+## Testnet Smoke Path: Metadata Upload → Token Deployment
+
+1. Upload token metadata via the backend metadata endpoint using a disposable testnet account.
+2. Deploy a token through the factory with the returned metadata URI.
+3. Assert the `tok_reg` event is decoded by the backend and the token appears with the same metadata URI.
+
+Any step failing is a promotion blocker. Never use production credentials.
+
+## Combined ABI + Event Decoder Check
+
+`./scripts/check-upgrade-compatibility.sh` checks frontend ABI methods (step 2) and backend event decoders (step 4) in a single run; both must pass for exit 0. Run it after editing either `frontend/src/contracts/factoryAbi.ts` or `backend/src/services/eventVersioning/decoderRegistry.ts`.
 
 ---
 

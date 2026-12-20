@@ -205,10 +205,19 @@ export class GatewayManager {
 
   /**
    * Fetches and parses JSON metadata from IPFS.
+   * Rejects HTTP-successful responses whose body is not valid JSON.
    */
   async fetchJSON<T = unknown>(cid: string, init?: RequestInit): Promise<T> {
     const response = await this.fetch(cid, init);
-    return (await response.json()) as T;
+    try {
+      return (await response.json()) as T;
+    } catch (error) {
+      throw new Error(
+        `IPFS response for "${cid}" was successful but contained invalid JSON: ${
+          error instanceof Error ? error.message : String(error)
+        }`,
+      );
+    }
   }
 
   /**

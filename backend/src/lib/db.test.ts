@@ -343,6 +343,20 @@ describe("upsertUser()", () => {
     );
     expect(result).toMatchObject({ address: "GADDR" });
   });
+
+  it("creates new users with the default notification preferences and leaves existing users alone", async () => {
+    mockPrisma.user.upsert.mockResolvedValueOnce({ id: "u1", address: "GADDR" });
+    await upsertUser("GADDR");
+
+    const args = mockPrisma.user.upsert.mock.calls.at(-1)![0];
+    expect(args.create).toEqual({
+      address: "GADDR",
+      notificationPreference: {
+        create: { emailEnabled: true, smsEnabled: true, webhookEnabled: true },
+      },
+    });
+    expect(args.update).not.toHaveProperty("notificationPreference");
+  });
 });
 
 // ---------------------------------------------------------------------------

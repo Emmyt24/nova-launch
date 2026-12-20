@@ -42,9 +42,13 @@ export interface Job<T = unknown> {
   lastAttemptAt?: Date;
   /** Set once a job crosses the configured stuck threshold. */
   stuck?: boolean;
+  /** While running: when the worker's lease expires and the job is released. */
+  leaseExpiresAt?: Date;
   error?: string;
   /** Correlation ID from the originating HTTP request, for distributed tracing. */
   correlationId?: string;
+  /** Per-job worker lease override in ms (see `EnqueueOptions.leaseMs`). */
+  leaseMs?: number;
 }
 
 export type JobHandler<T = unknown> = (job: Job<T>) => Promise<void>;
@@ -54,6 +58,13 @@ export interface EnqueueOptions {
   maxRetries?: number;
   /** Delay in ms before the job becomes eligible. Default 0. */
   delayMs?: number;
+  /** Worker lease for each attempt in ms; the job is released if it runs longer. */
+  leaseMs?: number;
+}
+
+export interface JobQueueOptions {
+  /** Default worker lease per attempt in ms. Default `JOB_QUEUE_LEASE_MS` or 5 minutes. */
+  leaseMs?: number;
 }
 
 export interface QueueStats {
@@ -103,6 +114,15 @@ const FAIRNESS_HIGH_PRIORITY_STREAK = Math.max(
 const STUCK_THRESHOLD_MS = Math.max(
   1_000,
   parseInt(process.env.JOB_QUEUE_STUCK_THRESHOLD_MS ?? String(15 * 60 * 1000), 10)
+);
+
+/**
+ * How long a worker may hold a job before its lease expires and the job is released back to the
+ * queue. Must exceed the longest legitimate handler runtime.
+ */
+const DEFAULT_LEASE_MS = Math.max(
+  1,
+  parseInt(process.env.JOB_QUEUE_LEASE_MS ?? String(5 * 60 * 1000), 10) || 5 * 60 * 1000
 );
 
 // ---------------------------------------------------------------------------
@@ -169,6 +189,13 @@ const queueStuckCounter = new Counter({
   registers: [register],
 });
 
+const leaseExpiredCounter = new Counter({
+  name: "job_queue_lease_expired_total",
+  help: "Total jobs released after their worker lease expired",
+  labelNames: ["job_type", "outcome"],
+  registers: [register],
+});
+
 const jobEnqueuedCounter = new Counter({
   name: "job_enqueued_total",
   help: "Total number of jobs enqueued",
@@ -193,13 +220,17 @@ export class JobQueue {
   private stopped = false;
   private recurringTimers = new Map<string, ReturnType<typeof setInterval>>();
   private consecutiveHighPriorityJobs = 0;
+  private leaseMs: number;
+  /** Fencing tokens: the attempt that currently holds each running job's lease. */
+  private leaseTokens = new Map<string, string>();
 
   /** Counts for completed/failed (kept separately to avoid unbounded arrays). */
   private completedCount = 0;
   private failedCount = 0;
 
-  constructor(concurrency = 2) {
+  constructor(concurrency = 2, options: JobQueueOptions = {}) {
     this.concurrency = Math.max(1, concurrency);
+    this.leaseMs = Math.max(1, options.leaseMs ?? DEFAULT_LEASE_MS);
   }
 
   // ── Public API ────────────────────────────────────────────────────────────
@@ -243,6 +274,7 @@ export class JobQueue {
       createdAt: new Date(),
       runAt: new Date(Date.now() + (opts.delayMs ?? 0)),
       correlationId: getCorrelationId(),
+      ...(opts.leaseMs !== undefined ? { leaseMs: Math.max(1, opts.leaseMs) } : {}),
     };
 
     this.pending.push(job);
@@ -437,6 +469,54 @@ export class JobQueue {
     return true;
   }
 
+  /**
+   * Release every running job whose worker lease has expired.
+   *
+   * The job's worker slot is freed and the job goes back to the queue (immediately eligible) while
+   * it still has attempts left, or to the dead-letter list with a "lease expired" error once its
+   * retries are exhausted. A released attempt is fenced: if its handler later settles, the result is
+   * ignored and cannot disturb the job's newer run. Handlers must therefore be safe to run again
+   * (at-least-once delivery). Returns the number of jobs released.
+   */
+  releaseExpiredLeases(now = Date.now()): number {
+    let released = 0;
+    for (const job of [...this.running.values()]) {
+      if (!job.leaseExpiresAt || job.leaseExpiresAt.getTime() > now) continue;
+
+      this.running.delete(job.id);
+      this.leaseTokens.delete(job.id);
+      this.activeWorkers = Math.max(0, this.activeWorkers - 1);
+      job.leaseExpiresAt = undefined;
+      job.error = "Worker lease expired";
+      released++;
+
+      if (job.attempts < job.maxRetries) {
+        job.status = "pending";
+        job.runAt = new Date(now);
+        this.pending.push(job);
+        leaseExpiredCounter.inc({ job_type: job.type, outcome: "requeued" });
+      } else {
+        job.status = "dead";
+        this.dead.push(job);
+        this.failedCount++;
+        queueFailedCounter.inc({ job_type: job.type });
+        leaseExpiredCounter.inc({ job_type: job.type, outcome: "dead" });
+      }
+      logger.warn("job_queue_lease_expired", {
+        jobId: job.id,
+        jobType: job.type,
+        attempts: job.attempts,
+        status: job.status,
+      });
+    }
+    if (released > 0) {
+      this.pending.sort((a, b) => b.priority - a.priority);
+      this.updateMetrics(now);
+      this.scheduleTick();
+    }
+    return released;
+  }
+
   /** Number of currently active workers. */
   get workerCount(): number {
     return this.activeWorkers;
@@ -499,7 +579,10 @@ export class JobQueue {
   }
 
   private scheduleTick(): void {
-    if (this.tickTimer || this.stopped) return;
+    if (this.stopped) return;
+    // Replace a pending wake-up (a delayed job's or a lease expiry's, possibly far in the future)
+    // so newly eligible work is picked up now rather than when that timer fires.
+    if (this.tickTimer) clearTimeout(this.tickTimer);
     this.tickTimer = setTimeout(() => {
       this.tickTimer = null;
       this.tick();
@@ -510,6 +593,7 @@ export class JobQueue {
     if (this.stopped) return;
 
     const now = Date.now();
+    this.releaseExpiredLeases(now);
 
     while (
       this.activeWorkers < this.concurrency &&
@@ -524,10 +608,15 @@ export class JobQueue {
       this.runJob(job);
     }
 
-    // If there are delayed jobs still waiting, schedule another tick
-    if (this.pending.length > 0) {
-      const nextRunAt = Math.min(...this.pending.map((j) => j.runAt.getTime()));
-      const delay = Math.max(0, nextRunAt - Date.now());
+    // Wake for the earliest delayed job or lease expiry still outstanding.
+    const wakeTimes = [
+      ...this.pending.map((j) => j.runAt.getTime()),
+      ...[...this.running.values()].flatMap((j) =>
+        j.leaseExpiresAt ? [j.leaseExpiresAt.getTime()] : []
+      ),
+    ];
+    if (wakeTimes.length > 0) {
+      const delay = Math.max(0, Math.min(...wakeTimes) - Date.now());
       this.tickTimer = setTimeout(() => {
         this.tickTimer = null;
         this.tick();
@@ -564,6 +653,9 @@ export class JobQueue {
     job.attempts += 1;
     job.startedAt = new Date();
     job.lastAttemptAt = job.startedAt;
+    job.leaseExpiresAt = new Date(job.startedAt.getTime() + (job.leaseMs ?? this.leaseMs));
+    const leaseToken = randomUUID();
+    this.leaseTokens.set(job.id, leaseToken);
     this.running.set(job.id, job);
     this.activeWorkers++;
     this.updateMetrics();
@@ -577,8 +669,15 @@ export class JobQueue {
       ? () => runWithContext(job.correlationId!, () => handler(job))
       : () => handler(job);
 
+    // Set when this attempt's lease expired while the handler ran: its outcome no longer counts.
+    let leaseLost = false;
+
     try {
       await runHandler();
+      if (this.leaseTokens.get(job.id) !== leaseToken) {
+        leaseLost = true;
+        return;
+      }
       job.status = "completed";
       this.completedCount++;
       const duration = (Date.now() - startTime) / 1000;
@@ -587,6 +686,10 @@ export class JobQueue {
         duration
       );
     } catch (err: unknown) {
+      if (this.leaseTokens.get(job.id) !== leaseToken) {
+        leaseLost = true;
+        return;
+      }
       const message = err instanceof Error ? err.message : String(err);
       job.error = message;
       const duration = (Date.now() - startTime) / 1000;
@@ -613,8 +716,12 @@ export class JobQueue {
         );
       }
     } finally {
-      this.running.delete(job.id);
-      this.activeWorkers--;
+      if (!leaseLost) {
+        this.running.delete(job.id);
+        this.leaseTokens.delete(job.id);
+        job.leaseExpiresAt = undefined;
+        this.activeWorkers--;
+      }
       this.updateMetrics();
       this.scheduleTick();
     }

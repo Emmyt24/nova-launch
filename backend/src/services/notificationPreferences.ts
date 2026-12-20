@@ -14,17 +14,28 @@ export const DEFAULT_NOTIFICATION_PREFERENCES: NotificationPreferences = {
 
 const preferenceModel = () => (prisma as any).notificationPreference;
 
+/**
+ * The single place saved preferences are turned into a `NotificationPreferences`: any channel
+ * the row doesn't carry (no row yet, or a column added later) takes `DEFAULT_NOTIFICATION_PREFERENCES`,
+ * so a new user is treated the same whether they were read, failed open, or just saved.
+ */
+function withDefaults(
+  row: Partial<NotificationPreferences> | null | undefined
+): NotificationPreferences {
+  return {
+    emailEnabled: row?.emailEnabled ?? DEFAULT_NOTIFICATION_PREFERENCES.emailEnabled,
+    smsEnabled: row?.smsEnabled ?? DEFAULT_NOTIFICATION_PREFERENCES.smsEnabled,
+    webhookEnabled: row?.webhookEnabled ?? DEFAULT_NOTIFICATION_PREFERENCES.webhookEnabled,
+  };
+}
+
 /** Reads preferences, failing open so legacy users and temporary DB outages retain delivery. */
 export async function getNotificationPreferences(
   userId: string
 ): Promise<NotificationPreferences> {
   try {
     const row = await preferenceModel().findUnique({ where: { userId } });
-    return {
-      emailEnabled: row?.emailEnabled ?? true,
-      smsEnabled: row?.smsEnabled ?? true,
-      webhookEnabled: row?.webhookEnabled ?? true,
-    };
+    return withDefaults(row);
   } catch (error) {
     console.warn(JSON.stringify({
       level: "warn",
@@ -42,14 +53,10 @@ export async function upsertNotificationPreferences(
 ): Promise<NotificationPreferences> {
   const row = await preferenceModel().upsert({
     where: { userId },
-    create: { userId, ...preferences },
+    create: { userId, ...DEFAULT_NOTIFICATION_PREFERENCES, ...preferences },
     update: preferences,
   });
-  return {
-    emailEnabled: row.emailEnabled,
-    smsEnabled: row.smsEnabled,
-    webhookEnabled: row.webhookEnabled,
-  };
+  return withDefaults(row);
 }
 
 export function isNotificationChannelEnabled(

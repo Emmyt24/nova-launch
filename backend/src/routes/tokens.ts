@@ -96,6 +96,9 @@ const searchParamsSchema = z.object({
   limit: z.string().regex(/^\d+$/).default("20"),
 });
 
+// Largest value Prisma accepts for an `Int` argument such as `skip`/`take`.
+const MAX_PRISMA_INT = 2147483647;
+
 // Cache configuration
 const CACHE_TTL = 60 * 1000; // 1 minute
 const cache = new Map<string, { data: any; timestamp: number }>();
@@ -194,13 +197,22 @@ router.get("/search", async (req: TenantRequest & Request, res: Response) => {
     // `NaN` into `skip`/`take`. Out-of-range values are clamped rather than
     // rejected: `page` is floored at 1 and `limit` is bounded to 1..50
     // (defaulting to 1 and 20 respectively when parsing fails).
+    // A digit string too long to parse finitely is a valid but unreachable
+    // page, so it maps to MAX_SAFE_INTEGER (empty result) instead of page 1.
     const parsedPage = parseInt(params.page, 10);
     const parsedLimit = parseInt(params.limit, 10);
-    const page = Number.isFinite(parsedPage) ? Math.max(parsedPage, 1) : 1;
+    const page = Number.isFinite(parsedPage)
+      ? Math.max(parsedPage, 1)
+      : Number.MAX_SAFE_INTEGER;
     const limit = Number.isFinite(parsedLimit)
       ? Math.min(Math.max(parsedLimit, 1), 50) // Max 50 per page
       : 20;
     const skip = (page - 1) * limit;
+    // Prisma's `skip` is a 32-bit Int. Offsets beyond it cannot match any
+    // row, so skip the row fetch and return an empty page with the real total
+    // instead of letting Prisma reject the query with a 500.
+    // Cursor requests never send `skip`, so the guard only applies to offsets.
+    const offsetOutOfRange = !params.cursor && skip > MAX_PRISMA_INT;
 
     // Base filters — always scoped to the requesting tenant.
     // The explicit `creator` query param is intentionally ignored: tenants may
@@ -289,27 +301,29 @@ router.get("/search", async (req: TenantRequest & Request, res: Response) => {
     // computed without a second count-from-cursor query.
     const start = performance.now();
     const [rawTokens, total] = await Promise.all([
-      prisma.token.findMany({
-        where,
-        orderBy,
-        ...(params.cursor ? {} : { skip }),
-        take: limit + 1,
-        select: {
-          id: true,
-          address: true,
-          creator: true,
-          name: true,
-          symbol: true,
-          decimals: true,
-          totalSupply: true,
-          initialSupply: true,
-          totalBurned: true,
-          burnCount: true,
-          metadataUri: true,
-          createdAt: true,
-          updatedAt: true,
-        },
-      }),
+      offsetOutOfRange
+        ? Promise.resolve([])
+        : prisma.token.findMany({
+            where,
+            orderBy,
+            ...(params.cursor ? {} : { skip }),
+            take: limit + 1,
+            select: {
+              id: true,
+              address: true,
+              creator: true,
+              name: true,
+              symbol: true,
+              decimals: true,
+              totalSupply: true,
+              initialSupply: true,
+              totalBurned: true,
+              burnCount: true,
+              metadataUri: true,
+              createdAt: true,
+              updatedAt: true,
+            },
+          }),
       prisma.token.count({ where: countWhere }),
     ]);
     const duration = performance.now() - start;

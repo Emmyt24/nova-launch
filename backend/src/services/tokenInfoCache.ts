@@ -8,7 +8,7 @@
  * of that token so the next read goes back to the source.
  */
 
-import { CacheService, CacheSetOptions, RevalidateResult } from "./cache";
+import { CacheService, CacheSetOptions, RevalidateResult, boundCacheKeyPart } from "./cache";
 import { EventBus, Subscription, eventBus as defaultEventBus } from "./eventBus";
 
 export const TOKEN_INFO_CACHE_PREFIX = "token-info:";
@@ -68,7 +68,7 @@ export class TokenInfoCache<T = unknown> {
 
   /** `variant` distinguishes different views (e.g. `include` sets) of a token. */
   buildKey(address: string, variant: string[] = []): string {
-    return `${TOKEN_INFO_CACHE_PREFIX}${address}:${[...variant].sort().join(",")}`;
+    return `${TOKEN_INFO_CACHE_PREFIX}${address}:${boundCacheKeyPart([...variant].sort().join(","))}`;
   }
 
   /**

@@ -124,6 +124,28 @@ describe('TokenDeployForm – validation rules', () => {
         });
     });
 
+    it('keeps a metadata deployment error through unrelated edits and clears it when metadata changes', async () => {
+        renderBasicStep(connectedWallet);
+        fillValidBasicInfo();
+        fireEvent.click(nextButton());
+
+        fireEvent.change(screen.getByLabelText(/Description/i), {
+            target: { value: 'A token description' },
+        });
+        fireEvent.click(screen.getByRole('button', { name: 'Deploy Token' }));
+        expect(screen.getByText('Provide both metadata image and description, or leave both empty.')).toBeInTheDocument();
+
+        fireEvent.click(screen.getByRole('button', { name: 'Back' }));
+        enter('name', 'Updated Token');
+        fireEvent.click(nextButton());
+        expect(screen.getByText('Provide both metadata image and description, or leave both empty.')).toBeInTheDocument();
+
+        fireEvent.change(screen.getByLabelText(/Description/i), {
+            target: { value: 'Updated token description' },
+        });
+        expect(screen.queryByText('Provide both metadata image and description, or leave both empty.')).not.toBeInTheDocument();
+    });
+
     describe('token name', () => {
         it.each([
             ['1 character', 'A'],
@@ -220,6 +242,20 @@ describe('TokenDeployForm – validation rules', () => {
             renderBasicStep();
             expect(field('decimals').value).toBe('7');
         });
+
+        it('keeps the selected decimal boundary when moving to review and deploying', async () => {
+            renderBasicStep(connectedWallet);
+            fillValidBasicInfo({ decimals: '18' });
+            fireEvent.click(nextButton());
+
+            expect(screen.getByText('Review & Deploy')).toBeInTheDocument();
+            fireEvent.click(screen.getByRole('button', { name: 'Deploy Token' }));
+
+            await waitFor(() => expect(deployMock).toHaveBeenCalledTimes(1));
+            expect(deployMock.mock.calls[0][0].decimals).toBe(18);
+        });
+
+
     });
 
     describe('initial supply', () => {

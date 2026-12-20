@@ -123,6 +123,34 @@ describe('TransactionMonitor - Live Shape Tests', () => {
       expect(finalUpdate.status).toBe('success');
       expect(callCount).toBeGreaterThanOrEqual(3);
     });
+
+    it('should surface a temporary Horizon lookup failure separately from pending status', async () => {
+      const lookupFailure = new TypeError('fetch failed');
+      (globalThis.fetch as any)
+        .mockRejectedValueOnce(lookupFailure)
+        .mockResolvedValueOnce({
+          ok: true,
+          json: async () => ({
+            jsonrpc: '2.0',
+            id: 1,
+            result: { status: 'SUCCESS', ledger: 12345 },
+          }),
+        });
+      const statusUpdates: TransactionStatusUpdate[] = [];
+      const reportedErrors: Error[] = [];
+
+      monitor.startMonitoring(
+        mockTxHash,
+        update => statusUpdates.push(update),
+        error => reportedErrors.push(error),
+      );
+
+      await new Promise(resolve => setTimeout(resolve, 150));
+
+      expect(reportedErrors).toContain(lookupFailure);
+      expect(statusUpdates.at(-1)?.status).toBe('success');
+      expect((globalThis.fetch as any)).toHaveBeenCalledTimes(2);
+    });
   });
 
   describe('State Transitions', () => {

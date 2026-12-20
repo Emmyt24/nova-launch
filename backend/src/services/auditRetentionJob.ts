@@ -165,6 +165,55 @@ export async function runAuditRetention(
   return toRemove.length;
 }
 
+// ── Preview (dry-run) ─────────────────────────────────────────────────────────
+
+export interface AuditRetentionPreview {
+  dryRun: true;
+  generatedAt: string;
+  retentionDays: number;
+  totalRecords: number;
+  cutoffs: { purge: string; warmArchive: string; coldArchive: string };
+  wouldArchive: { warm: number; cold: number };
+  wouldPurge: number;
+  /** False when the real job would abort its purge on the archival invariant. */
+  safeToPurge: boolean;
+}
+
+/**
+ * Report what {@link runAuditRetention} would archive and purge for
+ * `retentionDays`, using the same cutoffs and comparisons, without writing
+ * archives, saving checkpoints, purging records or recording job metrics.
+ */
+export async function previewAuditRetention(
+  retentionDays = RETENTION_DAYS,
+  now = Date.now()
+): Promise<AuditRetentionPreview> {
+  const DAY = 24 * 60 * 60 * 1000;
+  const purgeCutoff = new Date(now - retentionDays * DAY);
+  const warmCutoff = new Date(now - Math.min(WARM_DAYS_START, retentionDays) * DAY);
+  const coldCutoff = new Date(now - COLD_DAYS_START * DAY);
+
+  const allLogs = await Database.getAuditLogs();
+
+  return {
+    dryRun: true,
+    generatedAt: new Date(now).toISOString(),
+    retentionDays,
+    totalRecords: allLogs.length,
+    cutoffs: {
+      purge: purgeCutoff.toISOString(),
+      warmArchive: warmCutoff.toISOString(),
+      coldArchive: coldCutoff.toISOString(),
+    },
+    wouldArchive: {
+      warm: allLogs.filter((l) => l.timestamp < warmCutoff).length,
+      cold: allLogs.filter((l) => l.timestamp < coldCutoff).length,
+    },
+    wouldPurge: allLogs.filter((l) => l.timestamp < purgeCutoff).length,
+    safeToPurge: warmCutoff.getTime() >= purgeCutoff.getTime(),
+  };
+}
+
 // ── Scheduler ─────────────────────────────────────────────────────────────────
 
 /** Start the scheduled retention job. Calling this more than once is a no-op. */

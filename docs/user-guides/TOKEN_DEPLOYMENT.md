@@ -122,6 +122,32 @@ Before deploying, review all details carefully:
 - 🔄 **Submitting to network...**
 - ✅ **Token deployed successfully!**
 
+### Recovering After a Page Reload or Crash
+If the browser is reloaded while a deployment is in progress, Nova Launch
+stores a public recovery checkpoint in `localStorage`. The checkpoint contains
+only the token form fields, network, wallet address, IPFS CID, transaction
+hash, and fee amount—never private keys, signatures, metadata payloads, or
+image data.
+
+After 30 seconds, reopening the deployment form shows an **Incomplete
+Deployment Detected** banner:
+
+- **IPFS uploaded, contract not submitted**: **Resume** restores the review
+  step and reuses the uploaded metadata without uploading it again. Editing
+  the token details discards the reused metadata link.
+- **Transaction pending**: **Resume** reattaches to the existing transaction,
+  shows confirmation progress, and continues to backend indexing after the
+  transaction confirms. If it fails or times out, the failure is shown and
+  the checkpoint is kept.
+- **Transaction confirmed**: **Resume** clears the checkpoint and resumes
+  backend indexing.
+- **On-chain or backend failure**: The banner reports the failure and keeps
+  the checkpoint. Use **Discard** to clear it and start a fresh deployment.
+
+The checkpoint is also cleared automatically after a successful deployment.
+A checkpoint newer than 30 seconds stays persisted but does not show the
+banner, so an intentional quick refresh is not interrupted.
+
 ---
 
 ## Step 6: Success! What's Next?

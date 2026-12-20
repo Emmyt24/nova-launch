@@ -39,6 +39,11 @@ export interface DeploymentCheckpoint {
 
 const STORAGE_KEY = 'nova_deployment_checkpoint';
 const MIN_CHECKPOINT_AGE_MS = 30_000; // Don't show recovery banner for checkpoints < 30s old
+const CHECKPOINT_STEPS: DeploymentCheckpoint['step'][] = [
+  'ipfs_uploaded',
+  'contract_submitted',
+  'backend_indexed',
+];
 
 /**
  * Check if checkpoint is stale enough to warrant recovery UI
@@ -47,6 +52,52 @@ function isCheckpointStale(checkpoint: DeploymentCheckpoint): boolean {
   const createdTime = new Date(checkpoint.createdAt).getTime();
   const ageMs = Date.now() - createdTime;
   return ageMs > MIN_CHECKPOINT_AGE_MS;
+}
+
+function isValidCheckpoint(value: unknown): value is DeploymentCheckpoint {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    return false;
+  }
+
+  const checkpoint = value as Partial<DeploymentCheckpoint>;
+  const formData = checkpoint.formData as Partial<DeploymentCheckpoint['formData']> | undefined;
+
+  if (!checkpoint.step || !CHECKPOINT_STEPS.includes(checkpoint.step)) {
+    return false;
+  }
+  if (typeof checkpoint.createdAt !== 'string' || !Number.isFinite(Date.parse(checkpoint.createdAt))) {
+    return false;
+  }
+  if (checkpoint.network !== 'testnet' && checkpoint.network !== 'mainnet') {
+    return false;
+  }
+  if (typeof checkpoint.walletAddress !== 'string' || checkpoint.walletAddress.length === 0) {
+    return false;
+  }
+  if (!formData || typeof formData !== 'object') {
+    return false;
+  }
+  if (
+    typeof formData.name !== 'string' ||
+    typeof formData.symbol !== 'string' ||
+    typeof formData.decimals !== 'number' ||
+    !Number.isFinite(formData.decimals) ||
+    typeof formData.initialSupply !== 'string' ||
+    typeof formData.adminWallet !== 'string'
+  ) {
+    return false;
+  }
+  if (checkpoint.ipfsCid !== undefined && typeof checkpoint.ipfsCid !== 'string') {
+    return false;
+  }
+  if (checkpoint.transactionHash !== undefined && typeof checkpoint.transactionHash !== 'string') {
+    return false;
+  }
+  if (checkpoint.feePaidXlm !== undefined && typeof checkpoint.feePaidXlm !== 'string') {
+    return false;
+  }
+
+  return true;
 }
 
 export class DeploymentRecoveryStorage {
@@ -73,16 +124,16 @@ export class DeploymentRecoveryStorage {
       const data = localStorage.getItem(STORAGE_KEY);
       if (!data) return null;
 
-      const checkpoint = JSON.parse(data) as DeploymentCheckpoint;
-      
-      // Validate structure
-      if (!checkpoint.step || !checkpoint.formData || !checkpoint.walletAddress) {
+      const checkpoint: unknown = JSON.parse(data);
+
+      if (!isValidCheckpoint(checkpoint)) {
         return null;
       }
-      
+
       return checkpoint;
-    } catch (error) {
-      console.error('Failed to load deployment checkpoint:', error);
+    } catch {
+      // Avoid logging the stored payload; it may be corrupted or unexpectedly large.
+      console.warn('Unable to load deployment checkpoint; ignoring corrupted data.');
       return null;
     }
   }

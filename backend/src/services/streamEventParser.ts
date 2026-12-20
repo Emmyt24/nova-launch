@@ -25,6 +25,14 @@ import { StreamCreatedEvent, StreamClaimedEvent, StreamCancelledEvent, StreamMet
  *
  * See `streamMetadataService.ts` for a full explanation of the distinction and
  * the authorization model for off-chain metadata updates.
+ *
+ * ## Terminal state
+ *
+ * `CANCELLED` is terminal. Once a stream is cancelled, a `claimed` or repeated
+ * `cancelled` event that arrives later does not change the `Stream` row
+ * (status, `claimedAt`, `cancelledAt` stay as they were). Withdrawal records
+ * are still written idempotently keyed by `txHash`, so replays are safe.
+ * `CLAIMED` is not terminal because partial claims are valid.
  */
 
 type ReplayableStreamEvent =
@@ -115,18 +123,37 @@ export class StreamEventParser {
     }
   }
 
+  /**
+   * Returns the stream's current status, or `null` if no projection row exists.
+   */
+  private async findStreamStatus(
+    db: Prisma.TransactionClient | PrismaClient,
+    streamId: number
+  ): Promise<StreamStatus | null> {
+    const stream = await db.stream.findUnique({
+      where: { streamId },
+      select: { status: true },
+    });
+    return stream?.status ?? null;
+  }
+
   async parseClaimedEvent(event: StreamClaimedEvent): Promise<void> {
     const amount = parseStreamAmount(event.amount, 'amount');
     // Status update and withdrawal record commit atomically: if either fails,
     // both roll back so the projection never shows a claim without its withdrawal.
     await this.prisma.$transaction(async (tx) => {
-      await tx.stream.update({
-        where: { streamId: event.streamId },
-        data: {
-          status: StreamStatus.CLAIMED,
-          claimedAt: event.timestamp,
-        },
-      });
+      // CANCELLED is terminal: a stale claim arriving after cancellation must not
+      // move the stream back to CLAIMED or overwrite its terminal fields.
+      const isTerminal = (await this.findStreamStatus(tx, event.streamId)) === StreamStatus.CANCELLED;
+      if (!isTerminal) {
+        await tx.stream.update({
+          where: { streamId: event.streamId },
+          data: {
+            status: StreamStatus.CLAIMED,
+            claimedAt: event.timestamp,
+          },
+        });
+      }
       await this.recordWithdrawal(tx, {
         streamId: event.streamId,
         transactionType: StreamWithdrawalType.CLAIMED,
@@ -288,7 +315,25 @@ export class StreamEventParser {
 
     const sorted = [...events].sort(compareStreamEventsForReplay);
 
-    for (const event of sorted) {
+    // Reconcile lifecycle events that precede their stream's creation within
+    // this batch (e.g. a `claimed` or `cancelled` timestamped before `created`).
+    // The `created` event is the only source of the stream row, so every
+    // non-created event for a streamId created in the same batch is applied
+    // after that creation. Timestamp order is preserved within each deferred
+    // group, and all events for a given stream are deferred together, so
+    // per-stream ordering is unchanged.
+    const createdStreamIds = new Set(
+      events.filter((e) => e.type === 'created').map((e) => e.streamId)
+    );
+    const isDeferred = (
+      e: StreamCreatedEvent | StreamClaimedEvent | StreamCancelledEvent | StreamMetadataUpdatedEvent
+    ): boolean => e.type !== 'created' && createdStreamIds.has(e.streamId);
+    const ordered = [
+      ...sorted.filter((e) => !isDeferred(e)),
+      ...sorted.filter((e) => isDeferred(e)),
+    ];
+
+    for (const event of ordered) {
       await this.parseEvent(event);
     }
   }

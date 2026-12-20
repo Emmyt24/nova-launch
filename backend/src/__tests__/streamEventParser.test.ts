@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
-import { PrismaClient, StreamStatus } from '@prisma/client';
+import { PrismaClient, StreamStatus, StreamWithdrawalType } from '@prisma/client';
 import {
   StreamEventParser,
   parseStreamAmount,
@@ -110,6 +110,7 @@ describe('StreamEventParser — malformed-payload guard', () => {
       upsert: withdrawalUpsertMock,
     },
     stream: {
+      findUnique: vi.fn().mockResolvedValue(null),
       upsert: upsertMock,
       update: updateMock,
       findUnique: findUniqueMock,
@@ -475,6 +476,55 @@ describe('StreamEventParser — malformed-payload guard', () => {
     expect(call.data.metadata).toBe('ipfs://QmNewMetadata');
   });
 
+  it('replayed claimed event upserts the withdrawal on the same composite key with a no-op update', async () => {
+    const event = {
+      type: 'claimed' as const,
+      streamId: 305,
+      recipient: 'GRECIPIENT_VALID',
+      amount: '400',
+      txHash: '0xreplayclaim',
+      timestamp: new Date('2026-04-01T00:00:00Z'),
+    };
+
+    // Deliver the same event twice, as a replay would.
+    await parser.parseEvent(event);
+    await parser.parseEvent(event);
+
+    expect(withdrawalUpsertMock).toHaveBeenCalledTimes(2);
+    const [first, second] = withdrawalUpsertMock.mock.calls.map((c) => c[0] as any);
+    expect(second.where).toEqual(first.where);
+    expect(first.where.streamId_txHash_transactionType).toEqual({
+      streamId: 305,
+      txHash: '0xreplayclaim',
+      transactionType: StreamWithdrawalType.CLAIMED,
+    });
+    // Replay must never mutate an existing withdrawal record.
+    expect(Object.keys(second.update)).toHaveLength(0);
+    expect(second.create.amount).toBe(BigInt('400'));
+  });
+
+  it('replayed cancelled event keys the refund withdrawal by CANCELLED type, not CLAIMED', async () => {
+    const event = {
+      type: 'cancelled' as const,
+      streamId: 306,
+      creator: 'GCREATOR_VALID',
+      refundAmount: '250',
+      txHash: '0xreplaycancel',
+      timestamp: new Date('2026-04-02T00:00:00Z'),
+    };
+
+    await parser.parseEvent(event);
+    await parser.parseEvent(event);
+
+    expect(withdrawalUpsertMock).toHaveBeenCalledTimes(2);
+    const call = withdrawalUpsertMock.mock.calls[1][0] as any;
+    expect(call.where.streamId_txHash_transactionType.transactionType).toBe(
+      StreamWithdrawalType.CANCELLED
+    );
+    expect(call.create.recipient).toBe('GCREATOR_VALID');
+    expect(Object.keys(call.update)).toHaveLength(0);
+  });
+
   it('metadata_updated with hasMetadata=false clears metadata to null', async () => {
     const event = {
       type: 'metadata_updated' as const,
@@ -496,6 +546,139 @@ describe('StreamEventParser — malformed-payload guard', () => {
 
 const prisma = new PrismaClient();
 const parser = new StreamEventParser(prisma);
+
+// ---------------------------------------------------------------------------
+// Terminal-state guard — pure unit tests, no real DB required.
+//
+// CANCELLED is terminal. Lifecycle events that arrive after cancellation must
+// not move the projection row (status / claimedAt / cancelledAt). Withdrawal
+// records remain idempotent per (streamId, txHash, transactionType).
+// ---------------------------------------------------------------------------
+
+describe('StreamEventParser — stale events after terminal state', () => {
+  const findUniqueMock = vi.fn();
+  const upsertMock = vi.fn().mockResolvedValue({});
+  const updateMock = vi.fn().mockResolvedValue({});
+  const withdrawalUpsertMock = vi.fn(async (_args: any) => ({}));
+
+  const mockPrisma = {
+    stream: {
+      findUnique: findUniqueMock,
+      upsert: upsertMock,
+      update: updateMock,
+    },
+    streamWithdrawal: {
+      upsert: withdrawalUpsertMock,
+    },
+  } as unknown as PrismaClient;
+
+  const parser = new StreamEventParser(mockPrisma);
+
+  beforeEach(() => {
+    findUniqueMock.mockReset();
+    upsertMock.mockClear();
+    updateMock.mockClear();
+    withdrawalUpsertMock.mockClear();
+  });
+
+  it('stale claimed event after CANCELLED does not update the stream row', async () => {
+    findUniqueMock.mockResolvedValue({ status: StreamStatus.CANCELLED });
+
+    await parser.parseClaimedEvent({
+      type: 'claimed',
+      streamId: 401,
+      recipient: 'GRECIPIENT',
+      amount: '100',
+      txHash: '0xstaleclaim',
+      timestamp: new Date('2026-05-01T00:00:00Z'),
+    });
+
+    expect(findUniqueMock).toHaveBeenCalledWith({
+      where: { streamId: 401 },
+      select: { status: true },
+    });
+    expect(updateMock).not.toHaveBeenCalled();
+    // Withdrawal ledger stays idempotent and is still keyed by txHash.
+    expect(withdrawalUpsertMock).toHaveBeenCalledOnce();
+    expect((withdrawalUpsertMock.mock.calls[0][0] as any).where.streamId_txHash_transactionType).toEqual({
+      streamId: 401,
+      txHash: '0xstaleclaim',
+      transactionType: StreamWithdrawalType.CLAIMED,
+    });
+  });
+
+  it('repeated cancelled event after CANCELLED keeps the original cancelledAt', async () => {
+    findUniqueMock.mockResolvedValue({ status: StreamStatus.CANCELLED });
+
+    await parser.parseCancelledEvent({
+      type: 'cancelled',
+      streamId: 402,
+      creator: 'GCREATOR',
+      refundAmount: '0',
+      txHash: '0xrepeatcancel',
+      timestamp: new Date('2026-05-02T00:00:00Z'),
+    });
+
+    expect(updateMock).not.toHaveBeenCalled();
+    expect(withdrawalUpsertMock).toHaveBeenCalledOnce();
+  });
+
+  it('claimed event on a CLAIMED stream still updates (partial claims are not terminal)', async () => {
+    findUniqueMock.mockResolvedValue({ status: StreamStatus.CLAIMED });
+    const claimedAt = new Date('2026-05-03T00:00:00Z');
+
+    await parser.parseClaimedEvent({
+      type: 'claimed',
+      streamId: 403,
+      recipient: 'GRECIPIENT',
+      amount: '50',
+      txHash: '0xsecondclaim',
+      timestamp: claimedAt,
+    });
+
+    expect(updateMock).toHaveBeenCalledOnce();
+    expect((updateMock.mock.calls[0][0] as any).data).toEqual({
+      status: StreamStatus.CLAIMED,
+      claimedAt,
+    });
+  });
+
+  it('cancelled event on a CREATED stream still transitions to CANCELLED', async () => {
+    findUniqueMock.mockResolvedValue({ status: StreamStatus.CREATED });
+    const cancelledAt = new Date('2026-05-04T00:00:00Z');
+
+    await parser.parseCancelledEvent({
+      type: 'cancelled',
+      streamId: 404,
+      creator: 'GCREATOR',
+      refundAmount: '900',
+      txHash: '0xfirstcancel',
+      timestamp: cancelledAt,
+    });
+
+    expect(updateMock).toHaveBeenCalledOnce();
+    expect((updateMock.mock.calls[0][0] as any).data).toEqual({
+      status: StreamStatus.CANCELLED,
+      cancelledAt,
+    });
+  });
+
+  it('missing stream row still surfaces the update failure to the caller', async () => {
+    findUniqueMock.mockResolvedValue(null);
+    updateMock.mockRejectedValueOnce(new Error('Record to update not found.'));
+
+    await expect(
+      parser.parseClaimedEvent({
+        type: 'claimed',
+        streamId: 405,
+        recipient: 'GRECIPIENT',
+        amount: '10',
+        txHash: '0xmissing',
+        timestamp: new Date('2026-05-05T00:00:00Z'),
+      })
+    ).rejects.toThrow('Record to update not found.');
+  });
+});
 
 describe('StreamEventParser', () => {
   beforeEach(async () => {
@@ -864,6 +1047,116 @@ describe('StreamEventParser', () => {
       expect(stream?.metadata).toBe('ipfs://late');
       expect(stream?.status).toBe(StreamStatus.CLAIMED);
       expect(stream?.claimedAt).toEqual(claimed.timestamp);
+    });
+
+    it('should reconcile a metadata update that precedes its creation within the same batch', async () => {
+      const streamId = 502;
+      const metadataEarly = {
+        type: 'metadata_updated' as const,
+        streamId,
+        updater: 'GCREATOR',
+        hasMetadata: true,
+        metadata: 'ipfs://early-update',
+        txHash: '0xearlymeta',
+        timestamp: new Date(500),
+      };
+
+      const created = {
+        type: 'created' as const,
+        streamId,
+        creator: 'GCREATOR',
+        recipient: 'GRECIPIENT',
+        amount: '1000',
+        hasMetadata: true,
+        metadata: 'ipfs://initial',
+        txHash: '0xcreated3',
+        timestamp: new Date(1000),
+      };
+
+      // The metadata update's timestamp sorts before the creation; it must not
+      // fail with a missing-stream error and must be applied on top of creation.
+      await expect(
+        parser.processEventsInChronologicalOrder([metadataEarly, created])
+      ).resolves.toBeUndefined();
+
+      const stream = await prisma.stream.findUnique({ where: { streamId } });
+      expect(stream?.creator).toBe('GCREATOR');
+      expect(stream?.amount).toBe(BigInt('1000'));
+      expect(stream?.metadata).toBe('ipfs://early-update');
+    });
+
+    it('should reconcile a claim that precedes its creation within the same batch', async () => {
+      const streamId = 504;
+      const claimedEarly = {
+        type: 'claimed' as const,
+        streamId,
+        recipient: 'GRECIPIENT',
+        amount: '400',
+        txHash: '0xearlyclaim',
+        timestamp: new Date(500),
+      };
+
+      const created = {
+        type: 'created' as const,
+        streamId,
+        creator: 'GCREATOR',
+        recipient: 'GRECIPIENT',
+        amount: '1000',
+        hasMetadata: false,
+        metadata: null,
+        txHash: '0xcreated4',
+        timestamp: new Date(1000),
+      };
+
+      await expect(
+        parser.processEventsInChronologicalOrder([claimedEarly, created])
+      ).resolves.toBeUndefined();
+
+      const stream = await prisma.stream.findUnique({ where: { streamId } });
+      expect(stream?.status).toBe(StreamStatus.CLAIMED);
+      expect(stream?.claimedAt).toEqual(claimedEarly.timestamp);
+      expect(stream?.amount).toBe(BigInt('1000'));
+
+      const withdrawals = await prisma.streamWithdrawal.findMany({ where: { streamId } });
+      expect(withdrawals).toHaveLength(1);
+      expect(withdrawals[0].transactionType).toBe(StreamWithdrawalType.CLAIMED);
+    });
+
+    it('should still reject a claim for a stream that was never created', async () => {
+      const orphanClaim = {
+        type: 'claimed' as const,
+        streamId: 505,
+        recipient: 'GRECIPIENT',
+        amount: '400',
+        txHash: '0xorphanclaim',
+        timestamp: new Date(500),
+      };
+
+      await expect(
+        parser.processEventsInChronologicalOrder([orphanClaim])
+      ).rejects.toThrow();
+
+      const stream = await prisma.stream.findUnique({ where: { streamId: 505 } });
+      expect(stream).toBeNull();
+    });
+
+    it('should still reject a metadata update for a stream that was never created', async () => {
+      const orphanMetadata = {
+        type: 'metadata_updated' as const,
+        streamId: 503,
+        updater: 'GCREATOR',
+        hasMetadata: true,
+        metadata: 'ipfs://orphan',
+        txHash: '0xorphanmeta',
+        timestamp: new Date(500),
+      };
+
+      await expect(
+        parser.processEventsInChronologicalOrder([orphanMetadata])
+      ).rejects.toThrow();
+
+      const stream = await prisma.stream.findUnique({ where: { streamId: 503 } });
+      expect(stream).toBeNull();
     });
   });
 });

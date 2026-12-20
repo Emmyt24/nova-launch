@@ -1,7 +1,12 @@
+/**
+ * Browser-facing IPFS configuration.
+ *
+ * Pinata credentials are intentionally NOT part of this object. They must be
+ * configured server-side via `PINATA_API_KEY` / `PINATA_API_SECRET` and must
+ * never be exposed to the client bundle. The frontend uploads through the
+ * backend proxy endpoint instead of calling Pinata directly.
+ */
 export const IPFS_CONFIG = {
-    apiKey: import.meta.env.VITE_IPFS_API_KEY || '',
-    apiSecret: import.meta.env.VITE_IPFS_API_SECRET || '',
-    pinataApiUrl: 'https://api.pinata.cloud',
     pinataGateway: 'https://gateway.pinata.cloud/ipfs',
 } as const;
 

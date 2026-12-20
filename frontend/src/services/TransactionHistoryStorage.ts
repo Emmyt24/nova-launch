@@ -18,7 +18,27 @@ export interface PersistedPendingTx {
   submittedAt: string;
   /** Optional: token/campaign/proposal address associated with the tx */
   entityAddress?: string;
+  /** Optional: network identifier the transaction was submitted on */
+  network?: string;
 }
+
+/**
+ * Build a composite deduplication key from network and hash.
+ * Returns null when either part is missing/empty so entries lacking a
+ * usable key are never collapsed together.
+ */
+export function getTransactionCompositeKey(
+  network: string | undefined | null,
+  hash: string | undefined | null,
+): string | null {
+  const normalizedNetwork = typeof network === "string" ? network.trim() : "";
+  const normalizedHash = typeof hash === "string" ? hash.trim() : "";
+  if (!normalizedNetwork || !normalizedHash) {
+    return null;
+  }
+  return `${normalizedNetwork}:${normalizedHash}`;
+}
+=======
 
 /**
  * Extended TokenInfo with reconciliation metadata
@@ -356,14 +376,38 @@ export class TransactionHistoryStorage {
 
   /**
    * Persist a pending (in-flight) transaction so it can be resumed after refresh.
+   * Entries are deduplicated by network + hash; identical hashes on different
+   * networks remain distinct. Entries lacking a usable network or hash are
+   * never collapsed.
    */
   savePendingTx(tx: PersistedPendingTx): void {
     const all = this.loadPendingTxs();
-    // Deduplicate by hash
-    const filtered = all.filter((t) => t.txHash !== tx.txHash);
-    filtered.push(tx);
+    const incomingKey = getTransactionCompositeKey(tx.network, tx.txHash);
+
+    if (incomingKey === null) {
+      // No usable key — keep the entry as-is without collapsing others.
+      all.push(tx);
+    } else {
+      const existingIndex = all.findIndex(
+        (t) => getTransactionCompositeKey(t.network, t.txHash) === incomingKey,
+      );
+      if (existingIndex !== -1) {
+        // Merge: preserve the most complete/recent fields.
+        const existing = all[existingIndex];
+        all[existingIndex] = {
+          ...existing,
+          ...tx,
+          entityAddress: tx.entityAddress ?? existing.entityAddress,
+          network: tx.network ?? existing.network,
+          submittedAt: tx.submittedAt || existing.submittedAt,
+        };
+      } else {
+        all.push(tx);
+      }
+    }
+
     try {
-      localStorage.setItem(PENDING_TX_KEY, JSON.stringify(filtered));
+      localStorage.setItem(PENDING_TX_KEY, JSON.stringify(all));
     } catch {
       // Non-critical — silently ignore quota errors for pending tx store
     }
@@ -371,12 +415,28 @@ export class TransactionHistoryStorage {
 
   /**
    * Remove a pending transaction (call once it reaches a terminal state).
+   * When `network` is provided, only the matching network+hash entry is removed;
+   * otherwise all entries with the given hash are removed.
    */
-  removePendingTx(txHash: string): void {
+  removePendingTx(txHash: string, network?: string): void {
     const all = this.loadPendingTxs();
-    const filtered = all.filter((t) => t.txHash !== txHash);
-    localStorage.setItem(PENDING_TX_KEY, JSON.stringify(filtered));
+    const targetKey =
+      network !== undefined
+        ? getTransactionCompositeKey(network, txHash)
+        : null;
+    const filtered = all.filter((t) => {
+      if (targetKey !== null) {
+        return getTransactionCompositeKey(t.network, t.txHash) !== targetKey;
+      }
+      return t.txHash !== txHash;
+    });
+    try {
+      localStorage.setItem(PENDING_TX_KEY, JSON.stringify(filtered));
+    } catch {
+      // Non-critical — silently ignore quota errors for pending tx store
+    }
   }
+=======
 
   /**
    * Return all persisted pending transactions.
@@ -398,11 +458,58 @@ export class TransactionHistoryStorage {
     try {
       const raw = localStorage.getItem(PENDING_TX_KEY);
       if (!raw) return [];
-      return JSON.parse(raw) as PersistedPendingTx[];
+      const parsed: unknown = JSON.parse(raw);
+      if (!Array.isArray(parsed)) {
+        return [];
+      }
+      // Tolerate malformed entries and deduplicate by network + hash.
+      const valid = parsed.filter(
+        (entry): entry is PersistedPendingTx =>
+          entry !== null &&
+          typeof entry === "object" &&
+          typeof (entry as PersistedPendingTx).txHash === "string",
+      );
+      return this.deduplicatePendingTxs(valid);
     } catch {
       return [];
     }
   }
+
+  /**
+   * Collapse duplicate pending transactions by network + hash, keeping the
+   * most complete/recent record. Entries without a usable key are preserved.
+   */
+  private deduplicatePendingTxs(
+    entries: PersistedPendingTx[],
+  ): PersistedPendingTx[] {
+    const result: PersistedPendingTx[] = [];
+    const indexByKey = new Map<string, number>();
+
+    for (const entry of entries) {
+      const key = getTransactionCompositeKey(entry.network, entry.txHash);
+      if (key === null) {
+        result.push(entry);
+        continue;
+      }
+      const existingIndex = indexByKey.get(key);
+      if (existingIndex === undefined) {
+        indexByKey.set(key, result.length);
+        result.push(entry);
+      } else {
+        const existing = result[existingIndex];
+        result[existingIndex] = {
+          ...existing,
+          ...entry,
+          entityAddress: entry.entityAddress ?? existing.entityAddress,
+          network: entry.network ?? existing.network,
+          submittedAt: entry.submittedAt || existing.submittedAt,
+        };
+      }
+    }
+
+    return result;
+  }
+=======
 }
 
 // Export singleton instance

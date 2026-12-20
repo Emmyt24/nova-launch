@@ -489,9 +489,10 @@
             "name": "q",
             "in": "query",
             "schema": {
-              "type": "string"
+              "type": "string",
+              "maxLength": 100
             },
-            "description": "Search by name or symbol"
+            "description": "Search by name or symbol (max 100 characters)"
           },
           {
             "name": "creator",
@@ -520,14 +521,18 @@
             "name": "minSupply",
             "in": "query",
             "schema": {
-              "type": "string"
+              "type": "string",
+              "pattern": "^\\d{1,19}$",
+              "description": "Non-negative integer, at most the BIGINT maximum (9223372036854775807)"
             }
           },
           {
             "name": "maxSupply",
             "in": "query",
             "schema": {
-              "type": "string"
+              "type": "string",
+              "pattern": "^\\d{1,19}$",
+              "description": "Non-negative integer, at most the BIGINT maximum (9223372036854775807)"
             }
           },
           {

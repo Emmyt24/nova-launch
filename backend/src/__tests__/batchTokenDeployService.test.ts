@@ -624,8 +624,9 @@ describe("batchDeployTokens — Stellar-level partial failure scenarios", () => 
 
       expect(result.succeeded).toHaveLength(0);
       expect(result.failed).toHaveLength(2);
-      expect(result.failed[0].error).toContain("Database");
-      expect(result.failed[1].error).toContain("Database");
+      expect(result.failed[0].error).toContain("database persistence failed");
+      expect(result.failed[1].error).toContain("database persistence failed");
+      expect(result.failed[0].error).toContain("on-chain transactions were not reverted");
     });
   });
 });

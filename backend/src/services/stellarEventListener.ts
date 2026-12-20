@@ -416,6 +416,23 @@ export class StellarEventListener {
   }
 
   /**
+   * True only when this instance still holds the fencing token it was
+   * granted. Returns false if the token was never granted or has been
+   * superseded by a newer election.
+   */
+  private async isFencingTokenCurrent(): Promise<boolean> {
+    if (this.fencingToken === null) return false;
+    return this.leaderElection.validateFencingToken(this.fencingToken);
+  }
+
+  /** Stop ingestion after a fencing rejection; the instance stays on standby. */
+  private haltAfterFencingRejection(): void {
+    logger.error("Fencing-token rejected — refusing stale cursor write, halting ingestion");
+    this.isRunning = false;
+    this.fencingToken = null;
+  }
+
+  /**
    * Fetch and process new events from Horizon
    */
   private async fetchAndProcessEvents(): Promise<void> {
@@ -445,10 +462,8 @@ export class StellarEventListener {
         // was demoted but hasn't noticed — clock skew, slow GC, delayed
         // partition detection), the token check fails and we must not
         // advance the cursor with stale/duplicate progress.
-        if (this.fencingToken === null || !(await this.leaderElection.validateFencingToken(this.fencingToken))) {
-          logger.error("Fencing-token rejected — refusing stale cursor write, halting ingestion");
-          this.isRunning = false;
-          this.fencingToken = null;
+        if (!(await this.isFencingTokenCurrent())) {
+          this.haltAfterFencingRejection();
           return;
         }
 
@@ -458,6 +473,15 @@ export class StellarEventListener {
         // next poll instead of being skipped. The in-memory cursor is advanced
         // only after the durable save, so the two never diverge.
         await this.processEvent(event);
+        // Re-check after processing: leadership can move while processEvent
+        // is awaiting I/O. Writing the cursor from a demoted instance would
+        // regress it behind the new leader's progress, so the new leader
+        // would replay and re-process events already applied.
+        if (!(await this.isFencingTokenCurrent())) {
+          this.haltAfterFencingRejection();
+          return;
+        }
+
         await this.cursorStore.save(event.paging_token);
         this.lastCursor = event.paging_token;
         this.emitCursorLagMetric(event.ledger);

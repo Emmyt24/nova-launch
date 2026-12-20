@@ -191,6 +191,87 @@ describe("StellarEventListener Reconnect, Cursor Resume, and Backoff", () => {
   });
 });
 
+describe("StellarEventListener duplicate-processing guard across instances", () => {
+  let listener: StellarEventListener;
+  let transport: FakeHorizonTransport;
+  let validateFencingToken: ReturnType<typeof vi.fn>;
+
+  beforeEach(() => {
+    transport = new FakeHorizonTransport();
+    transport.eventBatches = [
+      [
+        { paging_token: "100-1", ledger: 100 },
+        { paging_token: "101-1", ledger: 101 },
+      ],
+    ];
+    listener = new StellarEventListener(transport);
+
+    vi.spyOn(listener as any, "processEvent").mockResolvedValue(undefined);
+    const store = (listener as any).cursorStore;
+    vi.spyOn(store, "save").mockResolvedValue(undefined);
+    vi.spyOn(store, "load").mockResolvedValue(null);
+
+    validateFencingToken = vi.fn().mockResolvedValue(true);
+    (listener as any).leaderElection = { validateFencingToken };
+    (listener as any).fencingToken = 7;
+    (listener as any).isRunning = true;
+
+    process.env.FACTORY_CONTRACT_ID = "CAXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX";
+    process.env.STELLAR_NETWORK = "TESTNET";
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it("processes each event once and advances the durable cursor when the fencing token is current", async () => {
+    await (listener as any).fetchAndProcessEvents();
+
+    expect(listener["processEvent"]).toHaveBeenCalledTimes(2);
+    const store = (listener as any).cursorStore;
+    expect(store.save).toHaveBeenCalledTimes(2);
+    expect(store.save).toHaveBeenNthCalledWith(1, "100-1");
+    expect(store.save).toHaveBeenNthCalledWith(2, "101-1");
+    expect((listener as any).lastCursor).toBe("101-1");
+    expect((listener as any).isRunning).toBe(true);
+  });
+
+  it("does not process or persist anything when the fencing token was superseded before processing", async () => {
+    validateFencingToken.mockResolvedValue(false);
+
+    await (listener as any).fetchAndProcessEvents();
+
+    expect(listener["processEvent"]).not.toHaveBeenCalled();
+    expect((listener as any).cursorStore.save).not.toHaveBeenCalled();
+    expect((listener as any).lastCursor).toBeNull();
+    expect((listener as any).isRunning).toBe(false);
+    expect((listener as any).fencingToken).toBeNull();
+  });
+
+  it("does not advance the cursor when leadership is lost while an event is being processed", async () => {
+    // First check (before processing) passes; the post-processing check fails.
+    validateFencingToken.mockResolvedValueOnce(true).mockResolvedValueOnce(false);
+
+    await (listener as any).fetchAndProcessEvents();
+
+    expect(listener["processEvent"]).toHaveBeenCalledTimes(1);
+    expect((listener as any).cursorStore.save).not.toHaveBeenCalled();
+    expect((listener as any).lastCursor).toBeNull();
+    expect((listener as any).isRunning).toBe(false);
+    expect((listener as any).fencingToken).toBeNull();
+  });
+
+  it("refuses to run when no fencing token was ever granted", async () => {
+    (listener as any).fencingToken = null;
+
+    await (listener as any).fetchAndProcessEvents();
+
+    expect(validateFencingToken).not.toHaveBeenCalled();
+    expect(listener["processEvent"]).not.toHaveBeenCalled();
+    expect((listener as any).cursorStore.save).not.toHaveBeenCalled();
+  });
+});
+
 describe("StellarEventListener leader start-up ordering (concurrent leadership callbacks)", () => {
   let listener: StellarEventListener;
 

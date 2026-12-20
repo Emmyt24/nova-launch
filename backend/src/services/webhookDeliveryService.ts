@@ -484,6 +484,10 @@ export class WebhookDeliveryService {
 
           const response = await axios.post(subscription.url, requestBody, {
             timeout: TIMEOUT_MS,
+            // Never follow redirects: a redirect target would bypass the
+            // destination check applied to the subscription URL. A 3xx
+            // response is treated as a failed attempt (non-2xx).
+            maxRedirects: 0,
             headers: {
               ...customHeaders,
               ...contentHeaders,
@@ -638,6 +642,8 @@ export class WebhookDeliveryService {
     try {
       const response = await axios.post(subscription.url, testPayload, {
         timeout: TIMEOUT_MS,
+        // Same redirect policy as deliverWebhook: redirect targets are never contacted.
+        maxRedirects: 0,
         headers: {
           ...stripPipelineOwnedHeaders(resolveCustomHeaders(subscription.customHeaders)),
           "Content-Type": "application/json",

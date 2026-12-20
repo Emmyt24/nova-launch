@@ -179,7 +179,7 @@ from `backend/src/config/envSchema.ts`, and CI fails when this file is out of da
 
 | Variable | Required | Default | Example | Description |
 |---|---|---|---|---|
-| `WEBHOOK_TIMEOUT_MS` | No | 5000 | `5000` | Per-attempt HTTP timeout for webhook delivery. |
+| `WEBHOOK_TIMEOUT_MS` | No | 5000 | `5000` | Hard per-attempt deadline for webhook delivery. The in-flight request is cancelled when it expires, and the attempt counts as a retryable timeout. |
 | `WEBHOOK_MAX_RETRIES` | No | 3 | `3` | Delivery attempts before a webhook is dead-lettered. |
 | `WEBHOOK_RETRY_DELAY_MS` | No | 1000 | `1000` | Base delay of the delivery backoff (doubles each attempt). |
 | `WEBHOOK_WORKER_CONCURRENCY` | No | 10 | `10` | Concurrent deliveries in the webhook worker pool (integer ≥ 1). |

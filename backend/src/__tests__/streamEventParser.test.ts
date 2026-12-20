@@ -102,7 +102,8 @@ describe('StreamEventParser — malformed-payload guard', () => {
   // Build a minimal mock for Prisma that records calls but never actually writes.
   const upsertMock = vi.fn().mockResolvedValue({});
   const updateMock = vi.fn().mockResolvedValue({});
-  const withdrawalUpsertMock = vi.fn(async (_args: any) => ({}));
+  const findUniqueMock = vi.fn().mockResolvedValue(null);
+  const withdrawalUpsertMock = vi.fn(async () => ({}));
 
   const mockPrisma = {
     streamWithdrawal: {
@@ -112,6 +113,7 @@ describe('StreamEventParser — malformed-payload guard', () => {
       findUnique: vi.fn().mockResolvedValue(null),
       upsert: upsertMock,
       update: updateMock,
+      findUnique: findUniqueMock,
     },
     $transaction: vi.fn(async (cb: (tx: unknown) => unknown) => cb(mockPrisma)),
   } as unknown as PrismaClient;
@@ -121,7 +123,59 @@ describe('StreamEventParser — malformed-payload guard', () => {
   beforeEach(() => {
     upsertMock.mockClear();
     updateMock.mockClear();
+    findUniqueMock.mockReset();
+    findUniqueMock.mockResolvedValue(null);
     withdrawalUpsertMock.mockClear();
+  });
+
+  describe('repeated cancellation events', () => {
+    const firstAt = new Date('2026-03-01T00:00:00Z');
+    const laterAt = new Date('2026-03-02T00:00:00Z');
+    const cancelEvent = (txHash: string, timestamp: Date) => ({
+      type: 'cancelled' as const,
+      streamId: 304,
+      creator: 'GCREATOR_REPEAT',
+      refundAmount: '1000',
+      txHash,
+      timestamp,
+    });
+
+    it('records the refund and sets cancelledAt on the first cancellation', async () => {
+      await parser.parseCancelledEvent(cancelEvent('0xfirst', firstAt));
+
+      expect(updateMock).toHaveBeenCalledOnce();
+      expect(updateMock.mock.calls[0][0].data.status).toBe(StreamStatus.CANCELLED);
+      expect(withdrawalUpsertMock).toHaveBeenCalledOnce();
+    });
+
+    it('does not overwrite cancelledAt or record a second refund on a later cancellation', async () => {
+      findUniqueMock.mockResolvedValueOnce({ status: StreamStatus.CANCELLED, cancelledAt: firstAt });
+
+      await parser.parseCancelledEvent(cancelEvent('0xsecond', laterAt));
+
+      expect(updateMock).not.toHaveBeenCalled();
+      expect(withdrawalUpsertMock).not.toHaveBeenCalled();
+    });
+
+    it('keeps the earliest cancelledAt when an earlier cancellation arrives after a later one', async () => {
+      findUniqueMock.mockResolvedValueOnce({ status: StreamStatus.CANCELLED, cancelledAt: laterAt });
+
+      await parser.parseCancelledEvent(cancelEvent('0xearlier', firstAt));
+
+      expect(updateMock).toHaveBeenCalledOnce();
+      expect(updateMock.mock.calls[0][0].data).toEqual({ cancelledAt: firstAt });
+      expect(withdrawalUpsertMock).not.toHaveBeenCalled();
+    });
+
+    it('propagates database failures from the lookup instead of swallowing them', async () => {
+      findUniqueMock.mockRejectedValueOnce(new Error('db unavailable'));
+
+      await expect(parser.parseCancelledEvent(cancelEvent('0xerr', firstAt))).rejects.toThrow(
+        'db unavailable'
+      );
+      expect(updateMock).not.toHaveBeenCalled();
+      expect(withdrawalUpsertMock).not.toHaveBeenCalled();
+    });
   });
 
   // ---------------------------------------------------------------------------
@@ -149,7 +203,7 @@ describe('StreamEventParser — malformed-payload guard', () => {
         txHash: '0xabc',
         timestamp: new Date(),
       },
-      expectRejection: false, // parseEvent has no default branch → silently no-ops
+      expectRejection: true, // parseEvent reports unknown types instead of no-op'ing
     },
     {
       label: 'created event with null streamId',
@@ -298,6 +352,26 @@ describe('StreamEventParser — malformed-payload guard', () => {
       expectRejection: true,
     },
   ];
+
+  it('reports unknown event types with an error and performs no writes', async () => {
+    upsertMock.mockClear();
+    updateMock.mockClear();
+    withdrawalUpsertMock.mockClear();
+
+    const unknown = {
+      type: 'stream_mystery',
+      streamId: 300,
+      txHash: '0xmystery',
+      timestamp: new Date(),
+    } as any;
+
+    await expect(parser.parseEvent(unknown)).rejects.toThrow(
+      'Unknown stream event type: stream_mystery'
+    );
+    expect(upsertMock).not.toHaveBeenCalled();
+    expect(updateMock).not.toHaveBeenCalled();
+    expect(withdrawalUpsertMock).not.toHaveBeenCalled();
+  });
 
   for (const fixture of malformedFixtures) {
     if (fixture.expectRejection) {
@@ -1084,6 +1158,115 @@ describe('StreamEventParser', () => {
       const stream = await prisma.stream.findUnique({ where: { streamId: 503 } });
       expect(stream).toBeNull();
     });
+  });
+});
+
+describe('StreamEventParser — deterministic ordering for identical timestamps', () => {
+  const sameTime = new Date('2026-04-01T12:00:00Z');
+  const earlier = new Date('2026-04-01T11:00:00Z');
+
+  // Pure ordering tests: parseEvent is replaced with a recorder, so no DB is touched.
+  function makeParser() {
+    const parser = new StreamEventParser({} as PrismaClient);
+    const replayed: string[] = [];
+    vi.spyOn(parser, 'parseEvent').mockImplementation(async (event) => {
+      replayed.push(`${event.type}:${event.streamId}:${event.txHash}`);
+    });
+    return { parser, replayed };
+  }
+
+  const eventA = {
+    type: 'claimed' as const,
+    streamId: 7,
+    recipient: 'GRECIPIENT',
+    amount: '10',
+    txHash: '0xaaa',
+    timestamp: sameTime,
+  };
+  const eventB = {
+    type: 'cancelled' as const,
+    streamId: 7,
+    creator: 'GCREATOR',
+    refundAmount: '0',
+    txHash: '0xbbb',
+    timestamp: sameTime,
+  };
+  const eventC = {
+    type: 'metadata_updated' as const,
+    streamId: 7,
+    updater: 'GCREATOR',
+    hasMetadata: true,
+    metadata: 'ipfs://c',
+    txHash: '0xccc',
+    timestamp: sameTime,
+  };
+
+  it('produces the same replay order regardless of input permutation', async () => {
+    const expected = ['claimed:7:0xaaa', 'cancelled:7:0xbbb', 'metadata_updated:7:0xccc'];
+    const permutations = [
+      [eventA, eventB, eventC],
+      [eventC, eventB, eventA],
+      [eventB, eventA, eventC],
+      [eventC, eventA, eventB],
+    ];
+
+    for (const input of permutations) {
+      const { parser, replayed } = makeParser();
+      await parser.processEventsInChronologicalOrder(input);
+      expect(replayed).toEqual(expected);
+    }
+  });
+
+  it('still orders by timestamp before applying the tie-breaker', async () => {
+    const early = { ...eventC, timestamp: earlier, txHash: '0xzzz' };
+    const { parser, replayed } = makeParser();
+
+    await parser.processEventsInChronologicalOrder([eventA, early]);
+
+    expect(replayed).toEqual(['metadata_updated:7:0xzzz', 'claimed:7:0xaaa']);
+  });
+
+  it('breaks ties on event type and streamId when txHash matches', async () => {
+    const sameHashClaim = { ...eventA, txHash: '0xsame', streamId: 9 };
+    const sameHashCancel = { ...eventB, txHash: '0xsame', streamId: 3 };
+    const sameHashCancelHigh = { ...eventB, txHash: '0xsame', streamId: 8 };
+
+    const first = makeParser();
+    await first.parser.processEventsInChronologicalOrder([sameHashClaim, sameHashCancelHigh, sameHashCancel]);
+    const second = makeParser();
+    await second.parser.processEventsInChronologicalOrder([sameHashCancel, sameHashClaim, sameHashCancelHigh]);
+
+    expect(first.replayed).toEqual(second.replayed);
+    expect(first.replayed).toEqual([
+      'cancelled:3:0xsame',
+      'cancelled:8:0xsame',
+      'claimed:9:0xsame',
+    ]);
+  });
+
+  it('does not mutate the caller-supplied array', async () => {
+    const input = [eventC, eventB, eventA];
+    const { parser } = makeParser();
+
+    await parser.processEventsInChronologicalOrder(input);
+
+    expect(input).toEqual([eventC, eventB, eventA]);
+  });
+
+  it('propagates a replay failure instead of silently skipping later events', async () => {
+    const parser = new StreamEventParser({} as PrismaClient);
+    const replayed: string[] = [];
+    vi.spyOn(parser, 'parseEvent').mockImplementation(async (event) => {
+      if (event.txHash === '0xbbb') {
+        throw new Error('db unavailable');
+      }
+      replayed.push(event.txHash);
+    });
+
+    await expect(parser.processEventsInChronologicalOrder([eventC, eventB, eventA])).rejects.toThrow(
+      'db unavailable'
+    );
+    expect(replayed).toEqual(['0xaaa']);
   });
 });
 

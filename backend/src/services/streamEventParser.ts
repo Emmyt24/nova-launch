@@ -35,6 +35,32 @@ import { StreamCreatedEvent, StreamClaimedEvent, StreamCancelledEvent, StreamMet
  * `CLAIMED` is not terminal because partial claims are valid.
  */
 
+type ReplayableStreamEvent =
+  | StreamCreatedEvent
+  | StreamClaimedEvent
+  | StreamCancelledEvent
+  | StreamMetadataUpdatedEvent;
+
+function compareStrings(a: string, b: string): number {
+  // Code-unit comparison (not localeCompare) so the order is locale-independent.
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
+/**
+ * Total order for replaying events: timestamp first, then txHash, event type
+ * and streamId as tie-breakers. Two events are only considered equal when all
+ * four fields match, so the resulting order never depends on input order.
+ */
+function compareStreamEventsForReplay(a: ReplayableStreamEvent, b: ReplayableStreamEvent): number {
+  const byTime = a.timestamp.getTime() - b.timestamp.getTime();
+  if (byTime !== 0) return byTime;
+  const byHash = compareStrings(a.txHash, b.txHash);
+  if (byHash !== 0) return byHash;
+  const byType = compareStrings(a.type, b.type);
+  if (byType !== 0) return byType;
+  return a.streamId - b.streamId;
+}
+
 /**
  * Convert an on-chain amount into a BigInt, rejecting anything that is not an
  * unsigned decimal integer string. Throws before any database write so that a
@@ -139,22 +165,38 @@ export class StreamEventParser {
     });
   }
 
+  /**
+   * Project a cancellation. Repeated cancellations (replays or duplicate
+   * deliveries) are idempotent: the stream stays CANCELLED, `cancelledAt`
+   * holds the earliest observed cancellation timestamp, and the refund is
+   * recorded only once (by the first cancellation).
+   */
   async parseCancelledEvent(event: StreamCancelledEvent): Promise<void> {
     const amount = parseStreamAmount(event.refundAmount, 'refundAmount');
     // Status update and refund record commit in one transaction (see parseClaimedEvent).
     await this.prisma.$transaction(async (tx) => {
-      // CANCELLED is terminal: a stale or repeated cancel must keep the original
-      // terminal timestamp rather than overwriting it.
-      const isTerminal = (await this.findStreamStatus(tx, event.streamId)) === StreamStatus.CANCELLED;
-      if (!isTerminal) {
-        await tx.stream.update({
-          where: { streamId: event.streamId },
-          data: {
-            status: StreamStatus.CANCELLED,
-            cancelledAt: event.timestamp,
-          },
-        });
+      const existing = await tx.stream.findUnique({
+        where: { streamId: event.streamId },
+        select: { status: true, cancelledAt: true },
+      });
+
+      if (existing?.status === StreamStatus.CANCELLED) {
+        if (!existing.cancelledAt || event.timestamp < existing.cancelledAt) {
+          await tx.stream.update({
+            where: { streamId: event.streamId },
+            data: { cancelledAt: event.timestamp },
+          });
+        }
+        return;
       }
+
+      await tx.stream.update({
+        where: { streamId: event.streamId },
+        data: {
+          status: StreamStatus.CANCELLED,
+          cancelledAt: event.timestamp,
+        },
+      });
       // The cancelling party (creator) receives the refund of the remaining balance.
       await this.recordWithdrawal(tx, {
         streamId: event.streamId,
@@ -239,11 +281,22 @@ export class StreamEventParser {
       case 'metadata_updated':
         await this.parseMetadataUpdatedEvent(event);
         break;
+      default: {
+        // Fail loudly rather than dropping the event: an unrecognized type
+        // means the projection would silently diverge from the chain. Only the
+        // type label is reported, never the payload.
+        const unknownType = (event as { type?: unknown } | null)?.type;
+        throw new Error(`Unknown stream event type: ${String(unknownType)}`);
+      }
     }
   }
 
   /**
    * Process events in timestamp order for chronological correctness.
+   *
+   * Events sharing an identical timestamp are ordered by a deterministic
+   * tie-breaker (txHash, then event type, then streamId), so the projection
+   * does not depend on the order in which the caller supplied them.
    *
    * Throws a `RangeError` without persisting anything when the batch holds more
    * than `MAX_CHRONOLOGICAL_BATCH_SIZE` events. Callers should split larger
@@ -260,9 +313,7 @@ export class StreamEventParser {
       );
     }
 
-    const sorted = [...events].sort(
-      (a, b) => a.timestamp.getTime() - b.timestamp.getTime()
-    );
+    const sorted = [...events].sort(compareStreamEventsForReplay);
 
     // Reconcile lifecycle events that precede their stream's creation within
     // this batch (e.g. a `claimed` or `cancelled` timestamped before `created`).

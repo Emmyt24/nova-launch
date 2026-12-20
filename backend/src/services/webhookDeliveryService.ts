@@ -1,4 +1,4 @@
-import axios, { AxiosError } from "axios";
+import axios, { AxiosError, AxiosRequestConfig, AxiosResponse } from "axios";
 import { gzip } from "zlib";
 import { promisify } from "util";
 import Redis from "ioredis";
@@ -66,6 +66,40 @@ function envInt(name: string, defaultValue: number): number {
 const TIMEOUT_MS = envInt("WEBHOOK_TIMEOUT_MS", 5000);
 const MAX_RETRIES = envInt("WEBHOOK_MAX_RETRIES", 3);
 const RETRY_DELAY_MS = envInt("WEBHOOK_RETRY_DELAY_MS", 1000);
+
+/**
+ * POST a webhook with a hard deadline of TIMEOUT_MS.
+ *
+ * axios's `timeout` only bounds socket inactivity in Node, so an endpoint that
+ * trickles bytes can keep a delivery open well past the configured timeout.
+ * The AbortController cancels the in-flight request when the deadline expires.
+ * The resulting error keeps axios's timeout wording so logs and dead-letter
+ * records are unchanged.
+ */
+async function postWithDeadline(
+  url: string,
+  body: string | Buffer,
+  config: AxiosRequestConfig
+): Promise<AxiosResponse> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), TIMEOUT_MS);
+  try {
+    return await axios.post(url, body, {
+      ...config,
+      timeout: TIMEOUT_MS,
+      signal: controller.signal,
+    });
+  } catch (error) {
+    if (controller.signal.aborted) {
+      throw Object.assign(new Error(`timeout of ${TIMEOUT_MS}ms exceeded`), {
+        code: "ECONNABORTED",
+      });
+    }
+    throw error;
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
 // Bounded concurrency for the delivery worker pool. Workers fan out up to
 // this many deliveries at once; everything beyond that waits in the pool's
@@ -482,7 +516,7 @@ export class WebhookDeliveryService {
             ? { "Content-Type": "application/json", "Content-Encoding": "gzip" }
             : { "Content-Type": "application/json" };
 
-          const response = await axios.post(subscription.url, requestBody, {
+          const response = await postWithDeadline(subscription.url, requestBody, {
             timeout: TIMEOUT_MS,
             // Never follow redirects: a redirect target would bypass the
             // destination check applied to the subscription URL. A 3xx
@@ -640,7 +674,7 @@ export class WebhookDeliveryService {
     );
 
     try {
-      const response = await axios.post(subscription.url, testPayload, {
+      const response = await postWithDeadline(subscription.url, JSON.stringify(testPayload), {
         timeout: TIMEOUT_MS,
         // Same redirect policy as deliverWebhook: redirect targets are never contacted.
         maxRedirects: 0,

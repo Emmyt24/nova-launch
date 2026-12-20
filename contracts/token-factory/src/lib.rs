@@ -134,6 +134,10 @@ mod snapshot;
 mod snapshot_counter_test;
 #[cfg(test)]
 mod burn_schedule_counter_test;
+mod streaming;
+mod stream_types;
+#[cfg(test)]
+mod stream_batch_benchmarks;
 
 #[cfg(test)]
 // mod buyback_integration_test;
@@ -4192,6 +4196,25 @@ impl TokenFactory {
         storage::get_stream(&env, stream_id).ok_or(Error::StreamNotFound)
     }
 
+    /// Get the registered-token balance for an account.
+    pub fn get_account_token_balance(
+        env: Env,
+        account: Address,
+        token_index: u32,
+    ) -> i128 {
+        streaming::get_account_token_balance(&env, &account, token_index)
+    }
+
+    /// Get an account's remaining stream value for a token, bounded at 100 records.
+    pub fn get_account_stream_balance(
+        env: Env,
+        account: Address,
+        token_index: u32,
+        limit: u32,
+    ) -> Result<i128, Error> {
+        streaming::get_account_stream_balance(&env, &account, token_index, limit)
+    }
+
     /// List streams created by `owner`, keyset-paginated by `(created_ledger, stream_id)`.
     ///
     /// Pass `cursor.stream_id == u64::MAX` to request the first page — a
@@ -4816,6 +4839,15 @@ impl TokenFactory {
         support: types::VoteChoice,
     ) -> Result<(), Error> {
         timelock::vote_proposal(&env, &voter, proposal_id, support)
+    }
+
+    /// Read-only query for whether an existing governance vote may be changed.
+    pub fn can_change_governance_vote(
+        env: Env,
+        voter: Address,
+        proposal_id: u64,
+    ) -> bool {
+        streaming::can_change_governance_vote(&env, proposal_id, &voter)
     }
 
     pub fn finalize_proposal(env: Env, proposal_id: u64) -> Result<(), Error> {

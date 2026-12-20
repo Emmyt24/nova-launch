@@ -1,0 +1,21 @@
+{
+  "name": "TokenFactory",
+  "version": "1",
+  "methods": [
+    {
+      "name": "get_account_token_balance",
+      "params": ["Env", "Address", "u32"],
+      "return": "i128"
+    },
+    {
+      "name": "get_account_stream_balance",
+      "params": ["Env", "Address", "u32", "u32"],
+      "return": "Result<i128, Error>"
+    },
+    {
+      "name": "can_change_governance_vote",
+      "params": ["Env", "Address", "u64"],
+      "return": "bool"
+    }
+  ]
+}

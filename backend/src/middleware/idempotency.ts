@@ -1,6 +1,7 @@
+import { createHash } from "crypto";
 import { Request, Response, NextFunction } from "express";
 import type Redis from "ioredis";
-import { BadRequestError } from "../lib/errors";
+import { BadRequestError, ConflictError } from "../lib/errors";
 
 /**
  * General API-request idempotency keyed by a caller-provided `Idempotency-Key` header.
@@ -20,6 +21,28 @@ interface StoredResult {
   statusCode: number;
   body: unknown;
   createdAt: number;
+  /** Fingerprint of the request payload that produced this result (see `requestFingerprint`). */
+  fingerprint?: string;
+}
+
+/**
+ * Deterministic SHA-256 fingerprint of a JSON request body. Object keys are sorted so that
+ * semantically identical payloads match regardless of key order. Only the digest is stored.
+ */
+export function fingerprintJsonBody(body: unknown): string {
+  const canonical = (value: unknown): string => {
+    if (Array.isArray(value)) return `[${value.map(canonical).join(",")}]`;
+    if (value !== null && typeof value === "object") {
+      const record = value as Record<string, unknown>;
+      const entries = Object.keys(record)
+        .sort()
+        .filter((k) => record[k] !== undefined)
+        .map((k) => `${JSON.stringify(k)}:${canonical(record[k])}`);
+      return `{${entries.join(",")}}`;
+    }
+    return JSON.stringify(value) ?? "null";
+  };
+  return createHash("sha256").update(canonical(body), "utf8").digest("hex");
 }
 
 /**
@@ -27,7 +50,12 @@ interface StoredResult {
  */
 export interface IIdempotencyStore {
   get(key: string): StoredResult | undefined | Promise<StoredResult | undefined>;
-  complete(key: string, statusCode: number, body: unknown): void | Promise<void>;
+  complete(
+    key: string,
+    statusCode: number,
+    body: unknown,
+    fingerprint?: string,
+  ): void | Promise<void>;
   isInFlight(key: string): boolean | Promise<boolean>;
   markInFlight(key: string): boolean | Promise<boolean>;
   clearInFlight(key: string): void | Promise<void>;
@@ -61,8 +89,8 @@ export class IdempotencyStore implements IIdempotencyStore {
     this.complete(key, statusCode, body);
   }
 
-  complete(key: string, statusCode: number, body: unknown): void {
-    this.store.set(key, { statusCode, body, createdAt: Date.now() });
+  complete(key: string, statusCode: number, body: unknown, fingerprint?: string): void {
+    this.store.set(key, { statusCode, body, createdAt: Date.now(), fingerprint });
     this.inFlight.delete(key);
   }
 
@@ -126,8 +154,13 @@ export class RedisIdempotencyStore implements IIdempotencyStore {
     }
   }
 
-  async complete(key: string, statusCode: number, body: unknown): Promise<void> {
-    const value = JSON.stringify({ statusCode, body, createdAt: Date.now() });
+  async complete(
+    key: string,
+    statusCode: number,
+    body: unknown,
+    fingerprint?: string,
+  ): Promise<void> {
+    const value = JSON.stringify({ statusCode, body, createdAt: Date.now(), fingerprint });
     await this.redis.set(this.RESULT_PREFIX + key, value, "EX", this.ttlSeconds);
     await this.redis.del(this.IN_FLIGHT_PREFIX + key);
   }
@@ -192,14 +225,22 @@ setInterval(() => idempotencyStore.purgeExpired(), 60 * 60 * 1000).unref();
  *    `{ status: 'PROCESSING', requestId: '<key>' }` and `Idempotency-Status: processing`.
  *  - If the key is absent, the request is passed through unmodified.
  *  - Keys longer than MAX_KEY_LENGTH or containing non-printable characters are rejected 400.
+ *  - If `requestFingerprint` is configured and a COMPLETED result was stored for the key with a
+ *    different fingerprint, the request is rejected with 409 CONFLICT and nothing is replayed
+ *    or executed. Results stored without a fingerprint are replayed as before.
  *
  * @param store   IIdempotencyStore instance (defaults to the module-level singleton)
  * @param options.keyScope  Optional namespace for stored keys (e.g. the tenant), so two
  *                          callers reusing the same header value never share a result.
+ * @param options.requestFingerprint  Optional payload fingerprint (e.g. `fingerprintJsonBody`)
+ *                          used to reject a key reused with a different request payload.
  */
 export function createIdempotencyMiddleware(
   store: IIdempotencyStore = idempotencyStore,
-  options: { keyScope?: (req: Request) => string | undefined } = {},
+  options: {
+    keyScope?: (req: Request) => string | undefined;
+    requestFingerprint?: (req: Request) => string | undefined;
+  } = {},
 ) {
   return function idempotencyMiddleware(
     req: Request,
@@ -226,6 +267,7 @@ export function createIdempotencyMiddleware(
 
     const scope = options.keyScope?.(req);
     const storeKey = scope ? `${scope}:${key}` : key;
+    const fingerprint = options.requestFingerprint?.(req);
 
     // Async handler to support both sync and async stores
     const handle = async (): Promise<void> => {
@@ -233,6 +275,18 @@ export function createIdempotencyMiddleware(
       const stored = await store.get(storeKey);
       if (stored) {
         res.setHeader(IDEMPOTENCY_HEADER, key);
+        if (
+          stored.fingerprint !== undefined &&
+          fingerprint !== undefined &&
+          stored.fingerprint !== fingerprint
+        ) {
+          res.setHeader("Idempotency-Status", "mismatch");
+          const err = new ConflictError(
+            "Idempotency-Key was already used with a different request payload",
+          );
+          res.status(err.httpStatus).json(err.toHttpResponse());
+          return;
+        }
         res.setHeader("Idempotency-Status", "replayed");
         res.status(stored.statusCode).json(stored.body);
         return;
@@ -258,7 +312,7 @@ export function createIdempotencyMiddleware(
         settled = true;
         // Only cache successful (2xx) responses
         if (isSuccess()) {
-          void store.complete(storeKey, res.statusCode, body);
+          void store.complete(storeKey, res.statusCode, body, fingerprint);
         } else {
           void store.clearInFlight(storeKey);
         }
@@ -285,7 +339,7 @@ export function createIdempotencyMiddleware(
         if (settled) return;
         settled = true;
         if (res.writableFinished && isSuccess()) {
-          void store.complete(storeKey, res.statusCode, sentBody);
+          void store.complete(storeKey, res.statusCode, sentBody, fingerprint);
         } else {
           void store.clearInFlight(storeKey);
         }

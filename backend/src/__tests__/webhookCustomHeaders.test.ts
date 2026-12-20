@@ -261,6 +261,79 @@ describe("delivery with custom headers", () => {
     expect(headers["X-Webhook-Signature"]).not.toBe("forged");
     expect(headers["X-Webhook-Signature"]).toMatch(/^v1\./);
   });
+
+  it("never lets mixed-case custom headers override pipeline or signature headers", async () => {
+    const db = await import("../database/db");
+    vi.mocked(db.default.query).mockResolvedValue({ rows: [], rowCount: 1 } as any);
+    axiosPost.mockResolvedValue({ status: 200 });
+
+    const { WebhookDeliveryService, stripPipelineOwnedHeaders } = await import(
+      "../services/webhookDeliveryService"
+    );
+    const service = new WebhookDeliveryService({ acquire: vi.fn().mockResolvedValue(undefined) } as any);
+    vi.spyOn(service as any, "isWithinTenantRateLimit").mockResolvedValue(true);
+
+    // Rows that bypassed write-time validation, with casing variants.
+    const subscription: WebhookSubscription = {
+      id: SUB_ID,
+      url: "https://receiver.example.com/hook",
+      tokenAddress: null,
+      events: [WebhookEventType.TOKEN_CREATED],
+      secret: "secret",
+      active: true,
+      createdBy: OWNER,
+      createdAt: new Date(),
+      lastTriggered: null,
+      customHeaders: [
+        { name: "x-webhook-signature", value: "forged", sensitive: false },
+        { name: "X-WEBHOOK-EVENT", value: "forged", sensitive: false },
+        { name: "x-correlation-id", value: "forged", sensitive: false },
+        { name: "X-Request-Id", value: "forged", sensitive: false },
+        { name: "Content-Type", value: "text/plain", sensitive: false },
+        { name: "X-Tenant", value: "acme", sensitive: false },
+      ],
+    };
+
+    await service.deliverWebhook(
+      subscription,
+      WebhookEventType.TOKEN_CREATED,
+      {
+        tokenAddress: "GTOKEN",
+        creator: OWNER,
+        name: "Nova",
+        symbol: "NOVA",
+        decimals: 7,
+        initialSupply: "1",
+        transactionHash: "tx",
+        ledger: 1,
+      },
+      "cid",
+      "rid-real"
+    );
+
+    const headers = axiosPost.mock.calls[0][2].headers as Record<string, string>;
+    const ciKeys = (name: string) =>
+      Object.keys(headers).filter((k) => k.toLowerCase() === name);
+    expect(ciKeys("x-webhook-signature")).toEqual(["X-Webhook-Signature"]);
+    expect(headers["X-Webhook-Signature"]).toMatch(/^v1\./);
+    expect(headers["X-Webhook-Event"]).toBe(WebhookEventType.TOKEN_CREATED);
+    expect(headers["X-Correlation-Id"]).toBe("cid");
+    expect(headers["X-Request-Id"]).toBe("rid-real");
+    expect(headers["Content-Type"]).toBe("application/json");
+    expect(headers["X-Tenant"]).toBe("acme");
+  });
+
+  it("stripPipelineOwnedHeaders drops collisions case-insensitively and keeps the rest", () => {
+    expect(
+      stripPipelineOwnedHeaders({
+        "X-Webhook-Signature": "a",
+        "x-webhook-anything": "b",
+        "X-Request-Id": "c",
+        "content-encoding": "d",
+        "X-Tenant": "acme",
+      })
+    ).toEqual({ "X-Tenant": "acme" });
+  });
 });
 
 describe("PUT /api/webhooks/:id/headers", () => {

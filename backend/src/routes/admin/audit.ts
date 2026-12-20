@@ -1,10 +1,12 @@
 import { Router } from "express";
+import { createHash } from "crypto";
 import { z } from "zod";
 import { Database } from "../../config/database";
 import { authenticateAdmin, requireRole } from "../../middleware/auth";
 import { successResponse, errorResponse } from "../../utils/response";
 import { parseLimit, parseNonNegativeInt } from "../../utils/pagination";
 import { getCorrelationId, getRequestId } from "../../lib/async-context";
+import { previewAuditRetention } from "../../services/auditRetentionJob";
 
 const router = Router();
 
@@ -61,7 +63,11 @@ function auditSuccess<T>(data: T) {
 // Validation schema
 const auditFilterSchema = z.object({
   adminId: z.string().optional(),
+  // `actor` is an alias for `adminId`; `actionType` matches the action exactly
+  // (whereas `action` is a substring match).
+  actor: z.string().min(1).optional(),
   action: z.string().optional(),
+  actionType: z.string().min(1).optional(),
   resource: z.string().optional(),
   startDate: z.string().datetime().optional(),
   endDate: z.string().datetime().optional(),
@@ -73,7 +79,6 @@ const auditFilterSchema = z.object({
 // bounds on page size / date range.
 const auditQuerySchema = auditFilterSchema
   .extend({
-    actor: z.string().min(1).optional(),
     page: z.string().regex(/^[1-9]\d*$/).optional(),
     cursor: z
       .string()
@@ -106,6 +111,96 @@ const auditQuerySchema = auditFilterSchema
     { message: "startDate must be before endDate", path: ["startDate"] }
   );
 
+const REPLAY_ACTION_PREFIX = "EVENT_REPLAY";
+const MAX_REPLAY_ERROR_LENGTH = 200;
+
+function asRecord(value: unknown): Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : {};
+}
+
+const numberOrNull = (v: unknown) => (typeof v === "number" ? v : null);
+
+/**
+ * Summarise an event-replay audit entry (written by the event replay routes)
+ * so the outcome is visible without parsing before/after state. Returns null
+ * for every other action. Only counters and a truncated error message are
+ * surfaced; replay payloads are never copied.
+ */
+function replayOutcome(log: any) {
+  if (typeof log?.action !== "string" || !log.action.startsWith(REPLAY_ACTION_PREFIX)) {
+    return null;
+  }
+  const before = asRecord(log.beforeState);
+  const after = asRecord(log.afterState);
+  const status =
+    after.status === "completed" || after.status === "failed" ? after.status : "unknown";
+
+  return {
+    status,
+    dryRun: typeof before.dryRun === "boolean" ? before.dryRun : null,
+    startLedger: numberOrNull(before.startLedger),
+    endLedger: numberOrNull(before.endLedger),
+    eventsProcessed: numberOrNull(after.eventsProcessed),
+    eventsSkipped: numberOrNull(after.eventsSkipped),
+    errorCount: numberOrNull(after.errorCount),
+    finalCursor: typeof after.finalCursor === "string" ? after.finalCursor : null,
+    duration: numberOrNull(after.duration),
+    error:
+      typeof after.error === "string"
+        ? after.error.slice(0, MAX_REPLAY_ERROR_LENGTH)
+        : null,
+  };
+}
+
+function withReplayOutcome(log: any) {
+  const outcome = replayOutcome(log);
+  return outcome ? { ...log, replayOutcome: outcome } : log;
+}
+
+// Deterministic JSON: object keys are sorted so the digest does not depend on
+// property insertion order.
+const sortKeys = (_key: string, value: unknown) =>
+  value !== null && typeof value === "object" && !Array.isArray(value)
+    ? Object.fromEntries(
+        Object.keys(value as object)
+          .sort()
+          .map((k) => [k, (value as Record<string, unknown>)[k]])
+      )
+    : value;
+
+/**
+ * Integrity metadata for an export: SHA-256 over the canonical JSON of the
+ * exported `logs` array (sorted keys, ISO-8601 dates), so a consumer can
+ * recompute it from the received logs and detect truncation or tampering.
+ */
+function exportIntegrity(logs: Array<{ timestamp?: unknown }>) {
+  const times = logs
+    .map((l) => (l.timestamp != null ? new Date(l.timestamp as any).getTime() : NaN))
+    .filter((t) => !Number.isNaN(t));
+  return {
+    algorithm: "sha256",
+    canonicalization: "json-sorted-keys",
+    digest: createHash("sha256").update(JSON.stringify(logs, sortKeys)).digest("hex"),
+    recordCount: logs.length,
+    oldestTimestamp: times.length ? new Date(Math.min(...times)).toISOString() : null,
+    newestTimestamp: times.length ? new Date(Math.max(...times)).toISOString() : null,
+  };
+}
+
+const MAX_RETENTION_PREVIEW_DAYS = 3650;
+
+const retentionPreviewSchema = z
+  .object({ retentionDays: z.string().regex(/^[1-9]\d*$/).optional() })
+  .refine(
+    (q) => !q.retentionDays || Number(q.retentionDays) <= MAX_RETENTION_PREVIEW_DAYS,
+    {
+      message: `retentionDays must not exceed ${MAX_RETENTION_PREVIEW_DAYS}`,
+      path: ["retentionDays"],
+    }
+  );
+
 // GET /api/admin/audit - Query audit logs with filters (actor, action,
 // resource, date range) and database-side pagination. Admin role required.
 router.get("/", authenticateAdmin, requireAuditAccess, async (req, res) => {
@@ -130,6 +225,7 @@ router.get("/", authenticateAdmin, requireAuditAccess, async (req, res) => {
     const { logs: fetched, total } = await Database.queryAuditLogs({
       adminId: filters.actor ?? filters.adminId,
       action: filters.action,
+      actionType: filters.actionType,
       resource: filters.resource,
       startDate: filters.startDate ? new Date(filters.startDate) : undefined,
       endDate: filters.endDate ? new Date(filters.endDate) : undefined,
@@ -144,7 +240,7 @@ router.get("/", authenticateAdmin, requireAuditAccess, async (req, res) => {
       const logs = fetched.slice(0, limit);
       return res.json(
         auditSuccess({
-          logs,
+          logs: logs.map(withReplayOutcome),
           pagination: {
             total,
             limit,
@@ -160,7 +256,7 @@ router.get("/", authenticateAdmin, requireAuditAccess, async (req, res) => {
       hasMore && fetched.length > 0 ? encodeAuditCursor(fetched[fetched.length - 1]) : null;
     res.json(
       auditSuccess({
-        logs: fetched,
+        logs: fetched.map(withReplayOutcome),
         pagination: {
           total,
           limit,
@@ -193,34 +289,49 @@ router.get("/", authenticateAdmin, requireAuditAccess, async (req, res) => {
   }
 });
 
-// GET /api/admin/audit/export - Export audit logs
+// GET /api/admin/audit/export - Read-only export of audit logs with integrity
+// metadata (record count, time span and a SHA-256 digest of the exported logs).
 router.get("/export", authenticateAdmin, requireAuditAccess, async (req, res) => {
   try {
     const filters = auditFilterSchema.parse(req.query);
 
     const auditFilters: any = {};
-    if (filters.adminId) auditFilters.adminId = filters.adminId;
+    const exportActor = filters.actor ?? filters.adminId;
+    if (exportActor) auditFilters.adminId = exportActor;
     if (filters.action) auditFilters.action = filters.action;
+    if (filters.actionType) auditFilters.actionType = filters.actionType;
     if (filters.resource) auditFilters.resource = filters.resource;
     if (filters.startDate) auditFilters.startDate = new Date(filters.startDate);
     if (filters.endDate) auditFilters.endDate = new Date(filters.endDate);
 
     const logs = await Database.getAuditLogs(auditFilters);
 
+    const integrity = exportIntegrity(logs);
     const exportData = {
       logs,
       exportedAt: new Date(),
       exportedBy: req.admin?.id,
       filters: auditFilters,
+      integrity,
     };
 
     res.setHeader("Content-Type", "application/json");
+    res.setHeader("X-Audit-Export-Digest", `sha256=${integrity.digest}`);
     res.setHeader(
       "Content-Disposition",
       `attachment; filename="audit_logs_${Date.now()}.json"`
     );
     res.json(auditSuccess(exportData));
   } catch (error) {
+    if (error instanceof z.ZodError) {
+      return res.status(400).json(
+        errorResponse({
+          code: "VALIDATION_ERROR",
+          message: "Invalid filters",
+          details: error.issues,
+        })
+      );
+    }
     console.error("Error exporting audit logs:", error);
     res.status(500).json(
       errorResponse({
@@ -230,5 +341,40 @@ router.get("/export", authenticateAdmin, requireAuditAccess, async (req, res) =>
     );
   }
 });
+
+// GET /api/admin/audit/retention-preview - Dry run of the audit retention job:
+// reports what would be archived and purged for `retentionDays` (defaults to
+// the job's configured window) without archiving, purging or checkpointing.
+router.get(
+  "/retention-preview",
+  authenticateAdmin,
+  requireAuditAccess,
+  async (req, res) => {
+    try {
+      const { retentionDays } = retentionPreviewSchema.parse(req.query);
+      const preview = await previewAuditRetention(
+        retentionDays ? Number(retentionDays) : undefined
+      );
+      res.json(successResponse(preview));
+    } catch (error) {
+      if (error instanceof z.ZodError) {
+        return res.status(400).json(
+          errorResponse({
+            code: "VALIDATION_ERROR",
+            message: "Invalid retention preview parameters",
+            details: error.issues,
+          })
+        );
+      }
+      console.error("Error previewing audit retention:", error);
+      res.status(500).json(
+        errorResponse({
+          code: "INTERNAL_SERVER_ERROR",
+          message: "Failed to preview audit retention",
+        })
+      );
+    }
+  }
+);
 
 export default router;

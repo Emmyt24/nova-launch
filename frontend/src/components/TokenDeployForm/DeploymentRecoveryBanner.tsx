@@ -103,16 +103,23 @@ export function DeploymentRecoveryBanner({ onResume, onDiscard }: DeploymentReco
 
   // On mount, check for stale checkpoint and try to load current confirmation step
   useEffect(() => {
+    let cancelled = false;
     const staleCheckpoint = DeploymentRecoveryStorage.getStaleCheckpoint();
     setCheckpoint(staleCheckpoint);
 
     if (staleCheckpoint?.transactionHash) {
       getConfirmationStep(staleCheckpoint.transactionHash, staleCheckpoint.network)
-        .then(setConfirmationInfo)
+        .then((info) => {
+          if (!cancelled) setConfirmationInfo(info);
+        })
         .catch(() => {
           // Non-fatal: confirmation step info is best-effort
         });
     }
+
+    return () => {
+      cancelled = true;
+    };
   }, []);
 
   if (!checkpoint) {
@@ -122,6 +129,7 @@ export function DeploymentRecoveryBanner({ onResume, onDiscard }: DeploymentReco
   const handleResume = async () => {
     if (!checkpoint.transactionHash) {
       // IPFS uploaded but contract not yet submitted — resume the form
+      setCheckpoint(null);
       onResume(checkpoint);
       return;
     }
@@ -134,6 +142,8 @@ export function DeploymentRecoveryBanner({ onResume, onDiscard }: DeploymentReco
 
       if (status.status === 'CONFIRMED') {
         DeploymentRecoveryStorage.clearCheckpoint();
+        setStatusLoading(false);
+        setCheckpoint(null);
         onResume(checkpoint);
         return;
       }
@@ -148,6 +158,8 @@ export function DeploymentRecoveryBanner({ onResume, onDiscard }: DeploymentReco
       }
 
       // PENDING - still waiting; resume and let monitor continue polling
+      setStatusLoading(false);
+      setCheckpoint(null);
       onResume(checkpoint);
     } catch (error) {
       setStatusError(`Failed to check deployment status: ${getErrorMessage(error)}`);
@@ -157,6 +169,7 @@ export function DeploymentRecoveryBanner({ onResume, onDiscard }: DeploymentReco
 
   const handleDiscard = () => {
     DeploymentRecoveryStorage.clearCheckpoint();
+    setCheckpoint(null);
     onDiscard();
   };
 

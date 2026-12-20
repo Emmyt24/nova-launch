@@ -97,6 +97,44 @@ describe("webhookPayloadLimit", () => {
     expect(truncated.droppedFields).toEqual(expect.arrayContaining(["f0", "f49", "updatedBy"]));
   });
 
+  it("reports withinLimit=false when even the minimal form exceeds the limit", () => {
+    const data = { ...baseData, metadataUri: "x".repeat(5000) };
+    const result = applyPayloadSizeLimit(WebhookEventType.TOKEN_METADATA_UPDATED, data, {
+      maxBytes: 100,
+    });
+
+    expect(result.truncated).toBe(true);
+    expect(result.withinLimit).toBe(false);
+    expect(result.finalSizeBytes).toBeGreaterThan(result.maxSizeBytes);
+  });
+
+  it("reports withinLimit=true for unchanged and successfully truncated payloads", () => {
+    const unchanged = applyPayloadSizeLimit(WebhookEventType.TOKEN_METADATA_UPDATED, baseData, {
+      maxBytes: 10_000,
+    });
+    const truncated = applyPayloadSizeLimit(
+      WebhookEventType.TOKEN_METADATA_UPDATED,
+      { ...baseData, metadataUri: "x".repeat(5000) },
+      { maxBytes: 1000 }
+    );
+    expect(unchanged.withinLimit).toBe(true);
+    expect(truncated.withinLimit).toBe(true);
+  });
+
+  it("measures retained strings by encoded bytes, not UTF-16 length", () => {
+    // 200 chars but 400 UTF-8 bytes: over the 256-byte retention threshold.
+    const data = { ...baseData, metadataUri: "é".repeat(200) };
+    const result = applyPayloadSizeLimit(WebhookEventType.TOKEN_METADATA_UPDATED, data, {
+      maxBytes: 500,
+    });
+    const truncated = result.data as TruncatedEventData;
+
+    expect(result.truncated).toBe(true);
+    expect(truncated.metadataUri).toBeUndefined();
+    expect(truncated.droppedFields).toEqual(["metadataUri"]);
+    expect(result.withinLimit).toBe(true);
+  });
+
   it("links to the full data when a URL template is configured", () => {
     const data = { ...baseData, metadataUri: "x".repeat(5000) };
     const result = applyPayloadSizeLimit(WebhookEventType.TOKEN_METADATA_UPDATED, data, {
@@ -185,6 +223,34 @@ describe("WebhookDeliveryService payload truncation", () => {
       maxSizeBytes: 1000,
       droppedFields: ["metadataUri"],
     });
+    warn.mockRestore();
+  });
+
+  it("refuses to deliver a payload that still exceeds the limit after truncation", async () => {
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    process.env.WEBHOOK_MAX_PAYLOAD_BYTES = "100";
+    const service = await newService();
+
+    const result = await service.deliverWebhook(
+      subscription,
+      WebhookEventType.TOKEN_METADATA_UPDATED,
+      { ...baseData, metadataUri: "x".repeat(5000) },
+      "cid-3"
+    );
+
+    expect(result).toEqual({
+      success: false,
+      statusCode: null,
+      attempts: 0,
+      error: "Payload exceeds size limit",
+    });
+    expect(axiosPost).not.toHaveBeenCalled();
+    expect(createPayload).not.toHaveBeenCalled();
+    const logged = error.mock.calls.map((c) => String(c[0])).join("\n");
+    expect(logged).toContain("webhook.payload_too_large");
+    expect(logged).not.toContain("x".repeat(100));
+    error.mockRestore();
     warn.mockRestore();
   });
 

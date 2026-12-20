@@ -171,8 +171,9 @@ describe("batchDeployTokens — orphaned on-chain deployments", () => {
     // All should be failed because DB transaction failed
     expect(result.succeeded).toHaveLength(0);
     expect(result.failed).toHaveLength(2);
-    expect(result.failed[0].error).toBe("Database connection lost");
-    expect(result.failed[1].error).toBe("Database connection lost");
+    expect(result.failed[0].error).toContain("Database connection lost");
+    expect(result.failed[1].error).toContain("Database connection lost");
+    expect(result.failed[0].error).toContain("on-chain transactions were not reverted");
   });
 
   it("distinguishes between early failures and skipped items", async () => {

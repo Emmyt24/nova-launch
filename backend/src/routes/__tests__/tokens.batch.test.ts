@@ -134,6 +134,24 @@ describe("POST /api/tokens/batch", () => {
     expect(batchDeployTokens).not.toHaveBeenCalled();
   });
 
+  it("normalizes a token symbol before passing a create request to deployment", async () => {
+    vi.mocked(batchDeployTokens).mockResolvedValue({
+      succeeded: [buildDeployedToken({ symbol: "NOVA" })],
+      failed: [],
+    } as BatchDeployResult);
+
+    const res = await withTenant(
+      request(app)
+        .post("/api/tokens/batch")
+        .send({ tokens: [buildInput({ symbol: "nova" })] })
+    );
+
+    expect(res.status).toBe(200);
+    expect(batchDeployTokens).toHaveBeenCalledWith([
+      expect.objectContaining({ symbol: "NOVA" }),
+    ]);
+  });
+
   // ── Validation: empty array ───────────────────────────────────────────────
 
   it("returns 400 when tokens array is empty", async () => {
@@ -336,6 +354,27 @@ describe("POST /api/tokens/batch", () => {
     expect(res.body.data.succeeded).toHaveLength(1);
     expect(res.body.data.failed).toHaveLength(1);
     expect(res.body.data.failed[0].input.symbol).toBe("TKB");
+  });
+
+  it("keeps each batch outcome associated with its requested token", async () => {
+    const inputs = [buildInput({ symbol: "FIRST" }), buildInput({ symbol: "SECOND" }), buildInput({ symbol: "THIRD" })];
+
+    vi.mocked(batchDeployTokens).mockResolvedValueOnce({
+      succeeded: [
+        buildDeployedToken({ id: "third-id", symbol: "THIRD" }),
+        buildDeployedToken({ id: "first-id", symbol: "FIRST" }),
+      ],
+      failed: [{ input: inputs[1], error: "Contract call failed" }],
+    } satisfies BatchDeployResult);
+
+    const res = await withTenant(
+      request(app).post("/api/tokens/batch").send({ tokens: inputs })
+    );
+
+    expect(res.status).toBe(207);
+    expect(res.body.data.succeeded.map((token: DeployedToken) => token.symbol)).toEqual(["THIRD", "FIRST"]);
+    expect(res.body.data.failed.map((failure: { input: TokenDeployInput }) => failure.input.symbol)).toEqual(["SECOND"]);
+    expect(res.body.data.succeeded.map((token: DeployedToken) => token.id)).toEqual(["third-id", "first-id"]);
   });
 
   it("passes inputs to batchDeployTokens exactly as validated", async () => {

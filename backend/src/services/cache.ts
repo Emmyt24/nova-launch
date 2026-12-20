@@ -341,9 +341,22 @@ export class CacheService<T> {
         // fetch take over this key.
         if (this.inFlight.get(key) === promise) this.inFlight.delete(key);
       }
+      }
+      return data;
     })();
 
+    // Register the shared fetch before anything can settle it, and clear the
+    // slot only once it has settled. A fetcher that throws synchronously
+    // settles the promise immediately; clearing from inside the async body
+    // would run before the slot was set and leave the rejected promise
+    // coalescing every later miss for this key.
     this.inFlight.set(key, promise);
+    const release = () => {
+      // Only clear our own slot; an invalidation may have let a newer
+      // fetch take over this key.
+      if (this.inFlight.get(key) === promise) this.inFlight.delete(key);
+    };
+    promise.then(release, release);
     return promise;
   }
 

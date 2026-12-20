@@ -19,8 +19,7 @@ import { StreamEventParser } from "./streamEventParser";
 import { parseVaultCreatedEvent, parseVaultClaimedEvent, parseVaultCancelledEvent, parseVaultMetadataUpdatedEvent } from "./vaultEventParser";
 import { decodeEvent, kindForTopic } from "./eventVersioning/decoderRegistry";
 import {
-  isRetryableError,
-  sleep
+  isRetryableError
 } from "../stellar-service-integration/rate-limiter";
 import { ListenerBackoffState, LISTENER_RECONNECT_CONFIG } from "./listenerBackoff";
 import { IntegrationMetrics } from "../lib/metrics";
@@ -119,7 +118,11 @@ export interface HorizonEventsResponse {
 }
 
 export interface HorizonTransport {
-  getEvents(url: string, params: HorizonEventsQueryParams): Promise<HorizonEventsResponse>;
+  /**
+   * `signal` is aborted when the listener is asked to shut down so an
+   * in-flight request is released instead of running to its timeout.
+   */
+  getEvents(url: string, params: HorizonEventsQueryParams, signal?: AbortSignal): Promise<HorizonEventsResponse>;
   /** Fetch the latest ledger sequence from Horizon. May return null on error. */
   getCurrentLedger?(url: string): Promise<number | null>;
 }
@@ -132,8 +135,8 @@ export interface HorizonTransport {
 const horizonClient = new OutboundHttpClient({ serviceName: "horizon" });
 
 export class DefaultHorizonTransport implements HorizonTransport {
-  async getEvents(url: string, params: HorizonEventsQueryParams): Promise<HorizonEventsResponse> {
-    return horizonClient.execute(() => axios.get<HorizonEventsResponse["data"]>(url, { params, timeout: 30000 }));
+  async getEvents(url: string, params: HorizonEventsQueryParams, signal?: AbortSignal): Promise<HorizonEventsResponse> {
+    return horizonClient.execute(() => axios.get<HorizonEventsResponse["data"]>(url, { params, timeout: 30000, signal }));
   }
 
   async getCurrentLedger(horizonUrl: string): Promise<number | null> {
@@ -226,6 +229,15 @@ export class StellarEventListener {
   private fencingToken: number | null = null;
   private lagTracker: ListenerLagTracker = listenerLagTracker;
   private lastHeadRefreshAt = 0;
+
+  /**
+   * Shutdown plumbing: `shutdownController` is aborted by `stop()` to release
+   * the in-flight Horizon request and any pending wait, and `pollLoop` lets
+   * `stop()` wait for the poll loop to actually exit before releasing the
+   * cursor and leadership.
+   */
+  private shutdownController: AbortController | null = null;
+  private pollLoop: Promise<void> | null = null;
 
   constructor(transport?: HorizonTransport) {
     this.prisma = new PrismaClient();
@@ -325,12 +337,19 @@ export class StellarEventListener {
       }
 
       this.isRunning = true;
+      this.shutdownController = new AbortController();
     } finally {
       this.leaderStartInFlight = false;
     }
 
-    // Start polling loop
-    this.pollEvents();
+    // Start polling loop. The promise is tracked so `stop()` can wait for it;
+    // a terminal failure is reported explicitly rather than left unhandled.
+    this.pollLoop = this.pollEvents().catch((error) => {
+      this.isRunning = false;
+      logger.error("Event polling loop terminated", {
+        error: error instanceof Error ? error.message : String(error),
+      });
+    });
   }
 
   /**
@@ -352,6 +371,16 @@ export class StellarEventListener {
   async stop(): Promise<void> {
     this.isRunning = false;
     this.electionStarted = false;
+
+    // Release the in-flight Horizon request and any pending poll/backoff wait,
+    // then wait for the loop to exit so nothing keeps using the cursor store
+    // or the network after shutdown.
+    this.shutdownController?.abort();
+    const pollLoop = this.pollLoop;
+    this.pollLoop = null;
+    if (pollLoop) await pollLoop;
+    this.shutdownController = null;
+
     // Persist the last processed cursor so a restart resumes exactly here.
     if (this.lastCursor) {
       try {
@@ -382,6 +411,12 @@ export class StellarEventListener {
         backoff.recordSuccess();
         await this.delay(POLL_INTERVAL_MS);
       } catch (error) {
+        if (this.isShutdownRequested()) {
+          // The failure is the request we aborted on shutdown — not an error.
+          logger.info("Event polling stopped on shutdown request");
+          break;
+        }
+
         const isTransient = isRetryableError(error);
 
         logger.warn("Poll error", {
@@ -402,7 +437,7 @@ export class StellarEventListener {
           }
 
           IntegrationMetrics.recordEventProcessed('reconnect', 'error');
-          await sleep(delayMs);
+          await this.delay(delayMs);
         } else {
           // Non-transient error: log and resume normal cadence without backoff
           logger.error("Non-retryable error (will continue)", {
@@ -447,7 +482,7 @@ export class StellarEventListener {
     }
 
     try {
-      const response = await this.transport.getEvents(url, params);
+      const response = await this.transport.getEvents(url, params, this.shutdownController?.signal);
       const events: StellarEvent[] = response.data._embedded?.records || [];
 
       if (events.length === 0) {
@@ -457,6 +492,10 @@ export class StellarEventListener {
       logger.info("Processing new events", { count: events.length });
 
       for (const event of events) {
+        // Stop between events once shutdown is requested; everything already
+        // processed has had its cursor saved, so a restart resumes here.
+        if (this.isShutdownRequested()) return;
+
         // Every cursor write is gated on the fencing token still being
         // current. If a new leader has since been elected (this instance
         // was demoted but hasn't noticed — clock skew, slow GC, delayed
@@ -484,8 +523,9 @@ export class StellarEventListener {
 
         await this.cursorStore.save(event.paging_token);
         this.lastCursor = event.paging_token;
-        this.emitCursorLagMetric(event.ledger);
+        // Lag is derived from the ledger whose cursor was just committed.
         this.lagTracker.recordProcessedLedger(event.ledger);
+        this.emitCursorLagMetric();
       }
     } catch (error) {
       if (axios.isAxiosError(error)) {
@@ -1017,6 +1057,8 @@ export class StellarEventListener {
         return;
       }
       this.lagTracker.recordChainHead(head);
+      // The head moved even if no events arrived, so lag must be re-emitted.
+      this.emitCursorLagMetric();
     } catch {
       this.lagTracker.recordHeadFetchFailure();
     }
@@ -1030,20 +1072,13 @@ export class StellarEventListener {
   }
 
   /**
-   * Emit the cursor_lag metric for the most recently processed event ledger.
+   * Emit the cursor_lag metric from committed ledger progress: the chain head
+   * minus the ledger of the last event whose cursor was durably saved. Nothing
+   * is emitted until both values are known.
    */
-  private emitCursorLagMetric(eventLedger: number): void {
-    // We don't have real-time ledger here, so we record what we have:
-    // lag will be updated on next start/reconnect via applyCatchupPolicyIfNeeded.
-    // For per-event granularity, record relative to the event's own ledger.
-    // This is a best-effort metric; precise lag is computed on reconnect.
-    const cursor = this.lastCursor;
-    if (!cursor) return;
-    const ledger = parseLedgerFromCursor(cursor);
-    if (ledger !== null) {
-      // lag vs event ledger (0 when fully caught up)
-      cursorLagGauge.set(Math.max(0, eventLedger - ledger));
-    }
+  private emitCursorLagMetric(): void {
+    const { lag } = this.lagTracker.snapshot();
+    if (lag !== null) cursorLagGauge.set(lag);
   }
 
   /**
@@ -1068,11 +1103,28 @@ export class StellarEventListener {
     return { processed, errors };
   }
 
+  private isShutdownRequested(): boolean {
+    return this.shutdownController?.signal.aborted ?? false;
+  }
+
   /**
-   * Delay helper
+   * Delay helper — the timer is cleared as soon as shutdown is requested so a
+   * stopping listener never waits out (or leaks) a pending poll interval.
    */
   private delay(ms: number): Promise<void> {
-    return new Promise((resolve) => setTimeout(resolve, ms));
+    const signal = this.shutdownController?.signal;
+    if (signal?.aborted) return Promise.resolve();
+    return new Promise((resolve) => {
+      const onAbort = () => {
+        clearTimeout(timer);
+        resolve();
+      };
+      const timer = setTimeout(() => {
+        signal?.removeEventListener("abort", onAbort);
+        resolve();
+      }, ms);
+      signal?.addEventListener("abort", onAbort, { once: true });
+    });
   }
 }
 

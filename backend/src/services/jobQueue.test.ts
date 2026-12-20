@@ -278,6 +278,149 @@ describe("JobQueue", () => {
     });
   });
 
+  // ── Worker lease expiration ───────────────────────────────────────────────
+
+  describe("worker lease expiration", () => {
+    /** A handler that never settles until `release()` is called. */
+    function hangingHandler() {
+      let release!: () => void;
+      let fail!: (e: Error) => void;
+      const gate = new Promise<void>((resolve, reject) => {
+        release = resolve;
+        fail = reject;
+      });
+      return { gate, release: () => release(), fail: (e: Error) => fail(e) };
+    }
+
+    it("releases a job whose lease expired back to the queue and runs it again", async () => {
+      const lq = new JobQueue(1, { leaseMs: 30 });
+      lq.start();
+      const runs: number[] = [];
+      const hang = hangingHandler();
+      lq.register("leased", async (job) => {
+        runs.push(job.attempts);
+        if (job.attempts === 1) await hang.gate; // first attempt hangs
+      });
+
+      lq.enqueue("leased", {}, { maxRetries: 3 });
+      await flush(150);
+
+      expect(runs).toEqual([1, 2]);
+      expect(lq.stats()).toMatchObject({ running: 0, pending: 0, completed: 1 });
+      hang.release();
+      lq.stop();
+    });
+
+    it("frees the worker slot so other queued jobs are not starved by a hung worker", async () => {
+      const lq = new JobQueue(1, { leaseMs: 30 });
+      lq.start();
+      const hang = hangingHandler();
+      const ran: string[] = [];
+      lq.register("hang", async () => { await hang.gate; });
+      lq.register("quick", async () => { ran.push("quick"); });
+
+      lq.enqueue("hang", {}, { maxRetries: 1 });
+      lq.enqueue("quick", {}, { priority: -1 });
+      await flush(150);
+
+      expect(ran).toEqual(["quick"]);
+      hang.release();
+      lq.stop();
+    });
+
+    it("moves a job to the dead-letter list when its lease expires on the last attempt", async () => {
+      const lq = new JobQueue(1, { leaseMs: 30 });
+      lq.start();
+      const hang = hangingHandler();
+      lq.register("hung.forever", async () => { await hang.gate; });
+
+      const job = lq.enqueue("hung.forever", {}, { maxRetries: 1 });
+      await flush(120);
+
+      expect(lq.deadLetterJobs().map((j) => j.id)).toContain(job.id);
+      expect(lq.deadLetterJobs()[0].error).toBe("Worker lease expired");
+      expect(lq.stats()).toMatchObject({ running: 0, dead: 1 });
+      hang.release();
+      lq.stop();
+    });
+
+    it("ignores the outcome of an attempt whose lease was lost", async () => {
+      const lq = new JobQueue(1, { leaseMs: 30 });
+      lq.start();
+      const first = hangingHandler();
+      const second = hangingHandler();
+      let attempt = 0;
+      lq.register("fenced", async () => {
+        attempt++;
+        await (attempt === 1 ? first.gate : second.gate);
+      });
+
+      const job = lq.enqueue("fenced", {}, { maxRetries: 3 });
+      await flush(80); // attempt 1's lease expired; attempt 2 is running
+      expect(lq.workerCount).toBe(1);
+
+      first.fail(new Error("late failure from the released attempt"));
+      await flush(10);
+
+      expect(lq.workerCount).toBe(1); // the stale failure did not release attempt 2's slot
+      expect(lq.stats().dead).toBe(0);
+      expect(job.error).not.toBe("late failure from the released attempt");
+      second.release();
+      await flush(20);
+      expect(lq.stats()).toMatchObject({ running: 0, completed: 1 });
+      lq.stop();
+    });
+
+    it("does not release a job whose handler finishes within its lease", async () => {
+      const lq = new JobQueue(1, { leaseMs: 200 });
+      lq.start();
+      let runs = 0;
+      lq.register("fast", async () => { runs++; await flush(10); });
+
+      lq.enqueue("fast", {});
+      await flush(100);
+
+      expect(runs).toBe(1);
+      expect(lq.stats()).toMatchObject({ completed: 1, running: 0, pending: 0 });
+      lq.stop();
+    });
+
+    it("honours a per-job lease override", async () => {
+      const lq = new JobQueue(1, { leaseMs: 60_000 });
+      lq.start();
+      const hang = hangingHandler();
+      let runs = 0;
+      lq.register("override", async () => {
+        runs++;
+        if (runs === 1) await hang.gate;
+      });
+
+      lq.enqueue("override", {}, { leaseMs: 30 });
+      await flush(120);
+
+      expect(runs).toBe(2);
+      hang.release();
+      lq.stop();
+    });
+
+    it("releaseExpiredLeases reports how many jobs it released and leaves live leases alone", async () => {
+      const lq = new JobQueue(2, { leaseMs: 1_000 });
+      lq.start();
+      const hang = hangingHandler();
+      lq.register("manual", async () => { await hang.gate; });
+      lq.enqueue("manual", {});
+      lq.enqueue("manual", {});
+      await flush(30);
+      expect(lq.stats().running).toBe(2);
+
+      expect(lq.releaseExpiredLeases(Date.now())).toBe(0);
+      expect(lq.releaseExpiredLeases(Date.now() + 5_000)).toBe(2);
+      expect(lq.stats().running).toBe(0);
+      hang.release();
+      lq.stop();
+    });
+  });
+
   // ── Stats ─────────────────────────────────────────────────────────────────
 
   describe("stats", () => {

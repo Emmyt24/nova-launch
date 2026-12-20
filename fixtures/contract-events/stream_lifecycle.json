@@ -1,0 +1,9 @@
+{
+  "schemaVersion": 1,
+  "description": "Contract event fixtures shared by Rust and TypeScript tests. Testnet-only values; no secrets.",
+  "events": [
+    { "topic": "strm_crt", "streamId": 1, "ledger": 1000, "txHash": "fixture-tx-0001", "payload": { "amount": "1000000" } },
+    { "topic": "strm_clm", "streamId": 1, "ledger": 1010, "txHash": "fixture-tx-0002", "payload": { "amount": "250000" } },
+    { "topic": "strm_cnl", "streamId": 1, "ledger": 1020, "txHash": "fixture-tx-0003", "payload": { "refunded": "750000" } }
+  ]
+}

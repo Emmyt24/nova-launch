@@ -54,6 +54,7 @@
 
 import { prisma } from "./prisma";
 import { Prisma } from "@prisma/client";
+import { DEFAULT_NOTIFICATION_PREFERENCES } from "../services/notificationPreferences";
 
 // ---------------------------------------------------------------------------
 // Pool configuration
@@ -241,7 +242,11 @@ export async function upsertUser(address: string) {
   return prisma.user.upsert({
     where: { address },
     update: { lastActive: new Date() },
-    create: { address },
+    // New users start with the same notification defaults the read path assumes.
+    create: {
+      address,
+      notificationPreference: { create: { ...DEFAULT_NOTIFICATION_PREFERENCES } },
+    },
   });
 }
 

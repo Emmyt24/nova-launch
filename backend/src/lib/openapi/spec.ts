@@ -1216,7 +1216,7 @@ const paths: OpenAPIObject["paths"] = {
   },
 
   // Webhook dead-letter queue (admin-only)
-  "/api/webhooks/dead-letter": {
+  "/api/webhooks-deadletter": {
     get: {
       tags: ["Webhooks"],
       summary: "List webhook dead-letter entries (admin only)",
@@ -1237,6 +1237,27 @@ const paths: OpenAPIObject["paths"] = {
           description: "Paginated dead-letter entries",
           content: {
             "application/json": {
+              example: {
+                success: true,
+                data: {
+                  entries: [
+                    {
+                      id: "dl_01HZX4K2M9",
+                      subscriptionId: "sub_01HZW7Q3B1",
+                      event: "token.burn.admin",
+                      payload: "{\"tokenAddress\":\"CDEXAMPLE\",\"amount\":\"100\"}",
+                      statusCode: 503,
+                      lastError: "Connection refused",
+                      attemptCount: 5,
+                      createdAt: "2026-01-10T12:00:00.000Z",
+                      updatedAt: "2026-01-10T12:05:00.000Z",
+                      resolvedAt: null,
+                      resolution: null,
+                    },
+                  ],
+                  pagination: { page: 1, limit: 20, total: 1 },
+                },
+              },
               schema: {
                 type: "object",
                 properties: {
@@ -1259,7 +1280,7 @@ const paths: OpenAPIObject["paths"] = {
       },
     },
   },
-  "/api/webhooks/dead-letter/{id}/retry": {
+  "/api/webhooks-deadletter/{id}/retry": {
     post: {
       tags: ["Webhooks"],
       summary: "Retry a dead-lettered delivery (admin only)",
@@ -1269,7 +1290,17 @@ const paths: OpenAPIObject["paths"] = {
       security: [{ BearerAuth: [] }],
       parameters: [{ name: "id", in: "path", required: true, schema: { type: "string" } }],
       responses: {
-        "200": { description: "Entry re-enqueued for delivery" },
+        "200": {
+          description: "Entry re-enqueued for delivery",
+          content: {
+            "application/json": {
+              example: {
+                success: true,
+                data: { message: "Dead-letter entry re-enqueued for delivery", id: "dl_01HZX4K2M9" },
+              },
+            },
+          },
+        },
         "401": { description: "Authentication required" },
         "403": { description: "Admin access required" },
         "404": { description: "Dead-letter entry or associated subscription not found", content: { "application/json": { schema: { $ref: "#/components/schemas/ErrorResponse" } } } },
@@ -1277,7 +1308,39 @@ const paths: OpenAPIObject["paths"] = {
       },
     },
   },
-  "/api/webhooks/dead-letter/{id}": {
+  "/api/webhooks-deadletter/{id}/requeue": {
+    post: {
+      tags: ["Webhooks"],
+      summary: "Replay a dead-lettered delivery (admin only)",
+      description:
+        "Manually requeues the dead-letter entry for delivery, incrementing its requeue counter. " +
+        "Rejected with 409 once the poison-message cap is reached. Writes an audit log entry.",
+      security: [{ BearerAuth: [] }],
+      parameters: [{ name: "id", in: "path", required: true, schema: { type: "string" } }],
+      responses: {
+        "200": {
+          description: "Entry redelivered successfully",
+          content: {
+            "application/json": {
+              example: {
+                success: true,
+                data: {
+                  message: "Dead-letter entry redelivered successfully",
+                  id: "dl_01HZX4K2M9",
+                  requeueCount: 1,
+                },
+              },
+            },
+          },
+        },
+        "401": { description: "Authentication required" },
+        "403": { description: "Admin access required" },
+        "404": { description: "Dead-letter entry not found", content: { "application/json": { schema: { $ref: "#/components/schemas/ErrorResponse" } } } },
+        "409": { description: "Entry already resolved or poison-message cap reached", content: { "application/json": { schema: { $ref: "#/components/schemas/ErrorResponse" } } } },
+      },
+    },
+  },
+  "/api/webhooks-deadletter/{id}": {
     delete: {
       tags: ["Webhooks"],
       summary: "Discard a dead-lettered delivery (admin only)",
@@ -1285,7 +1348,17 @@ const paths: OpenAPIObject["paths"] = {
       security: [{ BearerAuth: [] }],
       parameters: [{ name: "id", in: "path", required: true, schema: { type: "string" } }],
       responses: {
-        "200": { description: "Entry discarded" },
+        "200": {
+          description: "Entry discarded",
+          content: {
+            "application/json": {
+              example: {
+                success: true,
+                data: { message: "Dead-letter entry discarded", id: "dl_01HZX4K2M9" },
+              },
+            },
+          },
+        },
         "401": { description: "Authentication required" },
         "403": { description: "Admin access required" },
         "404": { description: "Dead-letter entry not found", content: { "application/json": { schema: { $ref: "#/components/schemas/ErrorResponse" } } } },

@@ -7,6 +7,8 @@ import { successResponse, errorResponse } from "../../utils/response";
 import { parseLimit, parseNonNegativeInt } from "../../utils/pagination";
 import { getCorrelationId, getRequestId } from "../../lib/async-context";
 import { previewAuditRetention } from "../../services/auditRetentionJob";
+import { runStreamReconciliation } from "../../services/streamReconciliation";
+import { checkProjectionConsistency } from "../../services/projectionConsistency";
 
 const router = Router();
 
@@ -193,6 +195,68 @@ function exportIntegrity(logs: Array<{ timestamp?: unknown }>) {
 
 const MAX_RETENTION_PREVIEW_DAYS = 3650;
 
+const MAX_RECONCILIATION_ERROR_LENGTH = 200;
+
+const reconciliationSummarySchema = z
+  .object({
+    streamId: z.string().min(1).max(128).optional(),
+    projection: z.string().min(1).max(128).optional(),
+  })
+  .strict();
+
+/**
+ * Structured reconciliation summary returned by the admin audit router.
+ * Only counters, timestamps and truncated error messages are surfaced;
+ * reconciliation payloads are never copied into the response.
+ */
+export interface ReconciliationSummary {
+  status: "ok" | "degraded" | "failed";
+  stream: {
+    status: "ok" | "degraded" | "failed";
+    checked: number;
+    mismatched: number;
+    repaired: number;
+    durationMs: number;
+    errors: string[];
+  };
+  projection: {
+    status: "ok" | "degraded" | "failed";
+    checked: number;
+    inconsistent: number;
+    durationMs: number;
+    errors: string[];
+  };
+  startedAt: string;
+  completedAt: string;
+  durationMs: number;
+  errors: string[];
+}
+
+function truncateError(message: unknown): string {
+  const text = typeof message === "string" ? message : "unknown error";
+  return text.slice(0, MAX_RECONCILIATION_ERROR_LENGTH);
+}
+
+function normalizeErrors(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return [];
+  return raw
+    .filter((e) => typeof e === "string" && e.length > 0)
+    .slice(0, 10)
+    .map(truncateError);
+}
+
+function normalizeStatus(raw: unknown): "ok" | "degraded" | "failed" {
+  return raw === "ok" || raw === "degraded" || raw === "failed" ? raw : "failed";
+}
+
+function countOrZero(v: unknown): number {
+  return typeof v === "number" && Number.isFinite(v) && v >= 0 ? v : 0;
+}
+
+function durationOrZero(v: unknown): number {
+  return typeof v === "number" && Number.isFinite(v) && v >= 0 ? v : 0;
+}
+
 const retentionPreviewSchema = z
   .object({ retentionDays: z.string().regex(/^[1-9]\d*$/).optional() })
   .refine(
@@ -357,6 +421,83 @@ router.get("/export", authenticateAdmin, requireAuditAccess, async (req, res) =>
     );
   }
 });
+
+// GET /api/admin/audit/reconciliation-summary - Runs stream reconciliation and
+// projection consistency checks for the caller's tenant and returns a
+// structured summary. Read-only: no repairs are applied here.
+router.get(
+  "/reconciliation-summary",
+  authenticateAdmin,
+  requireAuditAccess,
+  async (req, res) => {
+    try {
+      const params = reconciliationSummarySchema.parse(req.query);
+      const tenantId = req.tenant?.id;
+
+      const startedAt = new Date();
+      const [streamResult, projectionResult] = await Promise.all([
+        runStreamReconciliation({ tenantId, streamId: params.streamId }),
+        checkProjectionConsistency({ tenantId, projection: params.projection }),
+      ]);
+      const completedAt = new Date();
+
+      const streamErrors = normalizeErrors(streamResult?.errors);
+      const projectionErrors = normalizeErrors(projectionResult?.errors);
+      const errors = [...streamErrors, ...projectionErrors];
+
+      const streamStatus = normalizeStatus(streamResult?.status);
+      const projectionStatus = normalizeStatus(projectionResult?.status);
+      const status: ReconciliationSummary["status"] =
+        streamStatus === "failed" || projectionStatus === "failed"
+          ? "failed"
+          : streamStatus === "degraded" || projectionStatus === "degraded"
+            ? "degraded"
+            : "ok";
+
+      const summary: ReconciliationSummary = {
+        status,
+        stream: {
+          status: streamStatus,
+          checked: countOrZero(streamResult?.checked),
+          mismatched: countOrZero(streamResult?.mismatched),
+          repaired: countOrZero(streamResult?.repaired),
+          durationMs: durationOrZero(streamResult?.durationMs),
+          errors: streamErrors,
+        },
+        projection: {
+          status: projectionStatus,
+          checked: countOrZero(projectionResult?.checked),
+          inconsistent: countOrZero(projectionResult?.inconsistent),
+          durationMs: durationOrZero(projectionResult?.durationMs),
+          errors: projectionErrors,
+        },
+        startedAt: startedAt.toISOString(),
+        completedAt: completedAt.toISOString(),
+        durationMs: Math.max(0, completedAt.getTime() - startedAt.getTime()),
+        errors,
+      };
+
+      res.json(auditSuccess(summary));
+    } catch (error) {
+      if (error instanceof z.ZodError) {
+        return res.status(400).json(
+          errorResponse({
+            code: "VALIDATION_ERROR",
+            message: "Invalid reconciliation summary parameters",
+            details: error.issues,
+          })
+        );
+      }
+      console.error("Error building reconciliation summary:", error);
+      res.status(500).json(
+        errorResponse({
+          code: "INTERNAL_SERVER_ERROR",
+          message: "Failed to build reconciliation summary",
+        })
+      );
+    }
+  }
+);
 
 // GET /api/admin/audit/retention-preview - Dry run of the audit retention job:
 // reports what would be archived and purged for `retentionDays` (defaults to

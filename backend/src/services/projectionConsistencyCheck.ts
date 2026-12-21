@@ -20,6 +20,10 @@ export interface ProjectionConsistencyResult {
   consistent: boolean;
   targetLedger: number;
   mismatchedProjectionTypes: ProjectionType[];
+  /** Number of projection types compared during the check. */
+  checkedProjectionTypes: number;
+  /** Number of projection types whose snapshot-replay state differed from zero-replay state. */
+  mismatchCount: number;
 }
 
 /**
@@ -44,7 +48,15 @@ export async function verifyProjectionSnapshotConsistency(
   prisma: PrismaClient,
   targetLedger: number,
 ): Promise<ProjectionConsistencyResult> {
+  if (!Number.isInteger(targetLedger) || targetLedger < 0) {
+    throw new RangeError(
+      `verifyProjectionSnapshotConsistency requires a non-negative integer targetLedger, received: ${String(targetLedger)}`,
+    );
+  }
+
   // Pass 1: replay resuming from the nearest usable snapshot.
+  // Failures here propagate to the caller (no swallowing) so admin routes can
+  // surface an explicit reconciliation error.
   await replayService.replayFromLedger(targetLedger);
   const fromSnapshotState = await captureAllProjectionData(prisma);
 
@@ -67,5 +79,7 @@ export async function verifyProjectionSnapshotConsistency(
     consistent: mismatchedProjectionTypes.length === 0,
     targetLedger,
     mismatchedProjectionTypes,
+    checkedProjectionTypes: PROJECTION_TYPES.length,
+    mismatchCount: mismatchedProjectionTypes.length,
   };
 }

@@ -53,11 +53,20 @@ export interface StreamDivergenceDetectedPayload {
   projectedValue: string;
 }
 
+/** Structured record of a per-stream reconciliation failure */
+export interface StreamReconciliationError {
+  streamId: number | null;
+  message: string;
+}
+
 export interface StreamReconciliationResult {
   totalStreams: number;
   streamsChecked: number;
   divergences: StreamDivergence[];
+  /** Human-readable error strings (kept for backward compatibility) */
   errors: string[];
+  /** Structured per-stream failure entries for programmatic consumers */
+  errorDetails: StreamReconciliationError[];
   reconciliationTime: number;
   timestamp: Date;
 }
@@ -94,6 +103,7 @@ export class StreamReconciliationService {
 
     const divergences: StreamDivergence[] = [];
     const errors: string[] = [];
+    const errorDetails: StreamReconciliationError[] = [];
 
     try {
       const streams = await this.prisma.stream.findMany({
@@ -148,6 +158,7 @@ export class StreamReconciliationService {
         } catch (err) {
           const msg = err instanceof Error ? err.message : String(err);
           errors.push(`Stream ${stream.streamId} check failed: ${msg}`);
+          errorDetails.push({ streamId: stream.streamId, message: msg });
         }
       }
 
@@ -164,6 +175,7 @@ export class StreamReconciliationService {
         streamsChecked,
         divergences,
         errors,
+        errorDetails,
         reconciliationTime: Date.now() - startTime,
         timestamp: new Date(),
       };
@@ -171,12 +183,14 @@ export class StreamReconciliationService {
       const msg = err instanceof Error ? err.message : String(err);
       logger.error(`Reconciliation failed: ${msg}`);
       errors.push(`Reconciliation failed: ${msg}`);
+      errorDetails.push({ streamId: null, message: msg });
 
       return {
         totalStreams: 0,
         streamsChecked: 0,
         divergences,
         errors,
+        errorDetails,
         reconciliationTime: Date.now() - startTime,
         timestamp: new Date(),
       };

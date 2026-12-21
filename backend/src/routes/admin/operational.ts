@@ -14,14 +14,47 @@ import {
   resetIPFSCircuitBreaker,
   rotatePinataCredentials,
 } from '../../lib/ipfs/pinata.js';
+import { getReconciliationSummary } from '../../services/reconciliation';
+import type { ReconciliationSummary } from '../../types/reconciliation';
 
 const router = Router();
 
-router.get('/', authenticateAdmin, async (_req, res) => {
+/**
+ * GET /api/admin/operational/reconciliation
+ * Read-only structured reconciliation summary for operators.
+ * Tenant-scoped to the authenticated admin's tenant.
+ */
+router.get('/reconciliation', authenticateAdmin, async (req, res) => {
   try {
-    const [totalTokens, cursorState] = await Promise.all([
+    const tenantId = req.admin?.tenantId ?? null;
+    const summary: ReconciliationSummary = await getReconciliationSummary({ tenantId });
+    res.json(
+      successResponse({
+        reconciliation: summary,
+        fetchedAt: new Date().toISOString(),
+      }),
+    );
+  } catch (error) {
+    logger.error('Error fetching reconciliation summary', {
+      operation: 'getReconciliationSummary',
+      error: error instanceof Error ? error.message : String(error),
+    });
+    res.status(500).json(
+      errorResponse({
+        code: 'INTERNAL_SERVER_ERROR',
+        message: 'Failed to fetch reconciliation summary',
+      }),
+    );
+  }
+});
+
+router.get('/', authenticateAdmin, async (req, res) => {
+  try {
+    const tenantId = req.admin?.tenantId ?? null;
+    const [totalTokens, cursorState, reconciliation] = await Promise.all([
       prisma.token.count(),
       prisma.integrationState.findUnique({ where: { key: 'event_cursor' } }),
+      getReconciliationSummary({ tenantId }),
     ]);
 
     res.json(
@@ -31,6 +64,7 @@ router.get('/', authenticateAdmin, async (_req, res) => {
           cursor: cursorState?.value ?? null,
           updatedAt: cursorState?.updatedAt ?? null,
         },
+        reconciliation,
         fetchedAt: new Date().toISOString(),
       }),
     );

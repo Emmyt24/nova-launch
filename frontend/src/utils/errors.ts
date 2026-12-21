@@ -169,6 +169,26 @@ export function ipfsCategoryFromStatus(status: number): IpfsErrorCategory {
 export interface HandledError extends AppError {
     severity: ErrorSeverity;
     recoverySuggestion: string;
+    troubleshootingUrl: string;
+}
+
+/**
+ * Base URL for the deployment troubleshooting FAQ.
+ * Anchors are derived from stable error codes only — never from raw error
+ * messages or provider payloads.
+ */
+export const TROUBLESHOOTING_DOCS_URL = 'docs/user-guides/troubleshooting-faq.md';
+
+/**
+ * Build a link to the troubleshooting FAQ entry for a given error code.
+ * Falls back to the FAQ top-level page when no code is supplied.
+ */
+export function getTroubleshootingUrl(code?: ErrorCode): string {
+    if (!code) {
+        return TROUBLESHOOTING_DOCS_URL;
+    }
+    const anchor = String(code).toLowerCase().replace(/[^a-z0-9]+/g, '-');
+    return `${TROUBLESHOOTING_DOCS_URL}#${anchor}`;
 }
 
 let globalErrorListenersAttached = false;
@@ -209,6 +229,7 @@ export class ErrorHandler {
             ...appError,
             severity: this.resolveSeverity(normalizedError),
             recoverySuggestion: this.getRecoverySuggestion(normalizedError),
+            troubleshootingUrl: getTroubleshootingUrl(appError.code),
         };
     }
 

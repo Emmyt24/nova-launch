@@ -49,6 +49,21 @@ describe('useTokenDeploy network reconciliation coverage (#2490)', () => {
     expect(getConfirmationStep).toHaveBeenCalledWith('tx-mainnet', 'mainnet');
   });
 
+  it('retains the submitting network for a deployment already in flight during a switch', async () => {
+    let resolveDeploy!: (value: { tokenAddress: string; transactionHash: string }) => void;
+    vi.mocked(StellarService.prototype.deployToken).mockReturnValue(new Promise((resolve) => { resolveDeploy = resolve; }));
+    const { result, rerender } = renderHook(({ network }) => useTokenDeploy({ connected: true, address: WALLET, network }), { initialProps: { network: 'testnet' as const } });
+    let pending!: Promise<unknown>;
+
+    act(() => { pending = result.current.deploy(params); });
+    rerender({ network: 'mainnet' });
+    await act(async () => { resolveDeploy({ tokenAddress: 'CTOKEN', transactionHash: 'tx-testnet-in-flight' }); await pending; });
+
+    expect(result.current.status).toBe('success');
+    expect(result.current.txHash).toBe('tx-testnet-in-flight');
+    expect(getConfirmationStep).toHaveBeenCalledWith('tx-testnet-in-flight', 'testnet');
+  });
+
   it('keeps the deployment error and failed progress step when submission fails', async () => {
     vi.mocked(StellarService.prototype.deployToken).mockRejectedValue(new Error('Network unavailable'));
     const { result } = renderHook(() => useTokenDeploy({ connected: true, address: WALLET, network: 'mainnet' }));

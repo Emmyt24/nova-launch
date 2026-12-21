@@ -864,6 +864,10 @@ pub enum DataKey {
     ProposalLastSnapshotLedger(u64),
     StreamCount,
     Stream(u32),
+    /// Monotonic metadata version for a stream (0 = never updated), keyed by
+    /// `stream_id`. Kept as a separate persistent entry rather than a field on
+    /// `StreamInfo` so already-stored stream records keep deserializing (#2594).
+    StreamMetadataVersion(u32),
     TokenStreams(u32),
     TokenStreamCount(u32),
     NextStreamId,

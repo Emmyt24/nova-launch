@@ -1270,6 +1270,25 @@ pub fn set_stream(env: &Env, stream_id: u64, stream: &crate::types::StreamInfo) 
     bump_persistent(env, &key);
 }
 
+/// Get a stream's metadata version.
+///
+/// `0` (the default when the entry is absent) means the metadata has never
+/// been updated since the stream was created, which keeps streams stored
+/// before this key existed readable without a migration (#2594).
+pub fn get_stream_metadata_version(env: &Env, stream_id: u64) -> u32 {
+    let key = DataKey::StreamMetadataVersion(stream_id.try_into().unwrap());
+    let version = env.storage().persistent().get(&key).unwrap_or(0);
+    bump_persistent_on_read(env, &key);
+    version
+}
+
+/// Store a stream's metadata version.
+pub fn set_stream_metadata_version(env: &Env, stream_id: u64, version: u32) {
+    let key = DataKey::StreamMetadataVersion(stream_id.try_into().unwrap());
+    env.storage().persistent().set(&key, &version);
+    bump_persistent(env, &key);
+}
+
 // ── Recurring stream storage functions ─────────────────────────
 
 /// Get the total number of recurring streams created

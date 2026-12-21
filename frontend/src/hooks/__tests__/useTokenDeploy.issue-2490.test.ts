@@ -64,6 +64,21 @@ describe('useTokenDeploy network reconciliation coverage (#2490)', () => {
     expect(getConfirmationStep).toHaveBeenCalledWith('tx-testnet-in-flight', 'testnet');
   });
 
+  it('reports an in-flight rejection against the network where submission started', async () => {
+    let rejectDeploy!: (reason: Error) => void;
+    vi.mocked(StellarService.prototype.deployToken).mockReturnValue(new Promise((_resolve, reject) => { rejectDeploy = reject; }));
+    const { result, rerender } = renderHook(({ network }) => useTokenDeploy({ connected: true, address: WALLET, network }), { initialProps: { network: 'testnet' as const } });
+    let pending!: Promise<unknown>;
+
+    act(() => { pending = result.current.deploy(params); });
+    rerender({ network: 'mainnet' });
+    await act(async () => { rejectDeploy(new Error('Network unavailable')); await expect(pending).rejects.toThrow('Network unavailable'); });
+
+    expect(result.current.status).toBe('error');
+    expect(result.current.error?.message).toBe('Network unavailable');
+    expect(result.current.txHash).toBeNull();
+  });
+
   it('keeps the deployment error and failed progress step when submission fails', async () => {
     vi.mocked(StellarService.prototype.deployToken).mockRejectedValue(new Error('Network unavailable'));
     const { result } = renderHook(() => useTokenDeploy({ connected: true, address: WALLET, network: 'mainnet' }));

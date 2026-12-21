@@ -38,6 +38,17 @@ describe('useTokenDeploy network reconciliation coverage (#2490)', () => {
     expect(getConfirmationStep).toHaveBeenCalledWith('tx-testnet', 'testnet');
   });
 
+  it('uses the newly selected network for a deployment started after a switch', async () => {
+    vi.mocked(StellarService.prototype.deployToken).mockResolvedValue({ tokenAddress: 'CTOKEN', transactionHash: 'tx-mainnet' });
+    const { result, rerender } = renderHook(({ network }) => useTokenDeploy({ connected: true, address: WALLET, network }), { initialProps: { network: 'testnet' as const } });
+
+    rerender({ network: 'mainnet' });
+    await act(async () => { await result.current.deploy(params); });
+
+    expect(StellarService).toHaveBeenCalledWith('mainnet');
+    expect(getConfirmationStep).toHaveBeenCalledWith('tx-mainnet', 'mainnet');
+  });
+
   it('keeps the deployment error and failed progress step when submission fails', async () => {
     vi.mocked(StellarService.prototype.deployToken).mockRejectedValue(new Error('Network unavailable'));
     const { result } = renderHook(() => useTokenDeploy({ connected: true, address: WALLET, network: 'mainnet' }));

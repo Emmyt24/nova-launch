@@ -40,6 +40,7 @@
 - [Configuration](#-configuration)
 - [API Reference](#-api-reference)
 - [Contributing](#-contributing)
+- [Security](#-security)
 - [Roadmap](#-roadmap)
 - [FAQ](#-faq)
 - [License](#-license)
@@ -1345,6 +1346,18 @@ chore: build/tooling changes
 - `bug` - Something isn't working
 - `documentation` - Documentation improvements
 - `help wanted` - Extra attention needed
+
+---
+
+## 🔐 Security
+
+We take the security of Nova Launch seriously. Please **do not** report security vulnerabilities through public GitHub issues, pull requests, or discussions.
+
+Instead, follow the private disclosure process described in our [Security Policy](SECURITY.md), which covers:
+
+- How to report a vulnerability privately
+- Supported versions and response timelines
+- What to include in a report and what to expect after submitting it
 
 ---
 

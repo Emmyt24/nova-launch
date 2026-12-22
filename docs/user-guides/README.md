@@ -92,6 +92,14 @@ Every contract error code, what it means, and what callers should do about it.
 - Remediation hints for each code
 - How the reference is kept in sync with the contract
 
+**[Deployment Errors FAQ](TROUBLESHOOTING.md#common-deployment-errors-faq)**  
+The most common deployment error messages, why they happen, and how to fix them.
+
+**Topics covered:**
+- Common deployment error messages
+- Cause and fix for each error
+- Where to find the same FAQ from the error UI
+
 **[Glossary](GLOSSARY.md)**  
 Definitions of terms used in Nova Launch and the Stellar ecosystem.
 
@@ -138,9 +146,10 @@ Tips and recommendations for successful token deployment.
 
 **Fix a problem**
 1. Check [Troubleshooting Guide](TROUBLESHOOTING.md)
-2. Look up the code in the [Contract Error Codes Reference](CONTRACT_ERROR_CODES.md)
-3. Search [FAQ](FAQ.md)
-4. Join our Discord for help
+2. Look up the error in the [Deployment Errors FAQ](TROUBLESHOOTING.md#common-deployment-errors-faq)
+3. Look up the code in the [Contract Error Codes Reference](CONTRACT_ERROR_CODES.md)
+4. Search [FAQ](FAQ.md)
+5. Join our Discord for help
 
 **Learn best practices**
 1. Read [Best Practices Guide](BEST_PRACTICES.md)
@@ -283,6 +292,7 @@ Help us improve this documentation!
 | Wallet Setup Guide | ✅ Complete | 2026-02-24 |
 | FAQ | ✅ Complete | 2026-02-24 |
 | Troubleshooting Guide | ✅ Complete | 2026-02-24 |
+| Deployment Errors FAQ | ✅ Complete | 2026-02-24 |
 | Contract Error Codes Reference | ✅ Complete | 2026-02-24 |
 | Glossary | ✅ Complete | 2026-02-24 |
 | Best Practices | ✅ Complete | 2026-02-24 |

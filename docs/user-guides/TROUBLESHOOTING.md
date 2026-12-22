@@ -419,6 +419,160 @@ Before diving into specific issues, check these basics:
 
 ---
 
+## Common Deployment Errors FAQ
+
+This section collects the deployment error messages users hit most often. Each entry has a stable heading anchor (for example `#insufficient-fee`) so the error UI can deep-link straight to the relevant fix. For a shorter list of raw error strings, see [Error Messages](#error-messages) below.
+
+### Insufficient Fee {#insufficient-fee}
+
+**Error message**: `Insufficient fee` / `tx_insufficient_fee`
+
+**Likely cause**: The transaction fee is below the minimum the network requires, or your balance can't cover the deployment fee plus the 1 XLM account reserve and network fees.
+
+**Fix**:
+- Ensure you're paying at least 7 XLM for a basic deployment (add 3 XLM when including metadata)
+- Check your XLM balance in Freighter
+- Fund your wallet and retry the deployment
+
+---
+
+### Insufficient Balance {#insufficient-balance}
+
+**Error message**: `Insufficient balance` / `Not enough XLM`
+
+**Likely cause**: Your wallet doesn't hold enough XLM to cover the deployment fee, the 1 XLM minimum account balance, and network fees.
+
+**Fix**:
+- Basic deployment needs at least 8-9 XLM; with metadata, at least 11-12 XLM
+- Top up your wallet and try again
+- On Testnet, use [Friendbot](https://laboratory.stellar.org/#account-creator?network=test)
+
+---
+
+### Invalid Parameters {#invalid-parameters}
+
+**Error message**: `Invalid parameters` / `Validation failed`
+
+**Likely cause**: One or more token fields don't meet the contract's validation rules.
+
+**Fix**:
+- Name: 3-32 characters
+- Symbol: 3-12 characters
+- Decimals: 0-18
+- Initial supply: greater than 0
+- Remove unsupported special characters and review every field for typos
+
+---
+
+### Wallet Not Connected {#wallet-not-connected}
+
+**Error message**: `Wallet not connected` / `No wallet detected`
+
+**Likely cause**: Freighter isn't installed, is locked, or the page lost its connection to the extension.
+
+**Fix**:
+- Install or unlock Freighter and refresh the page
+- Reconnect via the "Connect Wallet" button
+- See [Wallet Won't Connect](#wallet-wont-connect) for deeper steps
+
+---
+
+### Wallet Rejected Transaction {#wallet-rejected}
+
+**Error message**: `User rejected transaction` / `Transaction rejected in wallet`
+
+**Likely cause**: The "Reject" button was clicked in the Freighter popup, or the popup was closed before approving.
+
+**Fix**:
+- Click "Deploy Token" again
+- Click "Approve" in the Freighter popup
+- Keep the popup open until it finishes
+
+---
+
+### IPFS Upload Failed {#ipfs-upload-failed}
+
+**Error message**: `Failed to upload metadata` / `IPFS error` / `IPFS unavailable`
+
+**Likely cause**: The image is too large, the format is unsupported, the connection dropped, or the IPFS pinning service is down.
+
+**Fix**:
+- Keep images under 5 MB and use PNG, JPG, GIF, or SVG
+- Retry on a stable connection
+- Check [Pinata Status](https://status.pinata.cloud/)
+- Or deploy without metadata and add it later
+- See [Metadata Upload Failed](#metadata-upload-failed)
+
+---
+
+### Simulation Failed {#simulation-failed}
+
+**Error message**: `Simulation failed` / `Transaction simulation failed`
+
+**Likely cause**: The contract call would fail before submission — usually invalid parameters, insufficient balance, or an unauthorized caller.
+
+**Fix**:
+- Re-check all token parameters
+- Confirm your wallet has enough XLM
+- Make sure you're using the correct wallet and network
+- Refresh and retry; if it persists, share the console output with support
+
+---
+
+### Transaction Timeout {#transaction-timeout}
+
+**Error message**: `Transaction timeout` / `Network error`
+
+**Likely cause**: Network congestion or a slow RPC response.
+
+**Fix**:
+- Wait 30 seconds and try again
+- Check [Stellar Status](https://status.stellar.org/)
+- Try during off-peak hours
+- See [Transaction Stuck/Pending](#transaction-stuckpending)
+
+---
+
+### Unauthorized {#unauthorized}
+
+**Error message**: `Unauthorized` / `Not authorized`
+
+**Likely cause**: The connected wallet isn't the token admin for the action being performed (for example mint or burn).
+
+**Fix**:
+- Only the token admin can mint or burn
+- Switch to the wallet that created the token
+- Verify the token address matches the one you deployed
+
+---
+
+### Token Not Found {#token-not-found}
+
+**Error message**: `Token not found`
+
+**Likely cause**: The token address is wrong, the deployment didn't succeed, or you're on a different network than the deployment.
+
+**Fix**:
+- Verify the token address character by character
+- Check the deployment transaction on [Stellar Expert](https://stellar.expert/)
+- Confirm you're on the same network as the deployment
+
+---
+
+### Network Mismatch {#network-mismatch}
+
+**Error message**: `Network mismatch` / `Wrong network`
+
+**Likely cause**: Freighter is set to a different network (Testnet vs Mainnet) than Nova Launch.
+
+**Fix**:
+- Check the network indicator in the Nova Launch header
+- Switch Freighter to the matching network
+- Confirm the change in the Freighter popup
+- See [Wrong Network Selected](#wrong-network-selected)
+
+---
+
 ## Error Messages
 
 ### "Insufficient Fee"
@@ -475,6 +629,26 @@ Before diving into specific issues, check these basics:
 - This is an admin function
 - Contract can only be initialized once
 - Not a user-facing issue
+
+---
+
+### Contract Error Codes
+
+Contract-level errors are surfaced with a numeric code alongside the message. Use the table below to map a code back to its cause and fix; each row links to the matching entry in the [Common Deployment Errors FAQ](#common-deployment-errors-faq).
+
+| Code | Error | FAQ entry |
+|------|-------|-----------|
+| 1 | `Insufficient fee` | [Insufficient Fee](#insufficient-fee) |
+| 2 | `Insufficient balance` | [Insufficient Balance](#insufficient-balance) |
+| 3 | `Invalid parameters` | [Invalid Parameters](#invalid-parameters) |
+| 4 | `Wallet not connected` | [Wallet Not Connected](#wallet-not-connected) |
+| 5 | `User rejected transaction` | [Wallet Rejected Transaction](#wallet-rejected) |
+| 6 | `IPFS upload failed` | [IPFS Upload Failed](#ipfs-upload-failed) |
+| 7 | `Simulation failed` | [Simulation Failed](#simulation-failed) |
+| 8 | `Transaction timeout` | [Transaction Timeout](#transaction-timeout) |
+| 9 | `Unauthorized` | [Unauthorized](#unauthorized) |
+| 10 | `Token not found` | [Token Not Found](#token-not-found) |
+| 11 | `Network mismatch` | [Network Mismatch](#network-mismatch) |
 
 ---
 

@@ -4196,6 +4196,11 @@ impl TokenFactory {
         storage::get_stream(&env, stream_id).ok_or(Error::StreamNotFound)
     }
 
+    /// Get a stream's metadata version (0 = metadata never updated).
+    pub fn get_stream_metadata_version(env: Env, stream_id: u64) -> Result<u32, Error> {
+        streaming::get_stream_metadata_version(&env, stream_id)
+    }
+
     /// Get the registered-token balance for an account.
     pub fn get_account_token_balance(
         env: Env,

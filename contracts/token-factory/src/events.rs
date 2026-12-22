@@ -972,6 +972,49 @@ pub fn emit_stream_metadata_updated(
     );
 }
 
+/// Emit stream metadata updated event (v2) — explicit update fields (#2594)
+///
+/// **Schema Version**: 2
+/// **Event Name**: strm_md2
+///
+/// **Topics** (indexed):
+/// - Event name: "strm_md2"
+/// - stream_id: u32 - The stream identifier
+///
+/// **Payload** (non-indexed):
+/// - updater: Address - The stream creator that performed the update
+/// - metadata_version: u32 - Monotonic version of this stream's metadata
+///   (1 for the first update, incremented on every successful update)
+/// - has_metadata: bool - Whether metadata is now present
+/// - metadata_len: u32 - Byte length of the newly stored metadata (0 when cleared)
+///
+/// Emitted **in addition to** `vlt_md_v1` during the version transition, so
+/// indexers built against the v1 schema keep working while new consumers can
+/// key off `metadata_version` to order updates to the same stream.
+///
+/// The metadata string itself is deliberately not published — only its length —
+/// so the payload stays fixed-size and never leaks user-supplied content.
+///
+/// **Schema Stability**: This schema is immutable. Any changes require a new version.
+pub fn emit_stream_metadata_updated_v2(
+    env: &Env,
+    stream_id: u32,
+    updater: &Address,
+    metadata_version: u32,
+    has_metadata: bool,
+    metadata_len: u32,
+) {
+    env.events().publish(
+        (symbol_short!("strm_md2"), stream_id),
+        (
+            updater.clone(),
+            metadata_version,
+            has_metadata,
+            metadata_len,
+        ),
+    );
+}
+
 // ═══════════════════════════════════════════════════════════════════════
 // Recurring Stream Events (Issue #1765)
 // ═══════════════════════════════════════════════════════════════════════

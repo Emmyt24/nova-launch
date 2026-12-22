@@ -87,7 +87,7 @@
     "@types/uuid": "^10.0.0",
     "@types/ws": "^8.18.1",
     "@vitest/coverage-v8": "^5.0.1",
-    "fast-check": "^4.7.0",
+    "fast-check": "^5.0.1",
     "nock": "^15.0.1",
     "prettier": "^3.8.1",
     "prisma": "^5.22.0",

@@ -368,3 +368,52 @@ export type AllowlistEvent = AllowlistModeChangedEvent | AllowlistAddressUpdated
 
 /** Discriminated union of all versioned contract events. */
 export type ContractEvent = FeeChangeEvent | AllowlistEvent;
+
+// ---------------------------------------------------------------------------
+// Admin audit reconciliation  –  /api/admin/audit/reconciliation
+// ---------------------------------------------------------------------------
+
+/** Overall outcome of a reconciliation run. */
+export type ReconciliationStatus = "ok" | "divergences" | "failed";
+
+/** Aggregate counts produced by a reconciliation run. */
+export interface ReconciliationCounts {
+  /** Total records considered by the run. */
+  total: number;
+  /** Records successfully checked. */
+  checked: number;
+  /** Records that differed from the expected state. */
+  divergences: number;
+  /** Records that could not be checked due to an error. */
+  errors: number;
+}
+
+/**
+ * Structured, operator-safe error entry. Must never contain secrets, tokens
+ * or raw payloads — only a stable machine-readable code and a short message.
+ */
+export interface ReconciliationError {
+  code: string;
+  message: string;
+}
+
+/**
+ * Stable reconciliation summary returned by admin audit routes.
+ *
+ * Timestamps are ISO-8601 strings; `durationMs` is a non-negative integer.
+ */
+export interface ReconciliationSummary {
+  status: ReconciliationStatus;
+  counts: ReconciliationCounts;
+  startedAt: string;
+  finishedAt: string;
+  durationMs: number;
+  errors: ReconciliationError[];
+}
+
+/** Response envelope for admin audit reconciliation endpoints. */
+export interface AdminAuditReconciliationResponse {
+  success: boolean;
+  data: ReconciliationSummary;
+  timestamp: string;
+}

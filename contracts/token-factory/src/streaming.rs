@@ -332,6 +332,21 @@ pub fn claim_stream(env: &Env, recipient: &Address, stream_id: u64) -> Result<i1
     Ok(claimable)
 }
 
+/// Read-only query returning the currently claimable balance for a stream (#2591).
+/// Returns `0` when the stream has been cancelled or nothing has unlocked yet.
+pub fn get_claimable_amount(env: &Env, stream_id: u64) -> Result<i128, Error> {
+    let stream = storage::get_stream(env, stream_id).ok_or(Error::StreamNotFound)?;
+    if stream.cancelled {
+        return Ok(0);
+    }
+    let now = env.ledger().timestamp();
+    let ceiling = total_unlocked(&stream, now)?;
+    let claimable = ceiling
+        .checked_sub(stream.claimed_amount)
+        .ok_or(Error::ArithmeticError)?;
+    Ok(claimable.max(0))
+}
+
 /// Cancel an active stream, computing (and committing to storage) the
 /// vested-but-unclaimed amount owed to the recipient and the unvested
 /// remainder owed back to the creator.

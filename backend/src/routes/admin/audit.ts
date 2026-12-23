@@ -9,6 +9,7 @@ import { getCorrelationId, getRequestId } from "../../lib/async-context";
 import { previewAuditRetention } from "../../services/auditRetentionJob";
 import { runStreamReconciliation } from "../../services/streamReconciliation";
 import { checkProjectionConsistency } from "../../services/projectionConsistency";
+import { getTenantId } from "../../lib/tenant-context";
 
 const router = Router();
 
@@ -255,6 +256,87 @@ function countOrZero(v: unknown): number {
 
 function durationOrZero(v: unknown): number {
   return typeof v === "number" && Number.isFinite(v) && v >= 0 ? v : 0;
+}
+
+const MAX_ROTATION_HISTORY_PAGE_SIZE = 100;
+const DEFAULT_ROTATION_HISTORY_PAGE_SIZE = 25;
+const ROTATION_ACTION_PREFIX = "API_KEY_ROTAT";
+const ROTATION_RESOURCE = "api_key";
+const MAX_ROTATION_REASON_LENGTH = 200;
+
+const rotationHistoryQuerySchema = z
+  .object({
+    keyId: z.string().min(1).max(128).optional(),
+    limit: z.string().regex(/^\d+$/).optional(),
+    offset: z.string().regex(/^\d+$/).optional(),
+  })
+  .refine((q) => !q.limit || Number(q.limit) >= 1, {
+    message: "limit must be at least 1",
+    path: ["limit"],
+  })
+  .refine((q) => !q.limit || Number(q.limit) <= MAX_ROTATION_HISTORY_PAGE_SIZE, {
+    message: `limit must not exceed ${MAX_ROTATION_HISTORY_PAGE_SIZE}`,
+    path: ["limit"],
+  });
+
+/**
+ * Weak validator derived from the serialized payload, scoped to the tenant so
+ * a cached validator can never be replayed against another tenant's data.
+ */
+function scopedEtag(tenantId: string | undefined, payload: string): string {
+  const digest = createHash("sha256")
+    .update(tenantId ?? "global")
+    .update("\u0000")
+    .update(payload)
+    .digest("hex")
+    .slice(0, 32);
+  return `W/"${digest}"`;
+}
+
+function ifNoneMatchMatches(header: string | undefined, etag: string): boolean {
+  if (!header) return false;
+  const candidates = header.split(",").map((v) => v.trim());
+  if (candidates.includes("*")) return true;
+  const strip = (v: string) => v.replace(/^W\//, "");
+  const target = strip(etag);
+  return candidates.some((c) => strip(c) === target);
+}
+
+/**
+ * Project a rotation audit record into an operator-safe summary. Only the key
+ * identifier, timestamp, actor, status and a truncated reason are surfaced;
+ * key material, hashes and raw payloads are never copied.
+ */
+function rotationHistoryEntry(log: any) {
+  const before = asRecord(log?.beforeState);
+  const after = asRecord(log?.afterState);
+  const keyId =
+    (typeof after.keyId === "string" && after.keyId) ||
+    (typeof before.keyId === "string" && before.keyId) ||
+    (typeof log?.resourceId === "string" && log.resourceId) ||
+    null;
+  const status =
+    log?.action === "API_KEY_ROTATION_COMMITTED"
+      ? "committed"
+      : typeof after.status === "string"
+        ? after.status
+        : "rotated";
+  const reason =
+    typeof after.reason === "string"
+      ? after.reason.slice(0, MAX_ROTATION_REASON_LENGTH)
+      : typeof before.reason === "string"
+        ? before.reason.slice(0, MAX_ROTATION_REASON_LENGTH)
+        : null;
+  return {
+    id: log?.id ?? null,
+    keyId,
+    action: log?.action ?? null,
+    rotatedAt:
+      log?.timestamp != null ? new Date(log.timestamp).toISOString() : null,
+    actor: log?.adminId ?? null,
+    status,
+    reason,
+  };
 }
 
 const retentionPreviewSchema = z
@@ -528,6 +610,109 @@ router.get(
         errorResponse({
           code: "INTERNAL_SERVER_ERROR",
           message: "Failed to preview audit retention",
+        })
+      );
+    }
+  }
+);
+
+// GET /api/admin/audit/token-statistics - Expensive aggregate token statistics
+// with conditional-request support (ETag / If-None-Match). Validators are
+// scoped per tenant so a cached response cannot leak across tenants.
+router.get(
+  "/token-statistics",
+  authenticateAdmin,
+  requireAuditAccess,
+  async (req, res) => {
+    try {
+      const tenantId = getTenantId();
+      const stats = await Database.getTokenStatistics({ tenantId });
+      const payload = JSON.stringify(auditSuccess(stats));
+      const etag = scopedEtag(tenantId, payload);
+
+      res.setHeader("ETag", etag);
+      res.setHeader("Cache-Control", "private, no-cache");
+
+      if (ifNoneMatchMatches(req.headers["if-none-match"], etag)) {
+        return res.status(304).end();
+      }
+
+      res.setHeader("Content-Type", "application/json");
+      res.send(payload);
+    } catch (error) {
+      console.error("Error fetching token statistics:", error);
+      res.status(500).json(
+        errorResponse({
+          code: "INTERNAL_SERVER_ERROR",
+          message: "Failed to fetch token statistics",
+        })
+      );
+    }
+  }
+);
+
+// GET /api/admin/audit/api-key-rotations - Paginated API-key rotation history
+// for authorized operators, sourced from rotation audit records. Never returns
+// key secrets or hashes.
+router.get(
+  "/api-key-rotations",
+  authenticateAdmin,
+  requireAuditAccess,
+  async (req, res) => {
+    try {
+      const query = rotationHistoryQuerySchema.parse(req.query);
+      const limit = parseLimit(
+        query.limit,
+        DEFAULT_ROTATION_HISTORY_PAGE_SIZE,
+        MAX_ROTATION_HISTORY_PAGE_SIZE
+      );
+      const offset = parseNonNegativeInt(query.offset) ?? 0;
+      const tenantId = getTenantId();
+
+      const { logs, total } = await Database.queryAuditLogs({
+        tenantId,
+        resource: ROTATION_RESOURCE,
+        action: ROTATION_ACTION_PREFIX,
+        resourceId: query.keyId,
+        skip: offset,
+        take: limit,
+      });
+
+      if (query.keyId && total === 0) {
+        return res.status(404).json(
+          errorResponse({
+            code: "NOT_FOUND",
+            message: "No rotation history found for the requested key",
+          })
+        );
+      }
+
+      res.json(
+        auditSuccess({
+          rotations: logs.map(rotationHistoryEntry),
+          pagination: {
+            total,
+            limit,
+            offset,
+            hasMore: offset + limit < total,
+          },
+        })
+      );
+    } catch (error) {
+      if (error instanceof z.ZodError) {
+        return res.status(400).json(
+          errorResponse({
+            code: "VALIDATION_ERROR",
+            message: "Invalid rotation history parameters",
+            details: error.issues,
+          })
+        );
+      }
+      console.error("Error fetching API-key rotation history:", error);
+      res.status(500).json(
+        errorResponse({
+          code: "INTERNAL_SERVER_ERROR",
+          message: "Failed to fetch API-key rotation history",
         })
       );
     }

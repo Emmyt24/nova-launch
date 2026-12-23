@@ -400,12 +400,21 @@ pub fn cancel_stream(env: &Env, actor: &Address, stream_id: u64) -> Result<(i128
 /// prevents a creator from retroactively rewriting the description of a
 /// stream after value has already moved against it.
 ///
+/// Every successful update commits a new monotonic `metadata_version` for the
+/// stream (starting at 1, readable via [`get_stream_metadata_version`]) and
+/// emits two events: the unchanged v1 `vlt_md_v1` event, and the v2
+/// `strm_md2` event whose payload carries the explicit `metadata_version`,
+/// `has_metadata`, and `metadata_len` fields so indexers can order updates to
+/// the same stream. Passing `None` clears the metadata and still bumps the
+/// version.
+///
 /// # Errors
 /// * `Error::ContractPaused` - Factory is paused
 /// * `Error::StreamNotFound` - No stream with this id
 /// * `Error::Unauthorized` - Caller is not the stream creator
 /// * `Error::StreamCancelled` - Stream was cancelled
 /// * `Error::StreamMetadataLocked` - Stream has already had a claim
+/// * `Error::ArithmeticError` - The metadata version counter would overflow
 pub fn update_stream_metadata(
     env: &Env,
     actor: &Address,
@@ -430,12 +439,46 @@ pub fn update_stream_metadata(
         return Err(Error::StreamMetadataLocked);
     }
 
+    // Version is computed before anything is written so an overflow leaves
+    // storage untouched; `checked_add` keeps it monotonic instead of wrapping.
+    let metadata_version = storage::get_stream_metadata_version(env, stream_id)
+        .checked_add(1)
+        .ok_or(Error::ArithmeticError)?;
+    let metadata_len = metadata.as_ref().map(|value| value.len()).unwrap_or(0);
+    let has_metadata = metadata.is_some();
+
     stream.metadata = metadata.clone();
     storage::set_stream(env, stream_id, &stream);
+    storage::set_stream_metadata_version(env, stream_id, metadata_version);
 
-    events::emit_stream_metadata_updated(env, stream_id as u32, actor, metadata.is_some());
+    // v1 payload is kept byte-for-byte identical for existing indexers; the v2
+    // event adds the explicit fields during the documented transition period.
+    events::emit_stream_metadata_updated(env, stream_id as u32, actor, has_metadata);
+    events::emit_stream_metadata_updated_v2(
+        env,
+        stream_id as u32,
+        actor,
+        metadata_version,
+        has_metadata,
+        metadata_len,
+    );
 
     Ok(())
+}
+
+/// Read the current metadata version of a stream.
+///
+/// `0` means the metadata has never been updated since creation; each
+/// successful [`update_stream_metadata`] commits the next integer. This is a
+/// read-only view: no auth, no writes, no events.
+///
+/// # Errors
+/// * `Error::StreamNotFound` - No stream with this id
+pub fn get_stream_metadata_version(env: &Env, stream_id: u64) -> Result<u32, Error> {
+    if storage::get_stream(env, stream_id).is_none() {
+        return Err(Error::StreamNotFound);
+    }
+    Ok(storage::get_stream_metadata_version(env, stream_id))
 }
 
 /// Verify a milestone, unlocking its `unlock_amount` on top of the linear
@@ -488,7 +531,9 @@ pub fn verify_stream_milestone(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use soroban_sdk::testutils::{Address as _, Ledger as _};
+    use soroban_sdk::testutils::{Address as _, Events as _, Ledger as _};
+    use soroban_sdk::xdr::{ContractEvent, ContractEventBody, ScVal};
+    use soroban_sdk::{symbol_short, Symbol, TryFromVal};
 
     fn setup(env: &Env) -> (Address, u32) {
         let admin = Address::generate(env);
@@ -834,6 +879,264 @@ mod tests {
 
             let result = update_stream_metadata(&env, &recipient, id, None);
             assert_eq!(result, Err(Error::Unauthorized));
+        });
+    }
+
+    // ── Versioned stream metadata updates (#2594) ──────────────────────────
+
+    /// Whether a published event's first topic is the symbol `name`.
+    fn first_topic_is(env: &Env, event: &ContractEvent, name: &Symbol) -> bool {
+        let ContractEventBody::V0(body) = &event.body;
+        match body.topics.first() {
+            Some(topic) => Symbol::try_from_val(env, topic) == Ok(name.clone()),
+            None => false,
+        }
+    }
+
+    /// Decode the `strm_md2` payload back into its four explicit fields.
+    fn decode_metadata_update(
+        env: &Env,
+        event: &ContractEvent,
+    ) -> Option<(Address, u32, bool, u32)> {
+        let ContractEventBody::V0(body) = &event.body;
+        let ScVal::Vec(Some(items)) = &body.data else {
+            return None;
+        };
+        let version = match items.get(1)? {
+            ScVal::U32(value) => *value,
+            _ => return None,
+        };
+        let has_metadata = match items.get(2)? {
+            ScVal::Bool(value) => *value,
+            _ => return None,
+        };
+        let metadata_len = match items.get(3)? {
+            ScVal::U32(value) => *value,
+            _ => return None,
+        };
+        Some((
+            Address::try_from_val(env, items.first()?).ok()?,
+            version,
+            has_metadata,
+            metadata_len,
+        ))
+    }
+
+    /// Whether any published event carries `name` as its first topic.
+    fn has_event(env: &Env, name: Symbol) -> bool {
+        env.events()
+            .all()
+            .events()
+            .iter()
+            .any(|event| first_topic_is(env, event, &name))
+    }
+
+    /// Every `strm_md2` event published so far, decoded to its explicit fields.
+    fn metadata_update_events(env: &Env) -> Vec<(Address, u32, bool, u32)> {
+        let name = symbol_short!("strm_md2");
+        let mut decoded = Vec::new(env);
+        for event in env.events().all().events() {
+            if first_topic_is(env, event, &name) {
+                if let Some(payload) = decode_metadata_update(env, event) {
+                    decoded.push_back(payload);
+                }
+            }
+        }
+        decoded
+    }
+
+    /// Create a stream and return `(creator, recipient, stream_id)`.
+    fn stream_for_metadata_tests(
+        env: &Env,
+        contract_id: &Address,
+        initial_metadata: Option<String>,
+    ) -> (Address, Address, u64) {
+        env.as_contract(contract_id, || {
+            let (_, token_index) = setup(env);
+            let creator = Address::generate(env);
+            let recipient = Address::generate(env);
+            let p = params(env, &recipient, token_index);
+            let id = create_stream(env, &creator, &p, initial_metadata, Vec::new(env)).unwrap();
+            (creator, recipient, id)
+        })
+    }
+
+    #[test]
+    fn update_metadata_emits_explicit_versioned_fields() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let contract_id = env.register_contract(None, crate::TokenFactory);
+        let (creator, _, id) = stream_for_metadata_tests(&env, &contract_id, None);
+
+        // Creating a stream is not a metadata update: version stays 0.
+        assert_eq!(
+            env.as_contract(&contract_id, || get_stream_metadata_version(&env, id)),
+            Ok(0)
+        );
+
+        let meta = String::from_str(&env, "updated");
+        // Events are inspected inside the invocation frame that produced them.
+        let (updates, has_v1) = env.as_contract(&contract_id, || {
+            update_stream_metadata(&env, &creator, id, Some(meta.clone())).unwrap();
+            (
+                metadata_update_events(&env),
+                has_event(&env, symbol_short!("vlt_md_v1")),
+            )
+        });
+
+        assert_eq!(updates.len(), 1);
+        let (updater, version, has_metadata, metadata_len) = updates.get(0).unwrap();
+        assert_eq!(updater, creator);
+        assert_eq!(version, 1);
+        assert!(has_metadata);
+        assert_eq!(metadata_len, 7);
+
+        // The v1 event keeps being published with its unchanged payload.
+        assert!(has_v1);
+        assert_eq!(
+            env.as_contract(&contract_id, || get_stream_metadata_version(&env, id)),
+            Ok(1)
+        );
+    }
+
+    #[test]
+    fn metadata_version_increments_on_every_update() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let contract_id = env.register_contract(None, crate::TokenFactory);
+        // Streams created with initial metadata still start at version 0.
+        let (creator, _, id) = stream_for_metadata_tests(
+            &env,
+            &contract_id,
+            Some(String::from_str(&env, "first")),
+        );
+        assert_eq!(
+            env.as_contract(&contract_id, || get_stream_metadata_version(&env, id)),
+            Ok(0)
+        );
+
+        let first = env.as_contract(&contract_id, || {
+            let value = String::from_str(&env, "a");
+            update_stream_metadata(&env, &creator, id, Some(value)).unwrap();
+            metadata_update_events(&env)
+        });
+        // Clearing the metadata is still an update and bumps the version.
+        let cleared = env.as_contract(&contract_id, || {
+            update_stream_metadata(&env, &creator, id, None).unwrap();
+            metadata_update_events(&env)
+        });
+        // An empty string is metadata-that-is-present, distinct from `None`.
+        let empty = env.as_contract(&contract_id, || {
+            update_stream_metadata(&env, &creator, id, Some(String::from_str(&env, ""))).unwrap();
+            metadata_update_events(&env)
+        });
+
+        assert_eq!(first.get(0).unwrap(), (creator.clone(), 1, true, 1));
+        assert_eq!(cleared.get(0).unwrap(), (creator.clone(), 2, false, 0));
+        assert_eq!(empty.get(0).unwrap(), (creator.clone(), 3, true, 0));
+        assert_eq!(
+            env.as_contract(&contract_id, || get_stream_metadata_version(&env, id)),
+            Ok(3)
+        );
+    }
+
+    #[test]
+    fn rejected_metadata_updates_do_not_bump_version() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let contract_id = env.register_contract(None, crate::TokenFactory);
+        let (creator, recipient, id) = stream_for_metadata_tests(&env, &contract_id, None);
+
+        // Non-creator.
+        let unauthorized = env.as_contract(&contract_id, || {
+            let result = update_stream_metadata(&env, &recipient, id, None);
+            (result, metadata_update_events(&env).len())
+        });
+        assert_eq!(unauthorized, (Err(Error::Unauthorized), 0));
+
+        // Unknown stream.
+        let missing = env.as_contract(&contract_id, || {
+            let result = update_stream_metadata(&env, &creator, id + 999, None);
+            (result, metadata_update_events(&env).len())
+        });
+        assert_eq!(missing, (Err(Error::StreamNotFound), 0));
+
+        // Metadata locked once the recipient has claimed anything.
+        env.ledger().with_mut(|li| li.timestamp = 1_000);
+        env.as_contract(&contract_id, || {
+            claim_stream(&env, &recipient, id).unwrap()
+        });
+        let locked = env.as_contract(&contract_id, || {
+            let result = update_stream_metadata(&env, &creator, id, None);
+            (result, metadata_update_events(&env).len())
+        });
+        assert_eq!(locked, (Err(Error::StreamMetadataLocked), 0));
+
+        assert_eq!(
+            env.as_contract(&contract_id, || get_stream_metadata_version(&env, id)),
+            Ok(0)
+        );
+    }
+
+    #[test]
+    fn cancelled_stream_update_does_not_bump_version() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let contract_id = env.register_contract(None, crate::TokenFactory);
+        let (creator, _, id) = stream_for_metadata_tests(&env, &contract_id, None);
+
+        env.as_contract(&contract_id, || {
+            cancel_stream(&env, &creator, id).unwrap()
+        });
+        let rejected = env.as_contract(&contract_id, || {
+            let result = update_stream_metadata(&env, &creator, id, None);
+            (result, metadata_update_events(&env).len())
+        });
+        assert_eq!(rejected, (Err(Error::StreamCancelled), 0));
+        assert_eq!(
+            env.as_contract(&contract_id, || get_stream_metadata_version(&env, id)),
+            Ok(0)
+        );
+    }
+
+    #[test]
+    fn metadata_version_overflow_is_checked_not_wrapped() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let contract_id = env.register_contract(None, crate::TokenFactory);
+        let (creator, _, id) = stream_for_metadata_tests(&env, &contract_id, None);
+
+        env.as_contract(&contract_id, || {
+            storage::set_stream_metadata_version(&env, id, u32::MAX);
+        });
+
+        let (result, events_after) = env.as_contract(&contract_id, || {
+            let outcome =
+                update_stream_metadata(&env, &creator, id, Some(String::from_str(&env, "x")));
+            (outcome, metadata_update_events(&env).len())
+        });
+        assert_eq!(result, Err(Error::ArithmeticError));
+        assert_eq!(events_after, 0);
+
+        // The overflow is rejected before any write, so metadata and version
+        // are both untouched.
+        let (metadata, version) = env.as_contract(&contract_id, || {
+            (
+                storage::get_stream(&env, id).unwrap().metadata,
+                storage::get_stream_metadata_version(&env, id),
+            )
+        });
+        assert_eq!(metadata, None);
+        assert_eq!(version, u32::MAX);
+    }
+
+    #[test]
+    fn get_stream_metadata_version_rejects_unknown_stream() {
+        let env = Env::default();
+        let contract_id = env.register_contract(None, crate::TokenFactory);
+        env.as_contract(&contract_id, || {
+            setup(&env);
+            assert_eq!(get_stream_metadata_version(&env, 42), Err(Error::StreamNotFound));
         });
     }
 

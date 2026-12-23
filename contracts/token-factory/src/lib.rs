@@ -4201,6 +4201,11 @@ impl TokenFactory {
         streaming::get_stream_metadata_version(&env, stream_id)
     }
 
+    /// Read-only query returning the currently claimable balance for a stream (#2591).
+    pub fn get_stream_claimable(env: Env, stream_id: u64) -> Result<i128, Error> {
+        streaming::get_claimable_amount(&env, stream_id)
+    }
+
     /// Get the registered-token balance for an account.
     pub fn get_account_token_balance(
         env: Env,
